@@ -985,7 +985,7 @@ static int hud_widescreen()
  * mod's v2.0.15 - v2.0.22 and v2.0.37 - what the game's windows and the panels drawn like them (the score panel, the help
  * box) draw, about the middle of the 2D rectangle, unless the source has paused it for a draw it leaves whole or draws
  * itself (h2n_ui_pause). */
-static int g_hud_in, g_hud_on, g_trk_on, g_ui_depth, g_ui_pause, g_ui_scope, g_ui_panel, g_ui_text, g_txt_on;
+static int g_hud_in, g_hud_on, g_trk_on, g_trk_draw, g_pic_draw, g_ui_depth, g_ui_pause, g_ui_scope, g_ui_panel, g_ui_text, g_txt_on;
 static float g_hud_ax, g_txt_cx, g_txt_k = 1.0f;
 static int menu_sq(float *cx, float *x0, float *x1)
 {
@@ -1008,11 +1008,19 @@ static void squeeze_now()
 	else if (g_txt_on) cx = g_txt_cx;
 	else if (!(g_ui_depth > 0 && g_ui_scope > 0 && !g_ui_pause && menu_sq(&cx, &x0, &x1))) { gx_squeeze(NULL, 0.0f, 1.0f); return; }
 	describe_surface(g_d3d.back[0], &back);
-	/* 1 / the widescreen factor the projection (0x2fb70) uses: 4/3, 16/9 at 21:9 (s9y), 8/3 at 32:9; a text of text_sq's
-	   to its 16:9 width */
+	/* 1 / the widescreen factor the projection (0x2fb70) uses: 4/3, 16/9 at 21:9 (s9y), 8/3 at 32:9. A prompt's
+	   g_txt_k is that same factor, so its letters match the HUD. */
 	gx_squeeze(back.memory, cx, !(g_hud_in && g_hud_on) && !g_trk_on && g_txt_on ? g_txt_k : 1.0f / h2n_ws_factor());
 }
-extern "C" void __cdecl h2n_hud_element(int on) { g_hud_in = on; g_hud_on = 0; squeeze_now(); }     /* around a HUD element's drawer */
+extern "C" void __cdecl h2n_hud_element(int on)     /* around a HUD element's drawer */
+{
+	/* The element's draws sit in the push buffer until the next sync. Flush the batch that is already recorded
+	 * before the flag changes, then install the flag for the batch this call opens or closes. */
+	squeeze_now();
+	g_hud_in = on;
+	g_hud_on = 0;
+	squeeze_now();
+}
 extern "C" void __cdecl h2n_hud_anchor(const float *anchor)                             /* after the drawer asked for its anchor */
 {
 	if (!g_hud_in || !anchor || !widefix_on() || !hud_widescreen()) return;
@@ -1021,7 +1029,16 @@ extern "C" void __cdecl h2n_hud_anchor(const float *anchor)                     
 	g_hud_ax = x; g_hud_on = 1;
 	squeeze_now();
 }
-extern "C" void __cdecl h2n_hud_tracker(int on) { g_trk_on = on && widefix_on() && hud_widescreen(); squeeze_now(); }   /* around the tracker's quad */
+extern "C" void __cdecl h2n_hud_tracker(int on)   /* around the tracker's quad */
+{
+	squeeze_now();                                   /* the quad already recorded, under the flag it was recorded with */
+	g_trk_draw = on ? 1 : 0;                         /* the quad is drawn either way; g_trk_on is only the widescreen squeeze */
+	g_trk_on = on && widefix_on() && hud_widescreen();
+	squeeze_now();
+}
+/* gfx9.c: H2N_HUDHIRES enlarges the sheets bound while one of these is drawing. g_hud_in covers an element's whole
+ * drawer, including at 4:3, where g_hud_on stays off. */
+extern "C" int __cdecl h2n_hud_drawing(void) { return g_hud_in || g_trk_draw || g_pic_draw; }
 /* (s10f) Text the HUD fix never reached, narrowed as Spooky Ghost does it (the mod's mod_text_sq: v2.0.5, v2.0.17 - the
  * pick-up prompt and the HUD's other messages, v2.0.38 - the chapter titles):
  * - the HUD's messages (function_24cf66, compiled from src/unknown_24c7c1.cpp): the pick-up and vehicle prompt, the
@@ -1032,23 +1049,22 @@ extern "C" void __cdecl h2n_hud_tracker(int on) { g_trk_on = on && widefix_on() 
  *   calls the compiled function_24cf66 - so nothing changed for these texts in build28; s10g hooks the source.)
  * - the chapter titles: the cinematic titles' one call to the text drawer (0x13ca42 -> 0x1fa50, the mod's
  *   title_text_hook), in function_13c780 (src/unknown_13cf00.cpp).
- * None of these is a HUD element's drawer or in the game's windows: at 21:9 and 32:9 they came out 16/9 and 8/3 as wide
- * as on a 4:3 picture (the user's screenshots), where every other text is 4/3 (the 16:9 look). As the mod: wider than
- * 16:9 only, the letters are pulled toward the point the game places the text from - its rectangle's left edge, right
- * edge or middle, by the justification the game set for it (the text state 0x4e73a0 +0x0c: 0 left, 1 right, 2 centred) -
- * by (4/3) / the widescreen factor (3/4 at 21:9, 1/2 at 32:9): as wide as at 16:9, and where it was. At 16:9 and 4:3
- * nothing is done. Widescreen as the mod's aspect_query: the game's own test (0x16a90) or, with the fix on, the setting
- * (0x485ac2). The routine draws nothing but the text's letters (0x1fa30 -> 0x1fa50 -> 0x1f070 / 0x13fbd0 / 0x320560), so
- * narrowing all it draws is narrowing its letters, as the mod's letter hook does. */
+ * None of these is a HUD element's drawer or in the game's windows, so the widescreen frame left them 4/3 wide at
+ * 16:9 while the shield, icons and tracker (drawn inside an element) had already been put back. They are narrowed by
+ * the same factor as an element, about the point the game places the text from - its rectangle's left edge, right
+ * edge or middle, by the justification the game set for it (the text state 0x4e73a0 +0x0c: 0 left, 1 right, 2 centred).
+ * At 4:3 nothing is done. Widescreen as the mod's aspect_query: the game's own test (0x16a90) or, with the fix on, the
+ * setting (0x485ac2). The routine draws nothing but the text's letters (0x1fa30 -> 0x1fa50 -> 0x1f070 / 0x13fbd0 /
+ * 0x320560), so narrowing all it draws is narrowing its letters. */
 static void text_sq(const short *rect)
 {
 	g_txt_on = 0;
 	if (!rect || !widefix_on() || !((function_016a90() & 0xff) || *(BYTE *)H2N_VA(0x485AC2, 0x4922e2))) return;
-	float m = h2n_ws_factor(), rel = m > 1.3335f ? m * 0.75f : 1.0f;   /* the mod's ws_rel: how much wider than 16:9 */
-	if (!(rel > 1.0005f)) return;
+	float m = h2n_ws_factor();
+	if (!(m > 1.0005f)) return;                 /* 4:3: the picture is not widened */
 	long justification = *(volatile long *)(H2N_VA(0x4E73A0, 0x4f3c70) + 0x0C);
 	float left = (float)rect[1], right = (float)rect[3], view = (float)*(short *)H2N_VA(0x4B9DD2, 0x4c65f2);   /* the render window's left */
-	g_txt_k = 1.0f / rel;
+	g_txt_k = 1.0f / m;                         /* the same narrowing a HUD element gets */
 	g_txt_cx = view + (justification == 0 ? left : justification == 1 ? right : 0.5f * (left + right));
 	g_txt_on = g_txt_cx > -4096.0f && g_txt_cx < 4096.0f;
 }
@@ -1217,8 +1233,8 @@ extern "C" void __cdecl h2n_menu_pic_begin(float *v)
 	float cx, x0, x1, k = 1.0f / h2n_ws_factor(), lo, hi;
 	int i, n0 = 0, n1 = 0;
 	memset(&g_mp, 0, sizeof(g_mp));
-	if (!v || !h2n_ui_squeeze(&cx, &x0, &x1) || g_ui_pause) return;
-	for (i = 0; i < 4; i++) { g_mp.x[i] = v[i * 5]; g_mp.u[i] = v[i * 5 + 2]; if (!(g_mp.x[i] > -8192.0f && g_mp.x[i] < 8192.0f)) return; }
+	if (!v || !h2n_ui_squeeze(&cx, &x0, &x1) || g_ui_pause) { if (v) { squeeze_now(); g_pic_draw = 1; } return; }
+	for (i = 0; i < 4; i++) { g_mp.x[i] = v[i * 5]; g_mp.u[i] = v[i * 5 + 2]; if (!(g_mp.x[i] > -8192.0f && g_mp.x[i] < 8192.0f)) { squeeze_now(); g_pic_draw = 1; return; } }
 	lo = hi = g_mp.x[0];
 	for (i = 1; i < 4; i++) { if (g_mp.x[i] < lo) lo = g_mp.x[i]; if (g_mp.x[i] > hi) hi = g_mp.x[i]; }
 	g_mp.v = v;
@@ -1237,13 +1253,14 @@ extern "C" void __cdecl h2n_menu_pic_begin(float *v)
 	else if (lo <= x0 + UI_EDGE)
 	{
 		int r = mp_edge_bar(lo, hi, cx, x0, x1, k);
-		if (!r) { g_mp.v = NULL; return; }                 /* the game's whole width: no scope */
+		if (!r) { g_mp.v = NULL; squeeze_now(); g_pic_draw = 1; return; }                 /* the game's whole width: no scope */
 		g_mp.edge = r == 1;
 		if (!g_mp.edge) g_mp.ext = 0;
 	}
 	mp_put(n0);
 	if (g_mp.edge) for (i = 0; i < 4; i++) v[i * 5 + 2] = g_mp.mu[i];
-	g_mp.scoped = 1; ui_scope(1);                      /* narrowed by the renderer */
+	g_mp.scoped = 1; ui_scope(1);                      /* narrowed by the renderer; flushes what was recorded before the picture */
+	g_pic_draw = 1;                                    /* the picture itself is drawn after this returns, and flushed in h2n_menu_pic_end */
 	g_mp.n = n0 + 1; g_mp.nmax = n1;
 }
 extern "C" int __cdecl h2n_menu_pic_next(float *v)   /* after each draw: 1 = the vertices hold one more to draw */
@@ -1256,6 +1273,8 @@ extern "C" int __cdecl h2n_menu_pic_next(float *v)   /* after each draw: 1 = the
 }
 extern "C" void __cdecl h2n_menu_pic_end(float *v)
 {
+	squeeze_now();                                     /* the picture's draws, while g_pic_draw is still set */
+	g_pic_draw = 0;
 	if (g_mp.v && g_mp.v == v) for (int i = 0; i < 4; i++) { v[i * 5] = g_mp.x[i]; v[i * 5 + 2] = g_mp.u[i]; }
 	if (g_mp.paused) h2n_ui_pause(0);
 	if (g_mp.scoped) ui_scope(0);

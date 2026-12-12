@@ -23,6 +23,7 @@ extern int h2n_v15;                     /* main.c: 0 = game version 1.0 (the dis
 
 void h2n_log(const char *format, ...);
 int h2n_env_int(const char *name, int otherwise);
+int h2n_hud_drawing(void);              /* xd3d.cpp: a HUD element, the motion tracker, or a menu picture is being drawn */
 FILE *h2n_real_fopen(const char *name, const char *mode);
 void h2n_window_open(void);
 void h2n_display_rate(HWND window);
@@ -1652,6 +1653,9 @@ typedef struct texture_entry
 {
 	const unsigned char *memory;
 	unsigned format, width, height, depth, levels, cube, volume, content, checked_frame, used_frame, bytes;
+	unsigned hires;                     /* the Direct3D texture is 4x the game's sheet; width and height stay the game's */
+	unsigned no_hires;                  /* the sheet's pixels changed after they had settled: keep the game's size */
+	unsigned confirmed;                 /* the same pixels were still there a frame later */
 	IDirect3DBaseTexture9 *texture;
 	IDirect3DBaseTexture9 *staging;     /* 9Ex device (H2N_AA=dlss), where a format cannot be dynamic: filled here, then copied in */
 } texture_entry;
@@ -1961,15 +1965,184 @@ static unsigned depth_format_bits(unsigned f)    /* (s10k) the console's depth b
 	}
 	return 0;
 }
-static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind)
+
+/* H2N_HUDHIRES: a HUD sheet, the motion tracker's, or a menu picture, drawn from four times as many texels.
+ * The game's quads and texture coordinates stay as they are (PC_TEXEL still divides by the game's width and
+ * height). The enlargement is Catmull-Rom of the unpacked sheet, so a sprite keeps its place on the sheet.
+ * A sheet whose pixels change after they have settled — the glyph ring — is put back at the game's size and
+ * left there. The first frame a sheet is seen it is drawn as the game uploaded it; the next frame, if those
+ * pixels are still there and a HUD or menu picture is drawing, it is enlarged. */
+static int hudhires_on(void)
+{
+	static int on = -1;
+	if (on < 0) on = h2n_env_int("H2N_HUDHIRES", 0) ? 1 : 0;
+	return on;
+}
+static int hud_sheet(const gx_texture *t)
+{
+	if (!hudhires_on() || !h2n_hud_drawing()) return 0;
+	if (t->cube || t->volume || t->depth > 1) return 0;
+	if (!t->width || !t->height || t->width > 512 || t->height > 512) return 0;
+	if (!format_bytes(t->format) && format_compressed(t->format) == D3DFMT_UNKNOWN) return 0;
+	return 1;
+}
+static int texture_create(texture_entry *e, const gx_texture *t, unsigned levels, unsigned scale)
+{
+	D3DFORMAT format;
+	gx_texture sized;
+	HRESULT hr;
+	static int staging_test = -1;
+	unsigned gpu_levels = scale > 1 ? 1u : levels;
+
+	if (staging_test < 0) staging_test = h2n_env_int("H2N_GFXSTAGING", 0);
+	format = scale == 1 && format_compressed(t->format) != D3DFMT_UNKNOWN && !((t->width | t->height) & 3)
+		? format_compressed(t->format) : D3DFMT_A8R8G8B8;
+	sized = *t;
+	sized.width = t->width * scale;
+	sized.height = t->height * scale;
+	if (!sized.depth) sized.depth = 1;
+	/* a 9Ex device (H2N_AA=dlss) has no managed pool: dynamic textures in the default pool, filled the same way; where a
+	   format cannot be dynamic, a default-pool texture filled from a system-memory twin (UpdateTexture) */
+	hr = g_ex && staging_test ? E_FAIL : make_texture(&sized, gpu_levels, format, g_ex ? D3DUSAGE_DYNAMIC : 0, g_ex ? D3DPOOL_DEFAULT : D3DPOOL_MANAGED, &e->texture);
+	if (FAILED(hr) && g_ex)
+	{
+		hr = make_texture(&sized, gpu_levels, format, 0, D3DPOOL_DEFAULT, &e->texture);
+		if (SUCCEEDED(hr) && FAILED(hr = make_texture(&sized, gpu_levels, format, 0, D3DPOOL_SYSTEMMEM, &e->staging))) texture_drop(&e->texture, &e->staging);
+		if (SUCCEEDED(hr) && scale == 1)
+		{
+			static unsigned told;
+			if (told++ < 4) note("a %ux%ux%u texture (format %#x) cannot be dynamic here: it is filled through system memory", t->width, t->height, t->depth, t->format);
+		}
+	}
+	if (FAILED(hr)) { e->texture = NULL; return 0; }
+	return 1;
+}
+static void hud_weights(float t, float *weights)
+{
+	float square = t * t, cube = square * t;
+	weights[0] = -0.5f * t + square - 0.5f * cube;
+	weights[1] = 1.0f - 2.5f * square + 1.5f * cube;
+	weights[2] = 0.5f * t + 2.0f * square - 1.5f * cube;
+	weights[3] = -0.5f * square + 0.5f * cube;
+}
+/* four times as wide and tall. Input texel centres stay at half-texel points, so the sheet's alignment holds. */
+static unsigned char *hud_enlarge(const unsigned char *bgra, unsigned width, unsigned height)
+{
+	unsigned char *out;
+	unsigned x, y, channel;
+	if (!bgra || !width || !height || width > 512 || height > 512) return NULL;
+	out = (unsigned char *)malloc((size_t)width * height * 64);
+	if (!out) return NULL;
+	for (y = 0; y < height * 4; y++)
+	{
+		float sy = (y + 0.5f) * 0.25f - 0.5f, wy[4];
+		int iy = (int)sy, row, column;
+		if (sy < (float)iy) iy--;
+		hud_weights(sy - (float)iy, wy);
+		for (x = 0; x < width * 4; x++)
+		{
+			float sx = (x + 0.5f) * 0.25f - 0.5f, wx[4];
+			int ix = (int)sx;
+			if (sx < (float)ix) ix--;
+			hud_weights(sx - (float)ix, wx);
+			/* empty texels are stored black. Weighting the colour by alpha keeps that black out of the
+			   edge; the alpha test would otherwise draw it as a dark outline. */
+			{
+				float value[3] = { 0.0f, 0.0f, 0.0f }, cover = 0.0f;
+				for (row = 0; row < 4; row++)
+				{
+					int py = iy + row - 1;
+					if (py < 0) py = 0;
+					if (py >= (int)height) py = (int)height - 1;
+					for (column = 0; column < 4; column++)
+					{
+						int px = ix + column - 1;
+						const unsigned char *texel;
+						float weight, alpha;
+						if (px < 0) px = 0;
+						if (px >= (int)width) px = (int)width - 1;
+						texel = bgra + ((unsigned)py * width + (unsigned)px) * 4;
+						weight = wy[row] * wx[column];
+						alpha = texel[3];
+						cover += alpha * weight;
+						for (channel = 0; channel < 3; channel++) value[channel] += texel[channel] * alpha * weight;
+					}
+				}
+				out[(y * width * 4 + x) * 4 + 3] = (unsigned char)(cover < 0.0f ? 0 : cover > 255.0f ? 255 : cover + 0.5f);
+				for (channel = 0; channel < 3; channel++)
+				{
+					float colour = cover > 1.0f ? value[channel] / cover : 0.0f;
+					out[(y * width * 4 + x) * 4 + channel] = (unsigned char)(colour < 0.0f ? 0 : colour > 255.0f ? 255 : colour + 0.5f);
+				}
+			}
+		}
+	}
+	return out;
+}
+static int hud_rgba(const gx_texture *t, unsigned *dest)
+{
+	if (format_compressed(t->format) != D3DFMT_UNKNOWN)
+		unpack_blocks(dest, t->width * 4, t->memory, t->format, t->width, t->height);
+	else if (format_bytes(t->format))
+		unpack_level(dest, t->width * 4, t->memory, t, t->width, t->height, 1, 0, 0);
+	else
+		return 0;
+	return 1;
+}
+static int hud_store(texture_entry *e, const unsigned char *pixels, unsigned width, unsigned height)
+{
+	IDirect3DBaseTexture9 *into = e->staging ? e->staging : e->texture;
+	D3DLOCKED_RECT lock;
+	unsigned y, row_bytes = width * 4;
+	if (FAILED(IDirect3DTexture9_LockRect((IDirect3DTexture9 *)into, 0, &lock, NULL, 0))) return 0;
+	for (y = 0; y < height; y++)
+		memcpy((unsigned char *)lock.pBits + (size_t)y * (unsigned)lock.Pitch, pixels + (size_t)y * row_bytes, row_bytes);
+	IDirect3DTexture9_UnlockRect((IDirect3DTexture9 *)into, 0);
+	if (e->staging) IDirect3DDevice9_UpdateTexture(g_device, e->staging, e->texture);
+	return 1;
+}
+static int hud_upgrade(texture_entry *e, const gx_texture *t)
+{
+	unsigned *src;
+	unsigned char *big;
+	IDirect3DBaseTexture9 *kept = e->texture, *kept_staging = e->staging;
+	unsigned levels = e->levels;
+	src = (unsigned *)malloc((size_t)t->width * t->height * 4);
+	if (!src) return 0;
+	if (!hud_rgba(t, src)) { free(src); return 0; }
+	big = hud_enlarge((const unsigned char *)src, t->width, t->height);
+	free(src);
+	if (!big) return 0;
+	e->texture = NULL;
+	e->staging = NULL;
+	if (!texture_create(e, t, levels, 4) || !hud_store(e, big, t->width * 4, t->height * 4))
+	{
+		texture_drop(&e->texture, &e->staging);
+		e->texture = kept;
+		e->staging = kept_staging;
+		e->levels = levels;
+		free(big);
+		return 0;
+	}
+	texture_drop(&kept, &kept_staging);
+	e->levels = levels;
+	e->hires = 1;
+	free(big);
+	{
+		static unsigned told;
+		if (told++ < 12) note("HUD sheet %ux%u enlarged to %ux%u", t->width, t->height, t->width * 4, t->height * 4);
+	}
+	return 1;
+}
+static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *enlarged)
 {
 	unsigned slot = (unsigned)(((size_t)t->memory >> 4) * 2654435761u) % TEXTURE_SLOTS, probe;
 	texture_entry *e = NULL;
 	target_entry *target = target_find_sized(t->memory, t->width, t->height);
 	static unsigned seen_formats[24] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
-	HRESULT hr;
 	unsigned levels = t->levels ? t->levels : 1;
 
+	*enlarged = 0;
 	*kind = t->cube ? 2 : t->volume ? 3 : 1;
 	if (target && target->texture && !target->depth) { *kind = 1; return (IDirect3DBaseTexture9 *)target->texture; }     /* something the game drew */
 	static int shadow_maps = -1;                                                                                         /* (s10k) H2N_SHADOWMAP=0: as before (a shadow map reads as nothing) */
@@ -2006,23 +2179,11 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind)
 	e->memory = t->memory;
 	if (!e->texture)
 	{
-		D3DFORMAT format = format_compressed(t->format) != D3DFMT_UNKNOWN && !((t->width | t->height) & 3) ? format_compressed(t->format) : D3DFMT_A8R8G8B8;
 		e->format = t->format; e->width = t->width; e->height = t->height; e->depth = t->depth; e->levels = levels; e->cube = t->cube; e->volume = t->volume;
-		/* a 9Ex device (H2N_AA=dlss) has no managed pool: dynamic textures in the default pool, filled the same way; where a
-		   format cannot be dynamic, a default-pool texture filled from a system-memory twin (UpdateTexture) */
-		static int staging_test = -1;          /* H2N_GFXSTAGING=1 (a test): every texture of a 9Ex device through the twin */
-		if (staging_test < 0) staging_test = h2n_env_int("H2N_GFXSTAGING", 0);
-		hr = g_ex && staging_test ? E_FAIL : make_texture(t, levels, format, g_ex ? D3DUSAGE_DYNAMIC : 0, g_ex ? D3DPOOL_DEFAULT : D3DPOOL_MANAGED, &e->texture);
-		if (FAILED(hr) && g_ex)
+		e->hires = 0; e->no_hires = 0; e->confirmed = 0;
+		if (!texture_create(e, t, levels, 1))
 		{
-			hr = make_texture(t, levels, format, 0, D3DPOOL_DEFAULT, &e->texture);
-			if (SUCCEEDED(hr) && FAILED(hr = make_texture(t, levels, format, 0, D3DPOOL_SYSTEMMEM, &e->staging))) texture_drop(&e->texture, &e->staging);
-			if (SUCCEEDED(hr)) { static unsigned told; if (told++ < 4) note("a %ux%ux%u texture (format %#x) cannot be dynamic here: it is filled through system memory", t->width, t->height, t->depth, t->format); }
-		}
-		if (FAILED(hr))
-		{
-			e->texture = NULL;
-			note("a %ux%ux%u texture (format %#x, %u levels) could not be created (%08lx)", t->width, t->height, t->depth, t->format, levels, (unsigned long)hr);
+			note("a %ux%ux%u texture (format %#x, %u levels) could not be created", t->width, t->height, t->depth, t->format, levels);
 			*kind = 0;
 			return NULL;
 		}
@@ -2034,9 +2195,31 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind)
 	{
 		unsigned content = content_hash(t);
 		e->checked_frame = g_frame;
-		if (content != e->content) { e->content = content; upload(e, t); }
+		if (content != e->content)
+		{
+			/* settled once, then rewritten: a glyph ring, not a static sheet */
+			if (e->confirmed || e->hires) e->no_hires = 1;
+			e->confirmed = 0;
+			e->content = content;
+			if (e->hires)
+			{
+				texture_drop(&e->texture, &e->staging);
+				e->hires = 0;
+				if (!texture_create(e, t, levels, 1))
+				{
+					note("a %ux%ux%u texture (format %#x, %u levels) could not be created", t->width, t->height, t->depth, t->format, levels);
+					*kind = 0;
+					return NULL;
+				}
+			}
+			upload(e, t);
+		}
+		else e->confirmed = 1;
 	}
+	if (e->texture && e->confirmed && !e->no_hires && !e->hires && hud_sheet(t))
+		hud_upgrade(e, t);
 	e->used_frame = g_frame;
+	*enlarged = e->hires ? 1 : 0;
 	return e->texture;
 }
 void gx_memory_changed(const unsigned char *memory)       /* the game locked it: look at it again the next time it is used */
@@ -2597,6 +2780,7 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 	pixel_shader *ps;
 	pixel_key key;
 	IDirect3DBaseTexture9 *textures[4];
+	int enlarged[4];
 	unsigned i, low = first, high = first + count - 1, vertices, a, primitives, index_count = 0, remap;
 	float helper[VC_HELPERS][4], pixel_constants[PC_COUNT][4];
 	D3DPRIMITIVETYPE type;
@@ -2627,7 +2811,8 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 	for (i = 0; i < 4; i++)
 	{
 		int kind = 0;
-		textures[i] = s->texture[i].memory ? texture_for(&s->texture[i], &kind) : NULL;
+		enlarged[i] = 0;
+		textures[i] = s->texture[i].memory ? texture_for(&s->texture[i], &kind, &enlarged[i]) : NULL;
 		key.kind[i] = (unsigned char)(textures[i] ? kind : 0);
 		key.texel_addressed[i] = (unsigned char)(textures[i] && s->texture[i].linear);
 		key.alpha_kill[i] = (unsigned char)(textures[i] && s->sampler[i].alpha_kill);
@@ -2858,6 +3043,12 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 		if (key.shadow[i])                                                       /* (s10k) a shadow map: each compare on one stored depth */
 		{
 			ss_sampler(i, D3DSAMP_MAGFILTER, D3DTEXF_POINT); ss_sampler(i, D3DSAMP_MINFILTER, D3DTEXF_POINT); ss_sampler(i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+		}
+		else if (enlarged[i])                                                /* the 4x sheet: the game's point filter would throw the extra texels away */
+		{
+			ss_sampler(i, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+			ss_sampler(i, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+			ss_sampler(i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
 		}
 		else
 		{
