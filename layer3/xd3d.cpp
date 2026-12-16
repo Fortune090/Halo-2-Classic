@@ -675,6 +675,16 @@ HRESULT WINAPI D3DDevice_GetVisibilityTestResult(DWORD Index, UINT *pResult, ULO
 }
 
 /* shaders and their constants */
+/* the game picks 192 constants with none reserved once at start-up (in 0x1cf50); the layer already numbers the
+   constants that way, so there is nothing to change */
+void WINAPI D3DDevice_SetShaderConstantMode(D3DSHADERCONSTANTMODE Mode) { TRACE(("  d3d SetShaderConstantMode %#lx\n", (unsigned long)Mode)); }
+/* fills in a palette header as the Xbox library does: the game builds 256-entry palettes over its bitmap data */
+extern "C" VOID WINAPI XGSetPaletteHeader(D3DPALETTESIZE Size, D3DPalette *pPalette, UINT Data)
+{
+	pPalette->Common = D3DCOMMON_TYPE_PALETTE | 1 | ((DWORD)Size << D3DPALETTE_COMMON_PALETTESIZE_SHIFT);
+	pPalette->Data = Data;
+	((D3DResource *)pPalette)->Lock = 0;
+}
 void WINAPI D3DDevice_SetVertexShader(DWORD Handle) { sync(); TRACE(("  d3d SetVertexShader %#lx\n", Handle)); g_d3d.vertex_shader = Handle; g_d3d.program_selected = false; g_counters[C_SHADER]++; }
 void WINAPI D3DDevice_SelectVertexShaderDirect(D3DVERTEXATTRIBUTEFORMAT *pVAF, DWORD Address) { sync(); TRACE(("  d3d SelectVertexShaderDirect vaf %p address %lu\n", pVAF, Address));
 	g_d3d.program_selected = true; g_d3d.program_start = Address < 136 ? Address : 0;
@@ -1312,6 +1322,10 @@ namespace D3D
 	void CDevice::LazySetStateVB(DWORD value) { }
 	DWORD volatile *WINAPI MakeRequestedSpace(DWORD fallback_size, DWORD requested_size) { TRACE(("  d3d MakeRequestedSpace %lu %lu (put %#lx)\n", fallback_size, requested_size, g_device_block[0] - (DWORD)g_push_buffer)); g_counters[C_PUSH]++; push_restart(); return g_push_buffer; }
 	DWORD WINAPI SetFence(DWORD flags) { return 0; }
+	/* waits until the GPU is done with the resource (halo2-decompiled from 16 Dec 2026 calls it before reading the back
+	   buffer, 0x13d80): on the PC the picture's surfaces are read through the layer, which is never behind - as
+	   D3DResource_BlockUntilNotBusy above */
+	void __stdcall BlockOnResource(D3DResource *resource) { }
 	namespace PixelJar
 	{
 		void __stdcall FindSurfaceWithinTexture(D3DPixelContainer *container, D3DCUBEMAP_FACES face, unsigned int level,

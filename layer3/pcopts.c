@@ -530,7 +530,7 @@ extern void PC_FASTCALL g_letterbox(short *screen, short *top_bar, short *bottom
 extern void PC_FASTCALL g_cutscene_bars(void) __asm__("?function_13c780@@YIXXZ");
 extern void PC_FASTCALL g_cutscene_subtitles(void) __asm__("?function_13cf00@@YIXXZ");
 int h2n_env_int(const char *name, int otherwise);   /* main.c */
-extern unsigned char g_console_wide __asm__("?g_485ac2@@3_NA");
+extern unsigned char g_console_wide __asm__("?g_485ac2@@3EA");   /* byte g_485ac2 (bool in the decompilation before 16 Dec 2026) */
 static void PC_FASTCALL pc_letterbox(short *screen, short *top_bar, short *bottom_bar)
 {
 	unsigned char wide = g_console_wide;
