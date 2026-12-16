@@ -1,0 +1,539 @@
+/* ---- (s11a) PC Options: the game's own menus edit h2classic\settings.ini ----
+ * The settings screen (Settings, under the main menu) has a third item, PC Options. It opens the game's variant
+ * category screen (screen 0xdd: rows of a name and a value) and, for a row, the variant parameter screen (0xdf: a
+ * title, a description and the values to pick from). Those two screens are the game's own code and layouts. The
+ * decompilation is not changed for it: at start (h2n_pc_install, before the game's entry function) this file puts its
+ * own methods into the four classes' vtables (the settings list, the category list, the parameter list and the
+ * parameter screen), each calling the game's own method unless the screen is showing PC Options, points the lists'
+ * item handlers at its own, and makes the settings list's record pool three long instead of two (one byte of its
+ * constructor). A value picked is written to settings.ini as H2Classic Settings writes it, and the running game takes
+ * it as it takes a change saved by H2Classic Settings (main.c, h2n_live_poll): the named event is set, and between two
+ * frames the file is read again. What only a start can take (Game Version, the intro, the attract video, a change to or
+ * from DLSS) is saved for the next start, and its description says so.
+ *
+ * The texts are the game's: 16-bit characters (word), at most 0x100 with the terminating zero. ---- */
+#include "h2n.h"
+
+typedef unsigned short wchar16;
+
+/* ---- settings.ini: its lines in order, known keys replaced in place, new ones added at the end ---- */
+#define INI_LINES 256
+#define INI_WIDTH 300
+static char g_ini[INI_LINES][INI_WIDTH];
+static int g_ini_count;
+static const char *const k_ini = ".\\h2classic\\settings.ini";
+
+static void ini_load(void)
+{
+	FILE *f = h2n_real_fopen(k_ini, "r");
+	g_ini_count = 0;
+	if (!f) return;
+	while (g_ini_count < INI_LINES && fgets(g_ini[g_ini_count], INI_WIDTH, f))
+	{
+		char *end = g_ini[g_ini_count] + strlen(g_ini[g_ini_count]);
+		while (end > g_ini[g_ini_count] && (end[-1] == '\n' || end[-1] == '\r')) *--end = 0;
+		g_ini_count++;
+	}
+	fclose(f);
+}
+/* the line of the key, or -1 */
+static int ini_find(const char *key)
+{
+	size_t n = strlen(key);
+	for (int i = 0; i < g_ini_count; i++)
+	{
+		const char *s = g_ini[i];
+		while (*s == ' ' || *s == '\t') s++;
+		if (!_strnicmp(s, key, n))
+		{
+			const char *t = s + n;
+			while (*t == ' ' || *t == '\t') t++;
+			if (*t == '=') return i;
+		}
+	}
+	return -1;
+}
+static const char *ini_get(const char *key, const char *otherwise)
+{
+	static char value[INI_WIDTH];
+	int i = ini_find(key);
+	const char *s;
+	char *end;
+	if (i < 0) return otherwise;
+	s = strchr(g_ini[i], '=') + 1;
+	while (*s == ' ' || *s == '\t') s++;
+	snprintf(value, sizeof(value), "%s", s);
+	for (end = value + strlen(value); end > value && (end[-1] == ' ' || end[-1] == '\t'); ) *--end = 0;
+	return value;
+}
+static void ini_set(const char *key, const char *value)
+{
+	int i = ini_find(key);
+	if (i < 0)
+	{
+		if (g_ini_count >= INI_LINES) return;
+		i = g_ini_count++;
+	}
+	snprintf(g_ini[i], INI_WIDTH, "%s=%s", key, value);
+}
+static void ini_remove(const char *key)
+{
+	int i = ini_find(key);
+	if (i < 0) return;
+	memmove(g_ini[i], g_ini[i + 1], (size_t)(g_ini_count - i - 1) * INI_WIDTH);
+	g_ini_count--;
+}
+static int ini_save(void)
+{
+	FILE *f;
+	{	/* the system's own (xapi.c's CreateDirectoryA is the game's, with its drive letters) */
+		BOOL (WINAPI *make)(const char *, void *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateDirectoryA");
+		if (make) make(".\\h2classic", NULL);
+	}
+	if (!(f = h2n_real_fopen(k_ini, "w"))) { h2n_log("PC Options: %s could not be written\n", k_ini); return 0; }
+	for (int i = 0; i < g_ini_count; i++) { fputs(g_ini[i], f); fputc('\n', f); }
+	fclose(f);
+	return 1;
+}
+/* the game reads the file again between two frames (main.c, h2n_live_poll), as when H2Classic Settings saved it */
+static void ini_signal(void)
+{
+	HANDLE e = OpenEventA(EVENT_MODIFY_STATE, FALSE, "H2Classic_settings_changed");
+	if (!e) return;
+	SetEvent(e);
+	CloseHandle(e);
+}
+
+/* ---- the window sizes (as H2Classic Settings lists them: the common ones that fit the screen, and the screen's own) ---- */
+static int g_sizes[16][2], g_size_count;
+static void make_sizes(void)
+{
+	static const int common[][2] = { { 1280, 720 }, { 1280, 960 }, { 1600, 900 }, { 1920, 1080 }, { 2560, 1080 }, { 2560, 1440 }, { 3440, 1440 }, { 3840, 1080 }, { 3840, 2160 }, { 5120, 1440 } };
+	int dw = GetSystemMetrics(SM_CXSCREEN), dh = GetSystemMetrics(SM_CYSCREEN), have = 0;
+	g_size_count = 0;
+	for (unsigned i = 0; i < sizeof(common) / sizeof(common[0]); i++)
+	{
+		if (common[i][0] > dw || common[i][1] > dh) continue;
+		g_sizes[g_size_count][0] = common[i][0]; g_sizes[g_size_count][1] = common[i][1]; g_size_count++;
+		if (common[i][0] == dw && common[i][1] == dh) have = 1;
+	}
+	if (!have && g_size_count < 15) { g_sizes[g_size_count][0] = dw; g_sizes[g_size_count][1] = dh; g_size_count++; }
+}
+
+/* ---- the options ---- */
+enum
+{
+	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_UNLOCK, OPT_VSYNC, OPT_AA, OPT_AAQ, OPT_FPS, OPT_INTRO, OPT_ATTRACT, OPT_VERSION,
+	OPT_COUNT                               /* twelve: the variant category screen's list has twelve rows */
+};
+#define SCALE_MOST 20
+static const char *const k_names[OPT_COUNT] = {
+	"Display Mode", "Window Size", "Render Scale", "Aspect Ratio", "Unlock Performance", "VSync", "Anti-Aliasing", "AA Quality",
+	"FPS Counter", "Skip Intro", "Skip Attract", "Game Version" };
+static const char *const k_display[3] = { "fullscreen", "borderless", "windowed" }, *const k_display_names[3] = { "Full Screen", "Borderless", "Windowed" };
+static const char *const k_aspect[4] = { "4:3", "16:9", "21:9", "32:9" };
+static const char *const k_aa[5] = { "off", "fxaa", "smaa", "taa", "dlss" }, *const k_aa_names[5] = { "Off", "FXAA", "SMAA", "TAA", "DLSS (DLAA)" };
+static const char *const k_smaa[4] = { "low", "medium", "high", "ultra" }, *const k_smaa_names[4] = { "Low", "Medium", "High", "Ultra" };
+static const char *const k_dlss[3] = { "default", "k", "j" }, *const k_dlss_names[3] = { "NVIDIA Default", "Preset K", "Preset J" };
+static const char *const k_off_on[2] = { "Off", "On" };
+static const char *const k_version[2] = { "1.0", "1.5" };
+static int g_started_dlss = -1;             /* whether this run started with DLSS: a change to or from it waits for a start */
+
+static int pick_of(const char *value, const char *const *list, int count, int otherwise)
+{
+	for (int i = 0; i < count; i++) if (!_stricmp(value, list[i])) return i;
+	return otherwise;
+}
+static int aa_now(void) { return pick_of(ini_get("anti_aliasing", "off"), k_aa, 5, 0); }
+
+static int h2n_pc_count(void) { return OPT_COUNT; }
+
+/* how many values the option has */
+static int h2n_pc_value_count(int option)
+{
+	switch (option)
+	{
+	case OPT_DISPLAY: return 3;
+	case OPT_SIZE: make_sizes(); return g_size_count;
+	case OPT_SCALE: return SCALE_MOST;
+	case OPT_ASPECT: return 4;
+	case OPT_AA: return 5;
+	case OPT_AAQ: { int aa = (ini_load(), aa_now()); return aa == 2 ? 4 : aa == 4 ? 3 : 1; }
+	case OPT_VERSION: return 2;
+	case OPT_UNLOCK: case OPT_VSYNC: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: return 2;
+	}
+	return 0;
+}
+
+/* the value the option has now, as settings.ini holds it (with H2Classic Settings' defaults) */
+static int h2n_pc_current(int option)
+{
+	ini_load();
+	if (g_started_dlss < 0) g_started_dlss = aa_now() == 4;
+	switch (option)
+	{
+	case OPT_DISPLAY: return pick_of(ini_get("display_mode", "borderless"), k_display, 3, 1);
+	case OPT_SIZE:
+	{
+		int w = atoi(ini_get("window_width", "0")), h = atoi(ini_get("window_height", "0"));
+		make_sizes();
+		for (int i = 0; i < g_size_count; i++) if (g_sizes[i][0] == w && g_sizes[i][1] == h) return i;
+		return g_size_count - 1;
+	}
+	case OPT_SCALE:
+	{
+		int n = atoi(ini_get("render_multiplier", "0"));
+		if (n < 1) n = 1;
+		return (n > SCALE_MOST ? SCALE_MOST : n) - 1;
+	}
+	case OPT_ASPECT: { const char *w = ini_get("widescreen", "16:9"); return !strcmp(w, "0") ? 0 : pick_of(w, k_aspect, 4, 1); }
+	case OPT_UNLOCK: return atoi(ini_get("unlock_performance", "1")) ? 1 : 0;
+	case OPT_VSYNC: return atoi(ini_get("vsync", "1")) ? 1 : 0;
+	case OPT_AA: return aa_now();
+	case OPT_AAQ:
+	{
+		int aa = aa_now();
+		if (aa == 2) return pick_of(ini_get("smaa_quality", "high"), k_smaa, 4, 2);
+		if (aa == 4) return pick_of(ini_get("dlss_preset", "default"), k_dlss, 3, 0);
+		return 0;
+	}
+	case OPT_FPS: return atoi(ini_get("fps_counter", "0")) ? 1 : 0;
+	case OPT_INTRO: return atoi(ini_get("skip_intro", "0")) ? 1 : 0;
+	case OPT_ATTRACT: return atoi(ini_get("skip_attract", "0")) ? 1 : 0;
+	case OPT_VERSION: return !strcmp(ini_get("game_version", "1.0"), "1.5") ? 1 : 0;
+	}
+	return 0;
+}
+
+static void to_wide(const char *s, wchar16 *out)
+{
+	int i = 0;
+	for (; s[i] && i < 0xff; i++) out[i] = (wchar16)(unsigned char)s[i];
+	out[i] = 0;
+}
+
+static void h2n_pc_name(int option, wchar16 *out)
+{
+	to_wide(option >= 0 && option < OPT_COUNT ? k_names[option] : "", out);
+}
+
+/* the text of one of the option's values; value < 0: the one it has now */
+static void h2n_pc_value_name(int option, int value, wchar16 *out)
+{
+	char text[64];
+	const char *s = "";
+	if (value < 0) value = h2n_pc_current(option);
+	switch (option)
+	{
+	case OPT_DISPLAY: if (value < 3) s = k_display_names[value]; break;
+	case OPT_SIZE: make_sizes(); if (value < g_size_count) { snprintf(text, sizeof(text), "%dx%d", g_sizes[value][0], g_sizes[value][1]); s = text; } break;
+	case OPT_SCALE: snprintf(text, sizeof(text), "x%d (%dp)", value + 1, 480 * (value + 1)); s = text; break;
+	case OPT_ASPECT: if (value < 4) s = k_aspect[value]; break;
+	case OPT_AA: if (value < 5) s = k_aa_names[value]; break;
+	case OPT_AAQ:
+	{
+		int aa = (ini_load(), aa_now());
+		s = aa == 2 ? (value < 4 ? k_smaa_names[value] : "") : aa == 4 ? (value < 3 ? k_dlss_names[value] : "") : aa == 0 ? "-" : "Standard";
+		break;
+	}
+	case OPT_VERSION: if (value < 2) s = k_version[value]; break;
+	case OPT_UNLOCK: case OPT_VSYNC: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: s = k_off_on[value ? 1 : 0]; break;
+	}
+	to_wide(s, out);
+}
+
+/* the line under the title of the value screen */
+static void h2n_pc_description(int option, wchar16 *out)
+{
+	const char *s = "";
+	switch (option)
+	{
+	case OPT_DISPLAY: s = "How the game's window covers the screen. Borderless is a window the size of the screen."; break;
+	case OPT_SIZE: s = "The window's size. Used when the Display Mode is Windowed."; break;
+	case OPT_SCALE: s = "How many times the Xbox's 640x480 the picture is drawn at. Higher is sharper and costs more."; break;
+	case OPT_ASPECT: s = "The shape of the picture. 4:3 is the Xbox's own."; break;
+	case OPT_UNLOCK: s = "Frames drawn between the game's 30 ticks a second, for a smoother picture."; break;
+	case OPT_VSYNC: s = "Waits for the display before showing a frame: no tearing."; break;
+	case OPT_AA: s = "Smooths edges. A change to or from DLSS is taken the next time the game starts."; break;
+	case OPT_AAQ: s = "SMAA's quality, or DLSS's preset. The other methods have no levels."; break;
+	case OPT_FPS: s = "The frames a second, in the top left corner."; break;
+	case OPT_INTRO: s = "Starts at the menu without the intro video. Taken the next time the game starts."; break;
+	case OPT_ATTRACT: s = "No attract video at the menu. Taken the next time the game starts."; break;
+	case OPT_VERSION: s = "The game's version: 1.0 or the 1.5 title update. Taken the next time the game starts."; break;
+	}
+	to_wide(s, out);
+}
+
+/* a value picked: written to settings.ini (as H2Classic Settings writes it), and the running game told */
+static void h2n_pc_choose(int option, int value)
+{
+	char text[32];
+	if (option < 0 || option >= OPT_COUNT || value < 0 || value >= h2n_pc_value_count(option)) return;
+	ini_load();
+	if (g_started_dlss < 0) g_started_dlss = aa_now() == 4;
+	switch (option)
+	{
+	case OPT_DISPLAY: ini_set("display_mode", k_display[value]); break;
+	case OPT_SIZE:
+		make_sizes();
+		snprintf(text, sizeof(text), "%d", g_sizes[value][0]); ini_set("window_width", text);
+		snprintf(text, sizeof(text), "%d", g_sizes[value][1]); ini_set("window_height", text);
+		break;
+	case OPT_SCALE: snprintf(text, sizeof(text), "%d", value + 1); ini_set("render_multiplier", text); ini_remove("render_scale"); break;
+	case OPT_ASPECT: ini_set("widescreen", k_aspect[value]); break;
+	case OPT_UNLOCK: ini_set("unlock_performance", value ? "1" : "0"); break;
+	case OPT_VSYNC: ini_set("vsync", value ? "1" : "0"); break;
+	case OPT_AA: ini_set("anti_aliasing", k_aa[value]); break;
+	case OPT_AAQ:
+		if (aa_now() == 2) ini_set("smaa_quality", k_smaa[value]);
+		else if (aa_now() == 4) ini_set("dlss_preset", k_dlss[value]);
+		break;
+	case OPT_FPS: ini_set("fps_counter", value ? "1" : "0"); break;
+	case OPT_INTRO: ini_set("skip_intro", value ? "1" : "0"); break;
+	case OPT_ATTRACT: ini_set("skip_attract", value ? "1" : "0"); break;
+	case OPT_VERSION: ini_set("game_version", k_version[value]); break;
+	}
+	h2n_log("PC Options: %s set to value %d\n", k_names[option], value);
+	if (ini_save()) ini_signal();
+}
+
+/* ================================================================ the game's screens, from the layer ====
+ * The classes' layouts, as the compiled decompilation has them (llvm-objdump of the objects): a list (c_class_1474e8)
+ * keeps its user flags at +0x08, its record pool at +0x70 and its item handlers (a list of c_list_item_delegate) at
+ * +0x84; a record pool its count at +0x20 and its records at +0x44 (8 bytes each here, the value at +4); a list's item
+ * widget its record's datum index at +0x70. An item handler (c_list_item_handler) is a vtable, a list node, the owner
+ * (+0x10) and the owner's method it calls (+0x14: a plain code address, thiscall). Vtable slots: a widget's text is
+ * slot 15 (function_22f52e), a text's set_text slot 1; a list's v17 (build the records) 17, get_item_count 19, v20
+ * (an item's texts) 20; a screen's v19 (after its bitmaps load) 19. */
+#define PC_THISCALL __attribute__((thiscall))
+#define PC_FASTCALL __attribute__((fastcall))
+#define PC_STDCALL __attribute__((stdcall))
+#define AT(p, offset, type) (*(type *)((char *)(p) + (offset)))
+
+#define PC_CATEGORY 0x50434f50                  /* c_list_45d078::value688 of the PC Options screen: no category has it */
+#define PC_SETTING 0x50430000                   /* c_variant_parameter_setting_list::setting_index: this plus the option */
+#define IS_PC_SETTING(index) ((unsigned long)((index) - PC_SETTING) < 0x100u)
+
+enum
+{
+	LIST_USER_FLAGS = 0x08, LIST_POOL = 0x70, LIST_HANDLERS = 0x84,
+	POOL_COUNT = 0x20, POOL_RECORDS = 0x44, ITEM_DATUM = 0x70,
+	HANDLER_OWNER = 0x10, HANDLER_METHOD = 0x14,
+	SETTINGS_HANDLER = 0x208,                                          /* c_class_232671 ("settings list") */
+	CATEGORY_ID = 0x688, CATEGORY_HANDLER = 0x690,                     /* c_list_45d078 ("variant category options list") */
+	VALUES_HANDLER = 0x388, VALUES_SETTING = 0x3a0, VALUES_DEFINITION = 0x3a4,   /* c_variant_parameter_setting_list */
+	SCREEN_LIST = 0x614,                                               /* c_screen_with_menu's list member */
+	CATEGORY_SCREEN_ID = SCREEN_LIST + CATEGORY_ID,                   /* 0xc9c, as function_2c83e6 sets it */
+	PARAMETERS_SIZE = 0x20, PARAMETERS_FIELD_C = 0x0c, PARAMETERS_LOAD = 0x1c,
+};
+
+/* the game's functions (the compiled decompilation's; free functions are fastcall there, /Gr) */
+extern void *PC_FASTCALL g_data_new(const char *name, long count, long size) __asm__("?user_interface_data_new@@YIPAUs_record_pool@@PBDJJ@Z");
+extern void PC_FASTCALL g_pool_ready(void *pool) __asm__("?function_16b790@@YIXPAUs_record_pool@@@Z");
+extern long PC_FASTCALL g_pool_allocate(void *pool) __asm__("?record_pool_allocate@@YIJPAUs_record_pool@@@Z");
+extern void *PC_FASTCALL g_pool_lookup(void *pool, long datum) __asm__("?record_pool_lookup@@YIPAEPAUs_record_pool@@J@Z");
+extern void PC_FASTCALL g_delegate_register(void *list, void *delegate) __asm__("?delegate_register@@YIXPAUs_list_head@@PAVc_list_item_delegate@@@Z");
+extern int PC_FASTCALL g_iterate(void *iterator) __asm__("?function_2b2327@@YI_NPAUs_list_item_iterator@@@Z");
+extern void PC_FASTCALL g_screen_request(void *parameters, unsigned short type, unsigned long *id, short user_flags, long channel, long window, long load) __asm__("?function_149f49@@YIXPAUs_message@@GPAKFJJJ@Z");
+extern void PC_FASTCALL g_open_parameter_screen(long setting, long channel, long window, unsigned short user_flags, _Bool alternate) __asm__("?function_2c8474@@YIXJJJG_N@Z");
+extern void *PC_STDCALL g_load_category_screen(void *parameters) __asm__("?function_2c7dc3@@YGPAVc_class_1473c9@@PAUs_screen_parameters@@@Z");
+extern void PC_THISCALL g_widget_v1(void *widget) __asm__("?v1@c_widget@@UAEXXZ");
+extern void *PC_THISCALL g_find_child(void *widget, long type, short index, _Bool recursive) __asm__("?find_child@c_class_1a2c81@@QAEPAV1@JF_N@Z");
+extern void *PC_THISCALL g_get_screen(void *widget) __asm__("?get_screen@c_class_1a2c81@@QAEPAVc_class_1473c9@@XZ");
+extern void PC_THISCALL g_start_animation(void *widget, long type) __asm__("?start_animation@c_class_1a2c81@@QAEXJ@Z");
+extern void PC_THISCALL g_select_datum(void *list, long datum) __asm__("?select_datum@c_class_1474e8@@QAEXJ@Z");
+extern void PC_THISCALL g_screen_v19(void *screen) __asm__("?v19@c_class_1473c9@@UAEXXZ");
+extern void PC_THISCALL g_settings_handle_item(void *list, void **controller, long *item) __asm__("?handle_item@c_class_232671@@QAEXPAPAUs_controller_reference@@PAJ@Z");
+extern unsigned char g_settings_list_construct[] __asm__("??0c_class_232671@@QAE@G@Z");
+/* the methods the vtables hold, to check them before anything is changed */
+extern unsigned char g_settings_count[] __asm__("?get_item_count@c_class_232671@@UAEJXZ");
+extern unsigned char g_settings_v20[] __asm__("?v20@c_class_232671@@UAEXPAVc_class_1a2c81@@J@Z");
+extern unsigned char g_category_v17[] __asm__("?v17@c_list_45d078@@UAEXXZ");
+extern unsigned char g_category_v20[] __asm__("?v20@c_list_45d078@@UAEXPAVc_class_1a2c81@@J@Z");
+extern unsigned char g_values_v17[] __asm__("?v17@c_variant_parameter_setting_list@@UAEXXZ");
+extern unsigned char g_values_v20[] __asm__("?v20@c_variant_parameter_setting_list@@UAEXPAVc_class_1a2c81@@J@Z");
+extern unsigned char g_values_screen_v19[] __asm__("?v19@c_variant_parameter_setting_screen@@UAEXXZ");
+/* the vtables (retail's, at retail's addresses: retail_syms.S) */
+extern void *g_vt_settings[] __asm__("??_7c_class_232671@@6B@");
+extern void *g_vt_category[] __asm__("??_7c_list_45d078@@6B@");
+extern void *g_vt_values[] __asm__("??_7c_variant_parameter_setting_list@@6B@");
+extern void *g_vt_values_screen[] __asm__("??_7c_variant_parameter_setting_screen@@6B@");
+
+typedef void *(PC_STDCALL *screen_load)(void *parameters);
+typedef void (PC_THISCALL *method_widget)(void *self, void *widget, long index);
+typedef void (PC_THISCALL *method_void)(void *self);
+static method_widget g_old_settings_v20, g_old_category_v20, g_old_values_v20;
+static method_void g_old_category_v17, g_old_values_v17, g_old_values_screen_v19;
+static int g_pc_installed;
+
+/* a widget's text set (the widget's text, then its set_text) */
+static void set_widget_text(void *widget, wchar16 *text)
+{
+	void *buffer;
+	if (!widget) return;
+	buffer = ((void *(PC_THISCALL *)(void *))(*(void ***)widget)[15])(widget);
+	if (buffer) ((void (PC_THISCALL *)(void *, wchar16 *))(*(void ***)buffer)[1])(buffer, text);
+}
+/* the record of an item widget, and the value it holds (the option or value plus one; 0: none) */
+static long item_value(void *list, void *item)
+{
+	long datum = AT(item, ITEM_DATUM, long);
+	void *record = datum != -1 ? g_pool_lookup(AT(list, LIST_POOL, void *), datum) : NULL;
+	return record ? AT(record, 4, long) : 0;
+}
+/* the list's records: count of them, each holding its index plus one; its item handler calling the method given */
+static void build_records(void *list, const char *name, long count, long handler, void *method)
+{
+	void *pool = g_data_new(name, count > 0 ? count : 1, 8);
+	AT(list, LIST_POOL, void *) = pool;
+	g_pool_ready(pool);
+	for (long i = 0; i < AT(pool, POOL_COUNT, long); i++)
+	{
+		long datum = g_pool_allocate(pool);
+		AT(AT(pool, POOL_RECORDS, char *), (datum & 0xffff) * 8 + 4, long) = i + 1;
+	}
+	AT(list, handler + HANDLER_METHOD, void *) = method;
+	g_delegate_register((char *)list + LIST_HANDLERS, (char *)list + handler);
+	g_widget_v1(list);
+}
+
+/* ---- Settings: the third item ---- */
+static void PC_THISCALL pc_settings_handle_item(void *list, void **controller, long *item)
+{
+	if ((short)*item == 2)
+	{	/* PC Options: the variant category screen in the main menu's channel, as the variant editor opens it
+		   (0x2b77f5), showing the category PC_CATEGORY */
+		unsigned char parameters[PARAMETERS_SIZE];
+		void *screen;
+		long controller_index = AT(*controller, 4, long);
+		if (!g_pool_lookup(AT(list, LIST_POOL, void *), *item)) return;
+		memset(parameters, 0, sizeof(parameters));
+		g_screen_request(parameters, 0, NULL, (short)(1 << controller_index), 5, 4, (long)(ULONG_PTR)g_load_category_screen);
+		screen = AT(parameters, PARAMETERS_LOAD, screen_load)(parameters);
+		if (screen) AT(screen, CATEGORY_SCREEN_ID, long) = PC_CATEGORY;
+		return;
+	}
+	g_settings_handle_item(list, controller, item);
+}
+/* the list's handler calls ours (which hands the first two items to the game's) */
+static void settings_take_handler(void *list)
+{
+	if (AT(list, SETTINGS_HANDLER + HANDLER_OWNER, void *) == list && AT(list, SETTINGS_HANDLER + HANDLER_METHOD, void *) == (void *)g_settings_handle_item)
+		AT(list, SETTINGS_HANDLER + HANDLER_METHOD, void *) = (void *)pc_settings_handle_item;
+}
+static long PC_THISCALL pc_settings_count(void *list) { settings_take_handler(list); return 3; }
+static void PC_THISCALL pc_settings_v20(void *list, void *item, long index)
+{
+	g_old_settings_v20(list, item, index);
+	settings_take_handler(list);
+	if ((short)AT(item, ITEM_DATUM, long) == 2)
+	{
+		static wchar16 text[] = { 'P', 'C', ' ', 'O', 'p', 't', 'i', 'o', 'n', 's', 0 };
+		set_widget_text(g_find_child(item, 6, 0, 0), text);
+	}
+}
+
+/* ---- the category screen: one row per option ---- */
+static void PC_THISCALL pc_category_handle_item(void *list, void **controller, long *item)
+{
+	void *record = g_pool_lookup(AT(list, LIST_POOL, void *), *item);
+	(void)controller;
+	if (record && AT(record, 4, long) > 0)
+		g_open_parameter_screen(PC_SETTING + AT(record, 4, long) - 1, 3, 4, AT(list, LIST_USER_FLAGS, unsigned short), 0);
+}
+static void PC_THISCALL pc_category_v17(void *list)
+{
+	if (AT(list, CATEGORY_ID, long) != PC_CATEGORY) { g_old_category_v17(list); return; }
+	build_records(list, "pc options list", h2n_pc_count(), CATEGORY_HANDLER, (void *)pc_category_handle_item);
+}
+static void PC_THISCALL pc_category_v20(void *list, void *item, long index)
+{
+	wchar16 text[0x100];
+	long option;
+	if (AT(list, CATEGORY_ID, long) != PC_CATEGORY) { g_old_category_v20(list, item, index); return; }
+	if ((option = item_value(list, item) - 1) < 0) return;
+	text[0] = 0; h2n_pc_name(option, text); set_widget_text(g_find_child(item, 6, 0, 0), text);
+	text[0] = 0; h2n_pc_value_name(option, -1, text); set_widget_text(g_find_child(item, 6, 1, 0), text);
+}
+
+/* ---- the parameter screen: the option's values ---- */
+static void PC_THISCALL pc_values_handle_item(void *list, void **controller, long *item)
+{
+	void *record = g_pool_lookup(AT(list, LIST_POOL, void *), *item);
+	(void)controller;
+	if (record && AT(record, 4, long) > 0) h2n_pc_choose(AT(list, VALUES_SETTING, long) - PC_SETTING, AT(record, 4, long) - 1);
+	g_start_animation(g_get_screen(list), 3);    /* the screen closes, as for a variant's value */
+}
+static void PC_THISCALL pc_values_v17(void *list)
+{
+	long setting = AT(list, VALUES_SETTING, long);
+	if (!IS_PC_SETTING(setting)) { g_old_values_v17(list); return; }
+	AT(list, VALUES_DEFINITION, void *) = NULL;
+	build_records(list, "pc option value list", h2n_pc_value_count(setting - PC_SETTING), VALUES_HANDLER, (void *)pc_values_handle_item);
+}
+static void PC_THISCALL pc_values_v20(void *list, void *item, long index)
+{
+	wchar16 text[0x100];
+	long setting = AT(list, VALUES_SETTING, long), value;
+	if (!IS_PC_SETTING(setting)) { g_old_values_v20(list, item, index); return; }
+	if ((value = item_value(list, item) - 1) < 0) return;
+	text[0] = 0; h2n_pc_value_name(setting - PC_SETTING, value, text); set_widget_text(g_find_child(item, 6, 0, 0), text);
+}
+static void PC_THISCALL pc_values_screen_v19(void *screen)
+{
+	void *list = (char *)screen + SCREEN_LIST;
+	long setting = AT(list, VALUES_SETTING, long), option, current;
+	wchar16 text[0x100];
+	struct { void *item; void *pool; long datum; long index; } iterator;   /* s_list_item_iterator */
+	if (!IS_PC_SETTING(setting)) { g_old_values_screen_v19(screen); return; }
+	option = setting - PC_SETTING;
+	text[0] = 0; h2n_pc_name(option, text); set_widget_text(g_find_child(screen, 6, 0, 0), text);
+	text[0] = 0; h2n_pc_description(option, text); set_widget_text(g_find_child(screen, 6, 2, 0), text);
+	current = h2n_pc_current(option);       /* the item of the value it has now has the focus */
+	iterator.item = NULL; iterator.pool = AT(list, LIST_POOL, void *); iterator.datum = -1; iterator.index = -1;
+	while (g_iterate(&iterator))
+		if (AT(iterator.item, 4, long) - 1 == current) { g_select_datum(list, iterator.datum); break; }
+	g_screen_v19(screen);
+}
+
+/* ---- at start: everything is checked first; nothing is changed unless all of it is as expected ---- */
+static int swap(void **slot, void *expected, void *ours, void **old)
+{
+	DWORD was;
+	if (*slot != expected) return 0;
+	if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &was)) return 0;
+	*old = *slot; *slot = ours;
+	VirtualProtect(slot, sizeof(*slot), was, &was);
+	return 1;
+}
+void h2n_pc_install(void)
+{
+	static const unsigned char pool_size[] = { 0x6a, 0x04, 0x6a, 0x02, 0x33, 0xdb, 0x5a };   /* push 4; push 2; xor ebx, ebx; pop edx */
+	unsigned char *at = NULL;
+	void *unused;
+	DWORD was;
+	const char *off = getenv("H2N_PCOPTIONS");
+	if (off && (!strcmp(off, "0") || !_stricmp(off, "off"))) { h2n_log("PC Options: off (H2N_PCOPTIONS)\n"); return; }
+	for (unsigned i = 0; i < 0x80; i++)
+		if (!memcmp(g_settings_list_construct + i, pool_size, sizeof(pool_size))) { at = g_settings_list_construct + i + 3; break; }
+	if (!at || g_vt_settings[19] != (void *)g_settings_count || g_vt_settings[20] != (void *)g_settings_v20
+		|| g_vt_category[17] != (void *)g_category_v17 || g_vt_category[20] != (void *)g_category_v20
+		|| g_vt_values[17] != (void *)g_values_v17 || g_vt_values[20] != (void *)g_values_v20 || g_vt_values_screen[19] != (void *)g_values_screen_v19)
+	{
+		h2n_log("PC Options: not added - the settings list's constructor or the screens' vtables are not as this build expects (%s)\n", at ? "a vtable" : "the constructor");
+		return;
+	}
+	if (!VirtualProtect(at, 1, PAGE_EXECUTE_READWRITE, &was)) { h2n_log("PC Options: not added - the constructor cannot be written\n"); return; }
+	*at = 3;                                /* the settings list's record pool: three records, the third PC Options */
+	VirtualProtect(at, 1, was, &was);
+	FlushInstructionCache(GetCurrentProcess(), at, 1);
+	swap(&g_vt_settings[19], g_settings_count, (void *)pc_settings_count, &unused);
+	swap(&g_vt_settings[20], g_settings_v20, (void *)pc_settings_v20, (void **)&g_old_settings_v20);
+	swap(&g_vt_category[17], g_category_v17, (void *)pc_category_v17, (void **)&g_old_category_v17);
+	swap(&g_vt_category[20], g_category_v20, (void *)pc_category_v20, (void **)&g_old_category_v20);
+	swap(&g_vt_values[17], g_values_v17, (void *)pc_values_v17, (void **)&g_old_values_v17);
+	swap(&g_vt_values[20], g_values_v20, (void *)pc_values_v20, (void **)&g_old_values_v20);
+	swap(&g_vt_values_screen[19], g_values_screen_v19, (void *)pc_values_screen_v19, (void **)&g_old_values_screen_v19);
+	g_pc_installed = 1;
+	h2n_log("PC Options: added to Settings (the game's variant screens 0xdd and 0xdf show the layer's options)\n");
+}

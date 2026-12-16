@@ -19,6 +19,7 @@ $items = @(
   @{ n='H2N_SCALE';     k='choice'; l='Window size (x 640x480)';             v=@('1','2','3');                     g='Picture' },
   @{ n='H2N_WIDE';      k='check';  l='Widescreen (16:9)';                   v='1';      g='Picture' },
   @{ n='H2N_HUDHIRES';  k='check';  l='High-res HUD and menu pictures (4x)'; v='1';      g='Picture' },
+  @{ n='H2N_HUDDUMP';  k='check';  l='High-res DEBUG (4x)'; v='1';      g='Picture' },
   @{ n='H2N_UNLOCK';    k='check';  l='Unlock frame rate in a game';         v='1';      g='Picture' },
   @{ n='H2N_VSYNC';     k='check';  l='VSync off: frames as fast as the PC can make them'; v='off'; g='Picture' },
   @{ n='H2N_FPS';       k='check';  l='FPS counter'; v='1';      g='Picture' },

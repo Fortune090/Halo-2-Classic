@@ -17,9 +17,16 @@ extern int h2n_v15;                     /* main.c: 0 = game version 1.0 (the dis
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <direct.h>
 #include "gfx.h"
 #include "gfx_aa.h"
 #include "gfx_dlss.h"
+
+/* Hi-res HUD/menu text: the game draws letters from a live font-cache bitmap; stb_truetype re-rasterizes each cached
+ * glyph from the real outline fonts (Conduit / Handel Gothic) into a 4x copy of that page, bound in its place. */
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
 
 void h2n_log(const char *format, ...);
 int h2n_env_int(const char *name, int otherwise);
@@ -665,6 +672,87 @@ static void text_pages_save(void)
 		free(pixels); free(row);
 	}
 	g_text_page_count = 0; g_text_vertex_lines = 0;
+}
+
+/* ---- Hi-res text (milestone 1): recover each on-screen glyph's character and its rectangle in the font-cache
+ * bitmap, read straight from the game's memory, to confirm the mapping before anything is re-rendered.
+ *   g_glyphs_storage (0x4b62a0 / 1.5 0x4c2ac0): +0x0c = s_bitmap_view* (the cache bitmap: +4 width, +6 height),
+ *     +0x10 = s_font_render_entry[512], each 8 bytes { long character_index; short x, y; } (x,y in the bitmap).
+ *   *(s_record_pool**) at 0x54d574 / 1.5 0x55c404: +0x20 maximum_count, +0x24 record size (0x38), +0x44 data.
+ *     record = s_font_character (0x38): +0x04 key.font_index, +0x08 key.character (Unicode), +0x20 header.width,
+ *     +0x22 header.height, +0x34 render_index (back to the entry). character_index indexes records as (& 0xffff).
+ * H2N_TEXTDIAG=<n>: every n frames, write the recovered glyphs - grouped into rows by y, in x order - to the log,
+ * so the on-screen text reads back as strings when the mapping is right. */
+struct glyph_rec { short x, y, w, h; unsigned font; unsigned ch; };
+static int glyph_cmp(const void *a, const void *b)
+{
+	const struct glyph_rec *p = a, *q = b;
+	if (p->y != q->y) return p->y - q->y;
+	return p->x - q->x;
+}
+static void text_glyphs_diag(void)
+{
+	static unsigned last_frame;
+	unsigned period = (unsigned)h2n_env_int("H2N_TEXTDIAG", 0);
+	const unsigned char *gs, *entries, *pool, *data, *bitmap;
+	struct glyph_rec g[256];
+	unsigned i, recsize, maxrec, n = 0, row_font = 0;
+	int prev_y, row_h = 0;
+	char line[700]; unsigned li;
+	if (!period && h2n_env_int("H2N_HUDDUMP", 0)) period = 180;   /* ride along with the dump the user already runs */
+	if (!period) return;
+	if (g_frame < last_frame + period) return;
+	gs = (const unsigned char *)H2N_VA(0x4b62a0u, 0x4c2ac0u);
+	pool = *(const unsigned char * const *)H2N_VA(0x54d574u, 0x55c404u);
+	if (!gs || !pool) return;
+	recsize = *(const unsigned *)(pool + 0x24);
+	maxrec  = *(const unsigned *)(pool + 0x20);
+	data    = *(const unsigned char * const *)(pool + 0x44);
+	bitmap  = *(const unsigned char * const *)(gs + 0x0c);
+	if (!data || recsize != 0x38)
+	{
+		static int told; if (!told) { told = 1; h2n_log("       text: H2N_TEXTDIAG: record pool looks wrong (size %#x, data %p)\n", recsize, (void *)data); }
+		return;
+	}
+	last_frame = g_frame;
+	entries = gs + 0x10;
+	for (i = 0; i < 512 && n < 256; i++)
+	{
+		const unsigned char *e = entries + i * 8;
+		unsigned ci = *(const unsigned *)e;
+		unsigned ri = ci & 0xffff;
+		const unsigned char *rec;
+		if (ci == 0xffffffffu || ri >= maxrec) continue;
+		rec = data + ri * recsize;
+		if (*(const unsigned *)(rec + 0x34) != i) continue;   /* render_index must point back to this entry */
+		g[n].x = *(const short *)(e + 4);
+		g[n].y = *(const short *)(e + 6);
+		g[n].w = *(const short *)(rec + 0x20);
+		g[n].h = *(const short *)(rec + 0x22);
+		g[n].font = *(const unsigned *)(rec + 0x04);
+		g[n].ch   = *(const unsigned *)(rec + 0x08);
+		n++;
+	}
+	qsort(g, n, sizeof g[0], glyph_cmp);
+	h2n_log("       text: frame %u: %u cached glyphs; bitmap %p %dx%d\n", g_frame, n, (void *)bitmap,
+		bitmap ? *(const short *)(bitmap + 4) : 0, bitmap ? *(const short *)(bitmap + 6) : 0);
+	li = 0; prev_y = -30000; row_font = 0;
+	for (i = 0; i < n; i++)
+	{
+		unsigned ch = g[i].ch;
+		if (g[i].y - prev_y > 3 && li)                       /* a new row */
+		{
+			line[li] = 0; h2n_log("       text:   font %u h%d [%s]\n", row_font, row_h, line); li = 0;
+		}
+		if (!li) { row_font = g[i].font; row_h = g[i].h; }    /* a row's font/height = its first glyph's */
+		prev_y = g[i].y;
+		if (li < sizeof line - 12)
+		{
+			if (ch >= 0x20 && ch < 0x7f) line[li++] = (char)ch;
+			else li += (unsigned)snprintf(line + li, sizeof line - li, "<%u>", ch);
+		}
+	}
+	if (li) { line[li] = 0; h2n_log("       text:   font %u h%d [%s]\n", row_font, row_h, line); }
 }
 
 /* ================================================================ byte code ==== */
@@ -1654,8 +1742,10 @@ typedef struct texture_entry
 	const unsigned char *memory;
 	unsigned format, width, height, depth, levels, cube, volume, content, checked_frame, used_frame, bytes;
 	unsigned hires;                     /* the Direct3D texture is 4x the game's sheet; width and height stay the game's */
-	unsigned no_hires;                  /* the sheet's pixels changed after they had settled: keep the game's size */
+	unsigned no_hires;                  /* the sheet's pixels change every frame (a glyph ring / video): keep the game's size */
 	unsigned confirmed;                 /* the same pixels were still there a frame later */
+	unsigned change_streak;             /* how many near-consecutive frames the pixels have been rewritten */
+	unsigned change_frame;              /* the last frame the pixels were seen to change */
 	IDirect3DBaseTexture9 *texture;
 	IDirect3DBaseTexture9 *staging;     /* 9Ex device (H2N_AA=dlss), where a format cannot be dynamic: filled here, then copied in */
 } texture_entry;
@@ -2029,10 +2119,18 @@ static void hud_weights(float t, float *weights)
 static unsigned char *hud_enlarge(const unsigned char *bgra, unsigned width, unsigned height)
 {
 	unsigned char *out;
-	unsigned x, y, channel;
+	unsigned x, y, channel, i, hidden = 0;
+	int packed;
 	if (!bgra || !width || !height || width > 512 || height > 512) return NULL;
 	out = (unsigned char *)malloc((size_t)width * height * 64);
 	if (!out) return NULL;
+	/* A sheet with real colour under zero alpha (on 2% or more of its texels) keeps data in its channels, not
+	   art: an emblem packs two designs, one in red/green and one in blue/alpha, and a meter keeps its fill
+	   order in colour. Its colour is enlarged plainly; weighting by alpha would wipe the red/green design
+	   wherever the blue/alpha one is empty (emblems drawn in the wrong colours). */
+	for (i = 0; i < width * height; i++)
+		if (!bgra[i * 4 + 3] && (bgra[i * 4] | bgra[i * 4 + 1] | bgra[i * 4 + 2])) hidden++;
+	packed = hidden * 50u >= width * height;
 	for (y = 0; y < height * 4; y++)
 	{
 		float sy = (y + 0.5f) * 0.25f - 0.5f, wy[4];
@@ -2065,13 +2163,13 @@ static unsigned char *hud_enlarge(const unsigned char *bgra, unsigned width, uns
 						weight = wy[row] * wx[column];
 						alpha = texel[3];
 						cover += alpha * weight;
-						for (channel = 0; channel < 3; channel++) value[channel] += texel[channel] * alpha * weight;
+						for (channel = 0; channel < 3; channel++) value[channel] += texel[channel] * (packed ? 1.0f : alpha) * weight;
 					}
 				}
 				out[(y * width * 4 + x) * 4 + 3] = (unsigned char)(cover < 0.0f ? 0 : cover > 255.0f ? 255 : cover + 0.5f);
 				for (channel = 0; channel < 3; channel++)
 				{
-					float colour = cover > 1.0f ? value[channel] / cover : 0.0f;
+					float colour = packed ? value[channel] : cover > 1.0f ? value[channel] / cover : 0.0f;
 					out[(y * width * 4 + x) * 4 + channel] = (unsigned char)(colour < 0.0f ? 0 : colour > 255.0f ? 255 : colour + 0.5f);
 				}
 			}
@@ -2101,18 +2199,146 @@ static int hud_store(texture_entry *e, const unsigned char *pixels, unsigned wid
 	if (e->staging) IDirect3DDevice9_UpdateTexture(g_device, e->staging, e->texture);
 	return 1;
 }
+/* A redrawn plate bound in place of the 4x enlargement. The game's decoded pixels (BGRA, the game's width and
+   height) are hashed; a plate whose hash and size are in .\h2classic\hud_hires\manifest.txt is drawn from the
+   named .bin (BGRA, four times as wide and tall) instead. The hash ignores the colour of fully clear texels, so a
+   redraw matches whatever a different map stored under alpha 0. H2N_HUDDUMP writes each plate's hash (and a BMP)
+   to .\h2classic\hud_dump, to learn the hashes of plates a redraw did not match. */
+typedef struct hud_override { unsigned key, width, height; char *path; } hud_override;
+static hud_override *g_hud_overrides;
+static unsigned g_hud_override_count;
+static int g_hud_overrides_loaded;
+static unsigned hud_plate_key(const unsigned char *bgra, unsigned width, unsigned height)
+{
+	unsigned h = 2166136261u, i, n = width * height;
+	for (i = 0; i < n; i++)
+	{
+		const unsigned char *p = bgra + i * 4;
+		unsigned char a = p[3], b = a ? p[0] : 0, g = a ? p[1] : 0, r = a ? p[2] : 0;
+		h = (h ^ b) * 16777619u; h = (h ^ g) * 16777619u; h = (h ^ r) * 16777619u; h = (h ^ a) * 16777619u;
+	}
+	return h;
+}
+static void hud_overrides_load(void)
+{
+	FILE *f;
+	char line[512];
+	unsigned n = 0;
+	if (g_hud_overrides_loaded) return;
+	g_hud_overrides_loaded = 1;
+	f = h2n_real_fopen(".\\h2classic\\hud_hires\\manifest.txt", "rb");
+	if (!f) return;
+	while (fgets(line, sizeof(line), f)) if (line[0] && line[0] != '#' && line[0] != '\n' && line[0] != '\r') n++;
+	rewind(f);
+	g_hud_overrides = (hud_override *)calloc(n ? n : 1, sizeof(hud_override));
+	if (!g_hud_overrides) { fclose(f); return; }
+	while (fgets(line, sizeof(line), f))
+	{
+		unsigned key, w, h;
+		char relp[400], full[512];
+		size_t i;
+		if (line[0] == '#' || line[0] == '\n' || line[0] == '\r' || !line[0]) continue;
+		if (sscanf(line, "%x %u %u %399[^\r\n]", &key, &w, &h, relp) != 4) continue;
+		for (i = 0; relp[i]; i++) if (relp[i] == '/') relp[i] = '\\';
+		snprintf(full, sizeof(full), ".\\h2classic\\hud_hires\\%s", relp);
+		g_hud_overrides[g_hud_override_count].key = key;
+		g_hud_overrides[g_hud_override_count].width = w;
+		g_hud_overrides[g_hud_override_count].height = h;
+		g_hud_overrides[g_hud_override_count].path = _strdup(full);
+		g_hud_override_count++;
+	}
+	fclose(f);
+	note("HUD hi-res: %u redrawn plates from .\\h2classic\\hud_hires\\manifest.txt", g_hud_override_count);
+}
+static const hud_override *hud_override_find(unsigned key, unsigned width, unsigned height)
+{
+	unsigned i;
+	hud_overrides_load();
+	for (i = 0; i < g_hud_override_count; i++)
+		if (g_hud_overrides[i].key == key && g_hud_overrides[i].width == width && g_hud_overrides[i].height == height)
+			return &g_hud_overrides[i];
+	return NULL;
+}
+static unsigned char *hud_override_pixels(const hud_override *o)
+{
+	FILE *f = o->path ? h2n_real_fopen(o->path, "rb") : NULL;
+	size_t want = (size_t)o->width * 4 * (size_t)o->height * 4 * 4, got;
+	unsigned char *buf;
+	if (!f) return NULL;
+	buf = (unsigned char *)malloc(want);
+	if (!buf) { fclose(f); return NULL; }
+	got = fread(buf, 1, want, f);
+	fclose(f);
+	if (got != want) { free(buf); return NULL; }
+	return buf;
+}
+static int huddump_on(void) { static int on = -1; if (on < 0) on = h2n_env_int("H2N_HUDDUMP", 0) ? 1 : 0; return on; }
+static void hud_dump(unsigned key, const unsigned char *bgra, unsigned width, unsigned height)
+{
+	static unsigned seen[8192], seen_n;
+	char name[128];
+	FILE *f;
+	unsigned x, y, size = 54 + width * height * 4, i;
+	for (i = 0; i < seen_n; i++) if (seen[i] == key) return;
+	if (seen_n < 8192) seen[seen_n++] = key;
+	_mkdir(".\\h2classic");
+	_mkdir(".\\h2classic\\hud_dump");
+	if ((f = h2n_real_fopen(".\\h2classic\\hud_dump\\seen.txt", "ab"))) { fprintf(f, "%08x %u %u\n", key, width, height); fclose(f); }
+	snprintf(name, sizeof(name), ".\\h2classic\\hud_dump\\plate_%08x_%ux%u.bmp", key, width, height);
+	if ((f = h2n_real_fopen(name, "wb")))
+	{
+		unsigned char header[54];
+		memset(header, 0, sizeof(header));
+		header[0] = 'B'; header[1] = 'M'; memcpy(header + 2, &size, 4); header[10] = 54; header[14] = 40;
+		memcpy(header + 18, &width, 4); memcpy(header + 22, &height, 4); header[26] = 1; header[28] = 32;
+		fwrite(header, 1, 54, f);
+		for (y = height; y-- > 0;)
+			for (x = 0; x < width; x++)
+			{
+				const unsigned char *p = bgra + (y * width + x) * 4;
+				unsigned c = p[0] | (p[1] << 8) | (p[2] << 16) | 0xff000000u;
+				fwrite(&c, 4, 1, f);
+			}
+		fclose(f);
+	}
+	/* raw BGRA (real alpha), top-down, width*height*4 bytes: the exact plate, for rebuilding hi-res overrides */
+	snprintf(name, sizeof(name), ".\\h2classic\\hud_dump\\plate_%08x_%ux%u.bin", key, width, height);
+	if ((f = h2n_real_fopen(name, "wb")))
+	{
+		fwrite(bgra, 1, (size_t)width * height * 4, f);
+		fclose(f);
+	}
+}
 static int hud_upgrade(texture_entry *e, const gx_texture *t)
 {
 	unsigned *src;
 	unsigned char *big;
+	const hud_override *ov;
+	unsigned key;
+	int redrawn = 0;
 	IDirect3DBaseTexture9 *kept = e->texture, *kept_staging = e->staging;
 	unsigned levels = e->levels;
 	src = (unsigned *)malloc((size_t)t->width * t->height * 4);
 	if (!src) return 0;
 	if (!hud_rgba(t, src)) { free(src); return 0; }
-	big = hud_enlarge((const unsigned char *)src, t->width, t->height);
+	key = hud_plate_key((const unsigned char *)src, t->width, t->height);
+	if (huddump_on()) hud_dump(key, (const unsigned char *)src, t->width, t->height);
+	ov = hud_override_find(key, t->width, t->height);
+	if (ov && (big = hud_override_pixels(ov)) != NULL) redrawn = 1;
+	else big = hud_enlarge((const unsigned char *)src, t->width, t->height);
 	free(src);
 	if (!big) return 0;
+	/* Debug aid (off by default): H2N_HUDTINT=1 tints redrawn plates magenta, to confirm an
+	   override is actually what is drawn on screen. Normal play leaves it off. */
+	if (redrawn && h2n_env_int("H2N_HUDTINT", 0))
+	{
+		unsigned n = t->width * 4 * t->height * 4, i;
+		for (i = 0; i < n; i++)
+		{
+			unsigned char *p = big + i * 4;
+			if (p[3] > 8) { p[0] = 255; p[1] = 0; p[2] = 255; } /* BGR: magenta */
+		}
+	}
 	e->texture = NULL;
 	e->staging = NULL;
 	if (!texture_create(e, t, levels, 4) || !hud_store(e, big, t->width * 4, t->height * 4))
@@ -2130,10 +2356,471 @@ static int hud_upgrade(texture_entry *e, const gx_texture *t)
 	free(big);
 	{
 		static unsigned told;
-		if (told++ < 12) note("HUD sheet %ux%u enlarged to %ux%u", t->width, t->height, t->width * 4, t->height * 4);
+		if (told++ < 400) note("HUD sheet %ux%u %s to %ux%u", t->width, t->height, redrawn ? "redrawn" : "enlarged", t->width * 4, t->height * 4);
 	}
 	return 1;
 }
+
+/* ================================================================ hi-res text ==== */
+/* The game rasterizes each letter once into a shared font-cache bitmap (A4R4G4B4, one 256x256 page) and draws quads
+ * that sample it; the upscaler leaves that page at 1x because it keeps changing. Instead we read the font cache from
+ * the game's memory - for each cached glyph, its Unicode character, its font and its rectangle in the page (see the
+ * offsets below, confirmed against the decompilation) - and re-rasterize every glyph from the real outline fonts into
+ * a 4x copy of the page. That copy is bound exactly as a 4x HUD plate is (the game's texture coordinates and the
+ * texel divisor stay the page's size, so the same quads sample the sharp copy). The vertex colour still tints it.
+ *   g_glyphs_storage (0x4b62a0 / 1.5 0x4c2ac0): +0x0c s_bitmap_view* (page: +4 width, +6 height),
+ *     +0x10 s_font_render_entry[512] { long character_index; short x, y; }.
+ *   *(s_record_pool**) 0x54d574 / 1.5 0x55c404: +0x20 maximum_count, +0x24 record size (0x38), +0x44 data.
+ *     record s_font_character (0x38): +0x04 key.font_index (a slot into the font table), +0x08 key.character,
+ *     +0x20 header.width, +0x22 header.height, +0x34 render_index. character_index indexes records as (& 0xffff). */
+typedef struct ttf_face { unsigned char *data; stbtt_fontinfo info; int ok; } ttf_face;
+static ttf_face g_face[2];          /* 0 = Conduit (HUD/menus/body), 1 = Handel Gothic (titles) */
+static int g_faces_tried;
+static const unsigned char *g_tp_memory;    /* the page we manage (its console memory) */
+static unsigned g_tp_built_content;         /* e->content at the last 4x build */
+/* one cached glyph as text_page_build sees it */
+typedef struct text_cell { short gx, gy, gw, gh; unsigned ch; int font, face, glyph, by0, by1, has_ink; float cx; } text_cell;
+static text_cell g_tp_cells[512];
+static float g_tmp_ratio[512];
+static int g_tmp_base[512];
+/* per font (index into the font table): one 4x outline scale and one baseline row inside its cells, and how many
+ * glyphs each estimate came from (an estimate is only replaced by one from at least as many glyphs) */
+static float g_font_scale[16];
+static int g_font_base[16], g_font_nscale[16], g_font_nbase[16], g_font_cellh[16];
+
+static unsigned char *text_read_file(const char *path, unsigned *size_out)
+{
+	FILE *f = h2n_real_fopen(path, "rb");
+	unsigned char *buf = NULL; long n;
+	if (!f) return NULL;
+	if (!fseek(f, 0, SEEK_END) && (n = ftell(f)) > 0 && !fseek(f, 0, SEEK_SET))
+	{
+		buf = (unsigned char *)malloc((size_t)n);
+		if (buf && fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); buf = NULL; }
+		else if (buf && size_out) *size_out = (unsigned)n;
+	}
+	fclose(f);
+	return buf;
+}
+static void text_faces_load(void)
+{
+	static const char *path[2] = { ".\\h2classic\\hud_hires\\fonts\\conduit.otf", ".\\h2classic\\hud_hires\\fonts\\handel.ttf" };
+	int i;
+	if (g_faces_tried) return;
+	g_faces_tried = 1;
+	for (i = 0; i < 2; i++)
+	{
+		unsigned sz = 0;
+		g_face[i].data = text_read_file(path[i], &sz);
+		if (g_face[i].data && stbtt_InitFont(&g_face[i].info, g_face[i].data, stbtt_GetFontOffsetForIndex(g_face[i].data, 0)))
+			g_face[i].ok = 1;
+		else { note("hi-res text: could not load %s (text stays low-res for it)", path[i]); free(g_face[i].data); g_face[i].data = NULL; }
+	}
+}
+/* A glyph record's key.font_index is the RESOLVED font id (the font files in load order, duplicates shared), not the
+ * font-table slot: function_1f490 looks glyphs up by g_4e28f4[slot]. Map id -> slot through the game's own table,
+ * then slot -> face by font_table.txt (0 fixedsys-9, 1 conduit-12, 2 handel_gothic-11, 3 handel_gothic-24,
+ * 4 conduit-13, 5 conduit-12, 6 conduit-13, 7 conduit-12, 8 MSLCD-14, 9 conduit-16, 10 handel_gothic-13). */
+static int text_table_slot_face(unsigned slot)
+{
+	switch (slot) { case 2: case 3: case 10: return 1;                               /* Handel Gothic */
+	case 1: case 4: case 5: case 6: case 7: case 9: return 0;                        /* Conduit */
+	default: return -1; }                                                            /* fixedsys, MSLCD, unknown */
+}
+static int text_slot_face(unsigned id)   /* resolved font id -> outline face, or -1 to leave the glyph alone */
+{
+	const long *table = (const long *)H2N_VA(0x4e28f4u, 0x4ef1c4u);
+	unsigned s;
+	if (table)
+		for (s = 0; s < 11; s++)
+			if (table[s] == (long)id) return text_table_slot_face(s);
+	/* the table not filled yet: the ids as the stock font_table.txt resolves them (unique files in load order) */
+	switch (id) { case 2: case 3: case 7: return 1;                                  /* handel_gothic-11, -24, -13 */
+	case 1: case 4: case 6: return 0;                                                /* conduit-12, -13, -16 */
+	default: return -1; }                                                            /* 0 fixedsys, 5 MSLCD */
+}
+/* the live font-cache page: A4R4G4B4 and the same size as g_glyphs_storage's bitmap view */
+static int text_is_font_page(const gx_texture *t)
+{
+	const unsigned char *gs, *bmp;
+	if ((t->format != 0x04 && t->format != 0x1d) || t->cube || t->volume || !t->width || !t->height) return 0;
+	gs = (const unsigned char *)H2N_VA(0x4b62a0u, 0x4c2ac0u);
+	if (!gs) return 0;
+	bmp = *(const unsigned char * const *)(gs + 0x0c);
+	if (!bmp) return 0;
+	return t->width == (unsigned)*(const unsigned short *)(bmp + 4) && t->height == (unsigned)*(const unsigned short *)(bmp + 6);
+}
+/* one glyph re-rasterised from its outline the way a real font render does it: at its FONT's one shared scale, sitting
+ * on its font's one shared baseline (base4, 4x page rows), centred horizontally on the original glyph's coverage-
+ * weighted centre (centre4, 4x page columns; sub-pixel exact, so spacing is the game's own). Every glyph of a line
+ * therefore has the same size and baseline - no per-glyph fitting, which is what made letters wobble. White with the
+ * coverage in alpha so the vertex colour tints it. big is BGRA, top-down. Returns 0 if there is nothing to draw (the
+ * caller then keeps the original pixels, so nothing vanishes). */
+static int text_blit_glyph(unsigned char *big, unsigned w4, unsigned h4, ttf_face *face, int glyph, float scale, float base4, float centre4, int has_centre, int cell_x4)
+{
+	int ix0, iy0, ix1, iy1, gw, gh, ox, oy, x, y;
+	unsigned char *gbm;
+	double sum = 0.0, sumx = 0.0;
+	if (glyph == 0 || scale <= 0.0f) return 0;
+	stbtt_GetGlyphBitmapBox(&face->info, glyph, scale, scale, &ix0, &iy0, &ix1, &iy1);
+	gw = ix1 - ix0; gh = iy1 - iy0;
+	if (gw <= 0 || gh <= 0) return 0;
+	gbm = (unsigned char *)malloc((size_t)gw * gh);
+	if (!gbm) return 0;
+	stbtt_MakeGlyphBitmap(&face->info, gbm, gw, gh, gw, scale, scale, glyph);
+	for (y = 0; y < gh; y++)
+		for (x = 0; x < gw; x++) { double a = gbm[y * gw + x]; sum += a; sumx += a * (x + 0.5); }
+	if (has_centre && sum > 0.0) ox = (int)floor(centre4 - sumx / sum + 0.5);
+	else ox = cell_x4 + ix0;                       /* no original ink to centre on: pen at the cell's left */
+	oy = (int)floor(base4 + 0.5f) + iy0;           /* iy0 = top of the glyph relative to the baseline */
+	for (y = 0; y < gh; y++)
+	{
+		int dy = oy + y;
+		if (dy < 0 || (unsigned)dy >= h4) continue;
+		for (x = 0; x < gw; x++)
+		{
+			int dx = ox + x;
+			unsigned char a = gbm[y * gw + x];
+			unsigned char *p;
+			if (!a || dx < 0 || (unsigned)dx >= w4) continue;
+			p = big + ((size_t)dy * w4 + dx) * 4;
+			if (a >= p[3]) { p[0] = p[1] = p[2] = 255; p[3] = a; }   /* white + coverage (keep the strongest if cells touch) */
+		}
+	}
+	free(gbm);
+	return 1;
+}
+/* Hi-res icon glyphs. The game's fonts carry the inline icons of its text (controller buttons, weapons, medals,
+ * player colours: U+E000-E131) as coloured bitmap glyphs. .\h2classic\hud_hires\fonts\icons\ holds the same fonts at
+ * twice the size (the "OG Xbox buttons" Conduit set, the game's own font format), whose icons are real 2x redraws. An
+ * icon is taken from there when one of those fonts has the same character at exactly twice the game's cell. Font file
+ * (font_loading.cpp): +0x400 u32[65536] character -> record index; +0x40400 records of 16 bytes { short advance;
+ * ushort packed_size; short width, height, origin_x, origin_y; ulong data offset }; the data is run-length coded
+ * A4R4G4B4, decoded by icon_decode (a port of the game's function_122610). */
+typedef struct icon_font { unsigned char *data; unsigned size, missing; } icon_font;
+static icon_font g_icon_fonts[3];
+static int g_icon_fonts_tried;
+static void icon_fonts_load(void)
+{
+	static const char *names[3] = { "conduit-12", "conduit-13", "conduit-9" };
+	int i;
+	if (g_icon_fonts_tried) return;
+	g_icon_fonts_tried = 1;
+	for (i = 0; i < 3; i++)
+	{
+		char path[260];
+		FILE *f;
+		long n;
+		snprintf(path, sizeof(path), ".\\h2classic\\hud_hires\\fonts\\icons\\%s", names[i]);
+		if (!(f = h2n_real_fopen(path, "rb"))) continue;
+		fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+		if (n > 0x40400 && (g_icon_fonts[i].data = (unsigned char *)malloc((size_t)n)) != NULL)
+		{
+			if (fread(g_icon_fonts[i].data, 1, (size_t)n, f) == (size_t)n)
+			{
+				g_icon_fonts[i].size = (unsigned)n;
+				memcpy(&g_icon_fonts[i].missing, g_icon_fonts[i].data + 0x400, 4);   /* U+0000's entry: "no glyph" */
+			}
+			else { free(g_icon_fonts[i].data); g_icon_fonts[i].data = NULL; }
+		}
+		fclose(f);
+	}
+	for (i = 0; i < 3 && !g_icon_fonts[i].size; i++) {}
+	note("hi-res icons: %s", i < 3 ? "2x icon fonts loaded from .\\h2classic\\hud_hires\\fonts\\icons" : "no icon fonts (icons are smoothed instead)");
+}
+static unsigned icon_pixel(unsigned alpha, unsigned colour) { return ((((alpha << 1) | (alpha & 1)) << 12) | colour) & 0xffffu; }
+/* decodes packed A4R4G4B4 into out (n pixels, BGRA); returns the number of pixels the data holds */
+static unsigned icon_decode(const unsigned char *src, unsigned size, unsigned *out, unsigned n)
+{
+	unsigned i = 0, count = 0, colour = 0xfff, k, run;
+	unsigned short px[8];
+	while (i < size)
+	{
+		unsigned code = src[i], type = code >> 6, m = 0;
+		if (type > 1)
+		{
+			px[m++] = (unsigned short)icon_pixel((code >> 3) & 7, colour);
+			if (type != 2) px[m++] = (unsigned short)icon_pixel(code & 7, colour);
+			else
+			{
+				static const unsigned char runs[8] = { 0, 4, 3, 2, 5, 4, 3, 2 }, solid[8] = { 0, 1, 1, 1, 0, 0, 0, 0 };
+				for (k = 0; k < runs[code & 7]; k++) px[m++] = (unsigned short)(solid[code & 7] ? colour | 0xf000u : colour);
+			}
+			i++;
+		}
+		else
+		{
+			run = code & 0x3f;
+			if (run == 0 && type == 0)
+			{
+				unsigned v;
+				if (i + 2 >= size) break;
+				v = src[i + 1] * 256u + src[i + 2];
+				colour = v & 0xfff;
+				px[m++] = (unsigned short)v;
+				i += 3;
+			}
+			else
+			{
+				unsigned p = icon_pixel(type == 0 ? 0 : 7, colour);
+				for (k = 0; k < run; k++, count++)
+					if (out && count < n) out[count] = p;
+				i++;
+				continue;
+			}
+		}
+		for (k = 0; k < m; k++, count++)
+			if (out && count < n) out[count] = px[k];
+	}
+	if (out)        /* A4R4G4B4 -> BGRA */
+		for (k = 0; k < n && k < count; k++)
+		{
+			unsigned v = out[k];
+			out[k] = ((v & 15) * 17) | (((v >> 4) & 15) * 17) << 8 | (((v >> 8) & 15) * 17) << 16 | ((v >> 12) * 17) << 24;
+		}
+	return count;
+}
+/* the 2x glyph of character ch whose bitmap is exactly w2 x h2, decoded to BGRA (caller frees), or NULL */
+static unsigned *icon_glyph(unsigned ch, int w2, int h2)
+{
+	int i;
+	icon_fonts_load();
+	if (ch < 0xe000 || ch > 0xf8ff) return NULL;
+	for (i = 0; i < 3; i++)
+	{
+		const icon_font *f = &g_icon_fonts[i];
+		unsigned index, offset, n;
+		const unsigned char *r;
+		short w, h;
+		unsigned short packed;
+		unsigned *out;
+		if (!f->size) continue;
+		memcpy(&index, f->data + 0x400 + ch * 4, 4);
+		if (index == f->missing || 0x40400u + (index + 1) * 16u > f->size) continue;
+		r = f->data + 0x40400 + index * 16;
+		memcpy(&packed, r + 2, 2); memcpy(&w, r + 4, 2); memcpy(&h, r + 6, 2); memcpy(&offset, r + 12, 4);
+		if (w != w2 || h != h2 || offset >= f->size || packed > f->size - offset) continue;
+		n = (unsigned)w * (unsigned)h;
+		if (!(out = (unsigned *)malloc((size_t)n * 4))) return NULL;
+		if (icon_decode(f->data + offset, packed, out, n) == n) return out;
+		free(out);
+	}
+	return NULL;
+}
+/* fall back for a glyph we do not re-render (a font we do not map, or a character the outline lacks - the inline
+ * weapon/button icons of HUD messages): the 2x icon redraw when there is one (enlarged 8x and halved to the 4x page),
+ * else the game's own cell enlarged 4x with the HUD plates' smooth cubic (hud_enlarge), so it is not drawn as blocks;
+ * nearest 4x only if neither can be done. Colour under zero alpha is cleared first: in a glyph it is not data, and
+ * left in it would make hud_enlarge take the glyph for a packed sheet. page is BGRA. */
+static void text_copy_cell(unsigned char *big, unsigned w4, const unsigned *page, unsigned pw, int gx, int gy, int gw, int gh, unsigned ch)
+{
+	int sx, sy, dx, dy;
+	unsigned *cell, *hi;
+	if (gw <= 0 || gh <= 0) return;
+	if ((hi = icon_glyph(ch, gw * 2, gh * 2)) != NULL)
+	{
+		unsigned char *up;
+		int i, W = gw * 4, H = gh * 4;
+		for (i = 0; i < gw * gh * 4; i++) if (!(hi[i] >> 24)) hi[i] = 0;
+		up = hud_enlarge((const unsigned char *)hi, (unsigned)gw * 2, (unsigned)gh * 2);      /* 8x the cell */
+		free(hi);
+		if (up)
+		{
+			for (sy = 0; sy < H; sy++)
+				for (sx = 0; sx < W; sx++)
+				{
+					float a = 0, c[3] = { 0, 0, 0 };
+					unsigned char *o = big + ((size_t)(gy * 4 + sy) * w4 + (size_t)(gx * 4 + sx)) * 4;
+					int j;
+					for (dy = 0; dy < 2; dy++)
+						for (dx = 0; dx < 2; dx++)
+						{
+							const unsigned char *p = up + ((size_t)(sy * 2 + dy) * (size_t)(W * 2) + (size_t)(sx * 2 + dx)) * 4;
+							a += p[3];
+							for (j = 0; j < 3; j++) c[j] += p[j] * (float)p[3];
+						}
+					for (j = 0; j < 3; j++) o[j] = (unsigned char)(a > 0 ? c[j] / a + 0.5f : 0);
+					o[3] = (unsigned char)(a / 4 + 0.5f);
+				}
+			free(up);
+			return;
+		}
+	}
+	cell = (unsigned *)malloc((size_t)gw * gh * 4);
+	if (cell)
+	{
+		unsigned char *up;
+		int i;
+		for (sy = 0; sy < gh; sy++)
+			memcpy(cell + (size_t)sy * gw, page + (size_t)(gy + sy) * pw + gx, (size_t)gw * 4);
+		for (i = 0; i < gw * gh; i++) if (!(cell[i] >> 24)) cell[i] = 0;
+		up = hud_enlarge((const unsigned char *)cell, (unsigned)gw, (unsigned)gh);
+		free(cell);
+		if (up)
+		{
+			for (sy = 0; sy < gh * 4; sy++)
+				memcpy(big + ((size_t)(gy * 4 + sy) * w4 + (size_t)gx * 4) * 4, up + (size_t)sy * gw * 16, (size_t)gw * 16);
+			free(up);
+			return;
+		}
+	}
+	for (sy = 0; sy < gh; sy++)
+		for (sx = 0; sx < gw; sx++)
+		{
+			unsigned px = page[(size_t)(gy + sy) * pw + (gx + sx)];
+			for (dy = 0; dy < 4; dy++)
+				for (dx = 0; dx < 4; dx++)
+					*(unsigned *)(big + ((size_t)((gy + sy) * 4 + dy) * w4 + ((gx + sx) * 4 + dx)) * 4) = px;
+		}
+}
+/* (re)build the 4x copy of the page from the font cache and bind it as e->texture, mirroring hud_upgrade's safe swap */
+static void text_page_build(texture_entry *e, const gx_texture *t)
+{
+	unsigned w4 = t->width * 4, h4 = t->height * 4;
+	const unsigned char *gs, *entries, *pool, *data;
+	unsigned recsize, maxrec, i, levels = e->levels ? e->levels : 1;
+	unsigned char *big;
+	unsigned *page;                       /* the live page decoded to linear BGRA: the real ink box of each glyph */
+	IDirect3DBaseTexture9 *kept, *kept_staging;
+	unsigned n_drawn = 0, n_copied = 0, n_mapped = 0;   /* diag */
+	text_cell *cells = g_tp_cells;
+	int ncells, f;
+	text_faces_load();
+	{ static unsigned told; if (told++ < 2) note("hi-res text: page %ux%u fmt %#x faces conduit=%d handel=%d", t->width, t->height, t->format, g_face[0].ok, g_face[1].ok); }
+	if (!g_face[0].ok && !g_face[1].ok) return;
+	gs = (const unsigned char *)H2N_VA(0x4b62a0u, 0x4c2ac0u);
+	pool = *(const unsigned char * const *)H2N_VA(0x54d574u, 0x55c404u);
+	if (!gs || !pool) return;
+	recsize = *(const unsigned *)(pool + 0x24);
+	maxrec  = *(const unsigned *)(pool + 0x20);
+	data    = *(const unsigned char * const *)(pool + 0x44);
+	if (!data || recsize != 0x38) return;
+	entries = gs + 0x10;
+	big = (unsigned char *)calloc((size_t)w4 * h4, 4);
+	if (!big) return;
+	page = (unsigned *)malloc((size_t)t->width * t->height * 4);
+	if (page && !hud_rgba(t, page)) { free(page); page = NULL; }
+	/* Pass 1: every cached glyph - its cell, its font, its outline glyph, and from the original page its ink rows (at
+	 * 50% coverage, which is where an anti-aliased edge really is) and its coverage-weighted horizontal centre. */
+	ncells = 0;
+	for (i = 0; i < 512; i++)
+	{
+		const unsigned char *ent = entries + i * 8, *rec;
+		unsigned ci = *(const unsigned *)ent, ri = ci & 0xffff;
+		text_cell *c;
+		int x, y;
+		double sum = 0.0, sumx = 0.0;
+		if (ci == 0xffffffffu || ri >= maxrec) continue;
+		rec = data + (size_t)ri * recsize;
+		if (*(const unsigned *)(rec + 0x34) != i) continue;
+		c = &cells[ncells];
+		c->font = (int)*(const unsigned *)(rec + 0x04);
+		c->ch = *(const unsigned *)(rec + 0x08);
+		c->gx = *(const short *)(ent + 4); c->gy = *(const short *)(ent + 6);
+		c->gw = *(const short *)(rec + 0x20); c->gh = *(const short *)(rec + 0x22);
+		if (c->gw <= 0 || c->gh <= 0 || c->gx < 0 || c->gy < 0 || (unsigned)(c->gx + c->gw) > t->width || (unsigned)(c->gy + c->gh) > t->height) continue;
+		c->face = (c->font >= 0 && c->font < 16) ? text_slot_face((unsigned)c->font) : -1;
+		if (c->face >= 0 && !g_face[c->face].ok) c->face = -1;
+		c->glyph = c->face >= 0 ? stbtt_FindGlyphIndex(&g_face[c->face].info, (int)c->ch) : 0;
+		c->by0 = c->gh; c->by1 = -1; c->cx = 0.0f; c->has_ink = 0;
+		if (page)
+			for (y = 0; y < c->gh; y++)
+				for (x = 0; x < c->gw; x++)
+				{
+					unsigned a = page[(size_t)(c->gy + y) * t->width + (c->gx + x)] >> 24;
+					sum += a; sumx += a * (x + 0.5);
+					if (a >= 128) { if (y < c->by0) c->by0 = y; if (y > c->by1) c->by1 = y; }
+				}
+		if (sum > 0.0) { c->cx = (float)(sumx / sum); c->has_ink = 1; }
+		ncells++;
+	}
+	/* Pass 2: per font, ONE scale (median over its glyphs of original ink height / outline ink height) and ONE baseline
+	 * (the commonest bottom edge among letters and digits without descenders). Kept across rebuilds - a font's metrics
+	 * never change - and only replaced by an estimate from at least as many glyphs, so the size does not drift. */
+	for (f = 0; f < 16; f++)
+	{
+		int n = 0, nb = 0, j, k, face = -1, cellh = 0;
+		float ref = 0.0f;
+		for (j = 0; j < ncells; j++)
+		{
+			text_cell *c = &cells[j];
+			int ix0, iy0, ix1, iy1, h;
+			if (c->font != f || c->face < 0 || !c->glyph || c->by1 < c->by0) continue;
+			if (face < 0) { face = c->face; ref = stbtt_ScaleForPixelHeight(&g_face[face].info, 1000.0f); cellh = c->gh; }
+			h = c->by1 - c->by0 + 1;
+			stbtt_GetGlyphBitmapBox(&g_face[face].info, c->glyph, ref, ref, &ix0, &iy0, &ix1, &iy1);
+			if (h >= 4 && iy1 > iy0) g_tmp_ratio[n++] = (float)h / (float)(iy1 - iy0);
+			if (c->ch < 128 && ((c->ch >= '0' && c->ch <= '9') || (c->ch >= 'A' && c->ch <= 'Z') || (c->ch >= 'a' && c->ch <= 'z')) && !strchr("gjpqyQJ", (int)c->ch))
+				g_tmp_base[nb++] = c->by1 + 1;
+		}
+		if (face < 0) continue;
+		if (g_font_cellh[f] != cellh) { g_font_cellh[f] = cellh; g_font_nscale[f] = 0; g_font_nbase[f] = 0; }
+		if (n > 0 && n >= g_font_nscale[f])
+		{
+			for (j = 1; j < n; j++) { float v = g_tmp_ratio[j]; for (k = j - 1; k >= 0 && g_tmp_ratio[k] > v; k--) g_tmp_ratio[k + 1] = g_tmp_ratio[k]; g_tmp_ratio[k + 1] = v; }
+			g_font_scale[f] = ref * 4.0f * ((n & 1) ? g_tmp_ratio[n / 2] : 0.5f * (g_tmp_ratio[n / 2 - 1] + g_tmp_ratio[n / 2]));
+			g_font_nscale[f] = n;
+		}
+		if (nb > 0 && nb >= g_font_nbase[f])
+		{
+			int best = g_tmp_base[0], bestn = 0;
+			for (j = 0; j < nb; j++)
+			{
+				int cnt = 0;
+				for (k = 0; k < nb; k++) cnt += g_tmp_base[k] == g_tmp_base[j];
+				if (cnt > bestn || (cnt == bestn && g_tmp_base[j] > best)) { bestn = cnt; best = g_tmp_base[j]; }
+			}
+			g_font_base[f] = best;
+			g_font_nbase[f] = nb;
+		}
+	}
+	/* Pass 3: draw. Glyphs we cannot re-render keep the original pixels (nearest 4x), so no text ever vanishes. */
+	for (i = 0; i < (unsigned)ncells; i++)
+	{
+		text_cell *c = &cells[i];
+		int drawn = 0;
+		if (c->face >= 0 && c->glyph && c->font >= 0 && c->font < 16 && g_font_nscale[c->font] > 0)
+		{
+			float base = g_font_nbase[c->font] > 0 ? (float)g_font_base[c->font] : (float)(c->by1 >= c->by0 ? c->by1 + 1 : c->gh);
+			n_mapped++;
+			drawn = text_blit_glyph(big, w4, h4, &g_face[c->face], c->glyph, g_font_scale[c->font],
+				(float)(c->gy + base) * 4.0f, (float)(c->gx + c->cx) * 4.0f, c->has_ink, c->gx * 4);
+			if (drawn) n_drawn++;
+		}
+		if (!drawn && page) { text_copy_cell(big, w4, page, t->width, c->gx, c->gy, c->gw, c->gh, c->ch); n_copied++; }
+	}
+	{ static unsigned told; if (told++ < 2) note("hi-res text: built page - mapped %u, re-rendered %u, copied-original %u", n_mapped, n_drawn, n_copied); }
+	{
+		static unsigned told;
+		if (told++ < 3)
+			for (f = 0; f < 16; f++)
+				if (g_font_nscale[f]) note("hi-res text: font %d cell h%d: scale %.5f (from %d glyphs), baseline row %d (from %d)", f, g_font_cellh[f], g_font_scale[f], g_font_nscale[f], g_font_base[f], g_font_nbase[f]);
+	}
+	free(page);
+	kept = e->texture; kept_staging = e->staging;
+	e->texture = NULL; e->staging = NULL;
+	if (!texture_create(e, t, levels, 4) || !hud_store(e, big, w4, h4))
+	{
+		texture_drop(&e->texture, &e->staging);
+		e->texture = kept; e->staging = kept_staging;      /* keep what was there (the 1x page) */
+	}
+	else
+	{
+		texture_drop(&kept, &kept_staging);
+		e->levels = levels; e->hires = 1; g_tp_built_content = e->content;
+	}
+	free(big);
+}
+/* called from texture_for for the font-cache page: build/refresh the 4x copy, return it in place of the page */
+static IDirect3DBaseTexture9 *text_page_texture(texture_entry *e, const gx_texture *t, int *enlarged)
+{
+	if (e->memory != g_tp_memory) { g_tp_memory = e->memory; g_tp_built_content = ~e->content; }
+	if (!e->hires || e->content != g_tp_built_content) text_page_build(e, t);
+	e->used_frame = g_frame;
+	*enlarged = e->hires ? 1 : 0;
+	return e->texture;
+}
+
 static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *enlarged)
 {
 	unsigned slot = (unsigned)(((size_t)t->memory >> 4) * 2654435761u) % TEXTURE_SLOTS, probe;
@@ -2180,7 +2867,7 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 	if (!e->texture)
 	{
 		e->format = t->format; e->width = t->width; e->height = t->height; e->depth = t->depth; e->levels = levels; e->cube = t->cube; e->volume = t->volume;
-		e->hires = 0; e->no_hires = 0; e->confirmed = 0;
+		e->hires = 0; e->no_hires = 0; e->confirmed = 0; e->change_streak = 0; e->change_frame = 0;
 		if (!texture_create(e, t, levels, 1))
 		{
 			note("a %ux%ux%u texture (format %#x, %u levels) could not be created", t->width, t->height, t->depth, t->format, levels);
@@ -2197,12 +2884,21 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 		e->checked_frame = g_frame;
 		if (content != e->content)
 		{
-			/* settled once, then rewritten: a glyph ring, not a static sheet */
-			if (e->confirmed || e->hires) e->no_hires = 1;
-			e->confirmed = 0;
+			/* Rewritten after it had settled. An occasional change (a reticle swapping to another
+			 * variant) is still a static sheet: rebuild at 1x, then immediately re-upgrade with the
+			 * new pixels so the low-res sheet is never shown. Only sheets that keep changing on
+			 * near-consecutive frames (a glyph ring / video) skip the upgrade while they churn;
+			 * once they settle again, change_streak resets below and they can be upgraded. */
+			if (g_frame - e->change_frame <= 2) e->change_streak++;
+			else e->change_streak = 1;
+			e->change_frame = g_frame;
 			e->content = content;
 			if (e->hires)
 			{
+				{
+					static unsigned told;
+					if (told++ < 40) note("HUD sheet %ux%u changed (streak %u): rebuilding%s", t->width, t->height, e->change_streak, e->change_streak < 4 ? " and re-upgrading" : " (churning, left at 1x)");
+				}
 				texture_drop(&e->texture, &e->staging);
 				e->hires = 0;
 				if (!texture_create(e, t, levels, 1))
@@ -2213,9 +2909,21 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 				}
 			}
 			upload(e, t);
+			if (e->change_streak < 4 && hud_sheet(t))
+			{
+				e->confirmed = 1;
+				hud_upgrade(e, t);
+			}
+			else e->confirmed = 0;
 		}
-		else e->confirmed = 1;
+		else
+		{
+			e->confirmed = 1;
+			e->change_streak = 0;   /* settled: allow upgrade again after a churn */
+		}
 	}
+	if (e->texture && hudhires_on() && h2n_env_int("H2N_HUDTEXT", 1) && text_is_font_page(t))
+		return text_page_texture(e, t, enlarged);     /* the letters' page: bind a 4x copy redrawn from the outline fonts */
 	if (e->texture && e->confirmed && !e->no_hires && !e->hires && hud_sheet(t))
 		hud_upgrade(e, t);
 	e->used_frame = g_frame;
@@ -3670,6 +4378,7 @@ void gx_present(const gx_surface *back)
 		h2n_log("       picture: frame %u: the back buffer is the game's memory %p; %u draws\n", g_frame, back ? back->memory : NULL, g_draws);
 		shot = 1;
 	}
+	text_glyphs_diag();   /* H2N_TEXTDIAG: recover on-screen glyphs from the font cache (hi-res text, milestone 1) */
 	source = back ? target_find(back->memory) : NULL;
 	if (back && back->memory && !presented(back->memory)) { for (i = 0; i < 4 && g_presented[i]; i++) { } g_presented[i < 4 ? i : 3] = back->memory; }
 	if (g_scene_notes && g_scene_notes <= 4 && aa_mode() != AA_OFF) { static unsigned told; if (told < 4) { told++; note("anti-aliasing: frame %u shows the game's memory %p", g_frame, back ? back->memory : NULL); } }
