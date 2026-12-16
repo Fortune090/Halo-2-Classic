@@ -2515,7 +2515,9 @@ static int text_is_pixel_font(unsigned id)
 static int text_is_font_page(const gx_texture *t)
 {
 	const unsigned char *gs, *bmp;
-	if ((t->format != 0x04 && t->format != 0x1d) || t->cube || t->volume || !t->width || !t->height) return 0;
+	/* the page has one level: a mipmapped A4R4G4B4 256x256 is a model's skin (03a's Shade turret drew black when its
+	   skin was taken for the letters' page) */
+	if ((t->format != 0x04 && t->format != 0x1d) || t->cube || t->volume || !t->width || !t->height || t->levels > 1) return 0;
 	gs = (const unsigned char *)H2N_VA(0x4b62a0u, 0x4c2ac0u);
 	if (!gs) return 0;
 	bmp = *(const unsigned char * const *)(gs + 0x0c);
