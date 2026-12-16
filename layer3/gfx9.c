@@ -2062,11 +2062,11 @@ static unsigned depth_format_bits(unsigned f)    /* (s10k) the console's depth b
  * A sheet whose pixels change after they have settled — the glyph ring — is put back at the game's size and
  * left there. The first frame a sheet is seen it is drawn as the game uploaded it; the next frame, if those
  * pixels are still there and a HUD or menu picture is drawing, it is enlarged. */
+static int g_hudhires = -1;
 static int hudhires_on(void)
 {
-	static int on = -1;
-	if (on < 0) on = h2n_env_int("H2N_HUDHIRES", 0) ? 1 : 0;
-	return on;
+	if (g_hudhires < 0) g_hudhires = h2n_env_int("H2N_HUDHIRES", 0) ? 1 : 0;
+	return g_hudhires;
 }
 static int hud_sheet(const gx_texture *t)
 {
@@ -2309,6 +2309,66 @@ static void hud_dump(unsigned key, const unsigned char *bgra, unsigned width, un
 		fclose(f);
 	}
 }
+/* Upgraded sheets remembered by their pixels. When the game rewrites a sheet (a bitmap streamed in again, often to
+ * another place, or a sheet swapped between a few variants), it used to fall back to the game's size until it was
+ * upgraded again - a frame or more, and while it kept changing, the whole time. Pixels that were upgraded before get
+ * the same 4x texture back at once. Least recently used out first; at most HIRES_CACHE_BYTES (the game is 32-bit).
+ * The letters' page is not kept (it has its own path, and its pixels rarely repeat). */
+#define HIRES_CACHE 256
+#define HIRES_CACHE_BYTES (64u << 20)
+typedef struct hires_cached { unsigned content, format, width, height, used_frame, bytes; IDirect3DBaseTexture9 *texture; } hires_cached;
+static hires_cached g_hc[HIRES_CACHE];
+static unsigned g_hc_bytes, g_hc_hits;
+static int text_is_font_page(const gx_texture *t);
+static void hires_cache_clear(void)
+{
+	unsigned i;
+	for (i = 0; i < HIRES_CACHE; i++)
+		if (g_hc[i].texture) { IDirect3DBaseTexture9_Release(g_hc[i].texture); g_hc[i].texture = NULL; }
+	g_hc_bytes = 0;
+}
+static IDirect3DBaseTexture9 *hires_cache_get(const gx_texture *t, unsigned content)
+{
+	unsigned i;
+	for (i = 0; i < HIRES_CACHE; i++)
+	{
+		hires_cached *c = &g_hc[i];
+		if (c->texture && c->content == content && c->format == t->format && c->width == t->width && c->height == t->height)
+		{
+			c->used_frame = g_frame;
+			IDirect3DBaseTexture9_AddRef(c->texture);
+			if (g_hc_hits++ < 20) note("HUD sheet %ux%u: pixels seen before, its 4x copy used again", t->width, t->height);
+			return c->texture;
+		}
+	}
+	return NULL;
+}
+static void hires_cache_put(const texture_entry *e, const gx_texture *t)
+{
+	unsigned i, bytes = t->width * t->height * 16 * 4, slot = HIRES_CACHE;
+	if (!e->texture || !e->hires || bytes > HIRES_CACHE_BYTES / 4 || text_is_font_page(t)) return;
+	for (i = 0; i < HIRES_CACHE; i++)              /* the same pixels again: replace */
+		if (g_hc[i].texture && g_hc[i].content == e->content && g_hc[i].format == t->format && g_hc[i].width == t->width && g_hc[i].height == t->height)
+		{ IDirect3DBaseTexture9_Release(g_hc[i].texture); g_hc[i].texture = NULL; g_hc_bytes -= g_hc[i].bytes; }
+	for (;;)
+	{
+		unsigned oldest = HIRES_CACHE, n = 0;
+		slot = HIRES_CACHE;
+		for (i = 0; i < HIRES_CACHE; i++)
+		{
+			if (!g_hc[i].texture) { if (slot == HIRES_CACHE) slot = i; continue; }
+			n++;
+			if (oldest == HIRES_CACHE || g_frame - g_hc[i].used_frame > g_frame - g_hc[oldest].used_frame) oldest = i;
+		}
+		if (slot != HIRES_CACHE && g_hc_bytes + bytes <= HIRES_CACHE_BYTES) break;
+		if (oldest == HIRES_CACHE || !n) return;
+		IDirect3DBaseTexture9_Release(g_hc[oldest].texture); g_hc[oldest].texture = NULL; g_hc_bytes -= g_hc[oldest].bytes;
+	}
+	g_hc[slot].content = e->content; g_hc[slot].format = t->format; g_hc[slot].width = t->width; g_hc[slot].height = t->height;
+	g_hc[slot].used_frame = g_frame; g_hc[slot].bytes = bytes; g_hc[slot].texture = e->texture;
+	IDirect3DBaseTexture9_AddRef(e->texture);
+	g_hc_bytes += bytes;
+}
 static int hud_upgrade(texture_entry *e, const gx_texture *t)
 {
 	unsigned *src;
@@ -2354,6 +2414,7 @@ static int hud_upgrade(texture_entry *e, const gx_texture *t)
 	e->levels = levels;
 	e->hires = 1;
 	free(big);
+	hires_cache_put(e, t);
 	{
 		static unsigned told;
 		if (told++ < 400) note("HUD sheet %ux%u %s to %ux%u", t->width, t->height, redrawn ? "redrawn" : "enlarged", t->width * 4, t->height * 4);
@@ -2379,7 +2440,7 @@ static int g_faces_tried;
 static const unsigned char *g_tp_memory;    /* the page we manage (its console memory) */
 static unsigned g_tp_built_content;         /* e->content at the last 4x build */
 /* one cached glyph as text_page_build sees it */
-typedef struct text_cell { short gx, gy, gw, gh; unsigned ch; int font, face, glyph, by0, by1, has_ink; float cx; } text_cell;
+typedef struct text_cell { short gx, gy, gw, gh; unsigned ch; int font, face, glyph, by0, by1, ink_bot, has_ink; float cx; } text_cell;
 static text_cell g_tp_cells[512];
 static float g_tmp_ratio[512];
 static int g_tmp_base[512];
@@ -2439,6 +2500,17 @@ static int text_slot_face(unsigned id)   /* resolved font id -> outline face, or
 	case 1: case 4: case 6: return 0;                                                /* conduit-12, -13, -16 */
 	default: return -1; }                                                            /* 0 fixedsys, 5 MSLCD */
 }
+/* the game's pixel fonts (fixedsys-9, MSLCD-14 - the HUD's ammo and counter digits): square-pixel designs with no
+ * outline to redraw them from, which a smooth enlarge only blurs; they are enlarged 4x as square pixels instead */
+static int text_is_pixel_font(unsigned id)
+{
+	const long *table = (const long *)H2N_VA(0x4e28f4u, 0x4ef1c4u);
+	unsigned s;
+	if (table)
+		for (s = 0; s < 11; s++)
+			if (table[s] == (long)id) return s == 0 || s == 8;
+	return id == 0 || id == 5;                                                       /* fixedsys-9, MSLCD-14 */
+}
 /* the live font-cache page: A4R4G4B4 and the same size as g_glyphs_storage's bitmap view */
 static int text_is_font_page(const gx_texture *t)
 {
@@ -2456,32 +2528,128 @@ static int text_is_font_page(const gx_texture *t)
  * therefore has the same size and baseline - no per-glyph fitting, which is what made letters wobble. White with the
  * coverage in alpha so the vertex colour tints it. big is BGRA, top-down. Returns 0 if there is nothing to draw (the
  * caller then keeps the original pixels, so nothing vanishes). */
-static int text_blit_glyph(unsigned char *big, unsigned w4, unsigned h4, ttf_face *face, int glyph, float scale, float base4, float centre4, int has_centre, int cell_x4)
+static unsigned char *text_glyph_bits(ttf_face *face, int glyph, float scale, int *x0, int *y0, int *w, int *h)
 {
-	int ix0, iy0, ix1, iy1, gw, gh, ox, oy, x, y;
-	unsigned char *gbm;
+	int ix1, iy1;
+	unsigned char *b;
+	if (glyph == 0) return NULL;
+	stbtt_GetGlyphBitmapBox(&face->info, glyph, scale, scale, x0, y0, &ix1, &iy1);
+	*w = ix1 - *x0; *h = iy1 - *y0;
+	if (*w <= 0 || *h <= 0 || !(b = (unsigned char *)malloc((size_t)*w * *h))) return NULL;
+	stbtt_MakeGlyphBitmap(&face->info, b, *w, *h, *w, scale, scale, glyph);
+	return b;
+}
+/* outermost ink column (>= 50%) of row `row` of a glyph bitmap: the rightmost if right, else the leftmost; -1 if none */
+static int text_row_edge(const unsigned char *b, int w, int row, int right)
+{
+	int x;
+	if (right) { for (x = w - 1; x >= 0; x--) if (b[row * w + x] >= 128) return x; }
+	else { for (x = 0; x < w; x++) if (b[row * w + x] >= 128) return x; }
+	return -1;
+}
+/* Conduit ITC's "g" is double-storey (a bowl over a closed loop); the game's bitmap Conduit draws a single-storey "g":
+ * the bowl and stem of a "q" whose stem curves round under the bowl and up again on the left - a "U" with a short left
+ * arm. Built from the font's own outlines so the curve is Conduit's: "q" above the baseline, and below it the lower
+ * half of Conduit's "o" fitted between the bowl's left edge and the stem's right edge, its underside exactly max_down
+ * rows below the baseline, joined to q's stem. The left arm stops at arm_top (rows below the baseline, measured from
+ * the game's own "g"; < 0 = unknown). Bitmap in baseline coordinates like stbtt's (x0, y0 = its top-left). NULL if it
+ * cannot. */
+static unsigned char *text_single_storey_g(ttf_face *face, float scale, int max_down, float arm_top, int *x0, int *y0, int *w, int *h)
+{
+	int qx0, qy0, qw, qh, ox0, oy0, ow, oh, qrow, qr, ql, bowl_l = 1 << 20, oL = 1 << 20, oR = -1, oT = 1 << 20, oB = -1;
+	int X0, X1, Y0, Y1, x, y, shift;
+	float sr, k, join, left_end;
+	unsigned char *q = text_glyph_bits(face, stbtt_FindGlyphIndex(&face->info, 'q'), scale, &qx0, &qy0, &qw, &qh);
+	unsigned char *o = text_glyph_bits(face, stbtt_FindGlyphIndex(&face->info, 'o'), scale, &ox0, &oy0, &ow, &oh);
+	unsigned char *g = NULL;
+	if (!q || !o || qy0 + qh <= 2) goto done;
+	qrow = (qy0 + qh) / 2 - qy0;                   /* halfway down q's descender: only the stem is there */
+	qr = text_row_edge(q, qw, qrow, 1); ql = text_row_edge(q, qw, qrow, 0);
+	if (qr < 0 || ql < 0) goto done;
+	for (y = 0; y < qh && qy0 + y < 0; y++) { x = text_row_edge(q, qw, y, 0); if (x >= 0 && qx0 + x < bowl_l) bowl_l = qx0 + x; }
+	if (bowl_l >= qx0 + ql) goto done;
+	for (y = 0; y < oh; y++)                       /* the o's ink box */
+		for (x = 0; x < ow; x++)
+			if (o[y * ow + x] >= 128) { if (x < oL) oL = x; if (x > oR) oR = x; if (y < oT) oT = y; if (y > oB) oB = y; }
+	if (oR <= oL || oB <= oT) goto done;
+	sr = (float)(qx0 + qr + 1);
+	if (max_down <= 0 || max_down > qy0 + qh) max_down = qy0 + qh;   /* never deeper than the font's own descender */
+	k = (sr - (float)bowl_l) / (float)(oR + 1 - oL);                   /* o's width onto bowl-left .. stem-right */
+	shift = max_down - (oy0 + oB + 1);                                 /* o's underside onto max_down */
+	join = (float)(oy0 + (oT + oB + 1) / 2 + shift);                   /* the o's middle, where its sides are upright */
+	if (join < 0.0f) join = 0.0f;
+	if (arm_top < 0.0f) arm_top = join + (float)(max_down - join) * 0.4f;
+	left_end = (float)bowl_l + (sr - (float)bowl_l) * 0.4f;           /* left of this the left arm, which stops at arm_top */
+	X0 = qx0 < bowl_l ? qx0 : bowl_l; X1 = qx0 + qw;
+	Y0 = qy0; Y1 = max_down;
+	if (Y1 <= 0 || !(g = (unsigned char *)calloc((size_t)(X1 - X0) * (Y1 - Y0), 1))) goto done;
+	for (y = Y0; y < Y1; y++)
+		for (x = X0; x < X1; x++)
+		{
+			int v = 0, qy = y - qy0, qx = x - qx0, oy = y - shift - oy0;
+			/* q: everything above the baseline; below it the bowl's overshoot (left of the stem) and the stem down to
+			 * where the o's upright right side takes over */
+			if (qy >= 0 && qy < qh && qx >= 0 && qx < qw && (y < 0 || qx < ql - 1 || (float)y < join + 1.0f)) v = q[qy * qw + qx];
+			if (y >= 0 && oy >= 0 && oy < oh)
+			{
+				float start = (float)x + 0.5f < left_end ? arm_top : join, cover = (float)(y + 1) - start;
+				float sx = (float)oL + ((float)x + 0.5f - (float)bowl_l) / k - 0.5f, fx;
+				int xi = (int)floor(sx), a = 0, b = 0, ov;
+				if (cover > 0.0f)
+				{
+					fx = sx - (float)xi;
+					if (xi >= 0 && xi < ow) a = o[oy * ow + xi];
+					if (xi + 1 >= 0 && xi + 1 < ow) b = o[oy * ow + xi + 1];
+					ov = (int)((a * (1.0f - fx) + b * fx) * (cover < 1.0f ? cover : 1.0f) + 0.5f);
+					if (ov > v) v = ov;
+				}
+			}
+			g[(size_t)(y - Y0) * (X1 - X0) + (x - X0)] = (unsigned char)v;
+		}
+	*x0 = X0; *y0 = Y0; *w = X1 - X0; *h = Y1 - Y0;
+done:
+	free(q); free(o);
+	return g;
+}
+static int text_blit_glyph(unsigned char *big, unsigned w4, unsigned h4, ttf_face *face, int glyph, float scale, float base4, float centre4, int has_centre, int cell_x4, int cell_top4, int cell_bot4, int single_g, float g_arm4)
+{
+	int ix0, iy0, iy1, gw, gh, ox, B, up, down, r0, r1, r, x, y;
+	float su = 1.0f, sd = 1.0f;
+	unsigned char *gbm = NULL;
 	double sum = 0.0, sumx = 0.0;
 	if (glyph == 0 || scale <= 0.0f) return 0;
-	stbtt_GetGlyphBitmapBox(&face->info, glyph, scale, scale, &ix0, &iy0, &ix1, &iy1);
-	gw = ix1 - ix0; gh = iy1 - iy0;
-	if (gw <= 0 || gh <= 0) return 0;
-	gbm = (unsigned char *)malloc((size_t)gw * gh);
+	B = (int)floor(base4 + 0.5f);
+	if (single_g) gbm = text_single_storey_g(face, scale, cell_bot4 - B, g_arm4, &ix0, &iy0, &gw, &gh);
+	if (!gbm) gbm = text_glyph_bits(face, glyph, scale, &ix0, &iy0, &gw, &gh);
 	if (!gbm) return 0;
-	stbtt_MakeGlyphBitmap(&face->info, gbm, gw, gh, gw, scale, scale, glyph);
+	iy1 = iy0 + gh;
 	for (y = 0; y < gh; y++)
 		for (x = 0; x < gw; x++) { double a = gbm[y * gw + x]; sum += a; sumx += a * (x + 0.5); }
 	if (has_centre && sum > 0.0) ox = (int)floor(centre4 - sumx / sum + 0.5);
 	else ox = cell_x4 + ix0;                       /* no original ink to centre on: pen at the cell's left */
-	oy = (int)floor(base4 + 0.5f) + iy0;           /* iy0 = top of the glyph relative to the baseline */
-	for (y = 0; y < gh; y++)
+	/* The game draws only the glyph's own cell (and clips text a little above its bottom), so ink outside it is cut off. The outline's descenders (g, j, p, q, y)
+	 * and accents can reach further than the bitmap font's did: squash just the part above or below the baseline that
+	 * would leave the cell so it ends at the cell's edge, leaving the letter's size and baseline untouched. */
+	B = (int)floor(base4 + 0.5f);
+	up = -iy0; down = iy1;                         /* rows above / below the baseline */
+	if (up > 0 && B - cell_top4 > 0 && up > B - cell_top4) su = (float)(B - cell_top4) / (float)up;
+	if (down > 0 && cell_bot4 - B > 0 && down > cell_bot4 - B) sd = (float)(cell_bot4 - B) / (float)down;
+	r0 = B - (int)ceil(up * su); r1 = B + (int)ceil(down * sd);
+	for (r = r0; r < r1; r++)
 	{
-		int dy = oy + y;
-		if (dy < 0 || (unsigned)dy >= h4) continue;
+		float t = (float)r + 0.5f - (float)B, sy = (t < 0.0f ? t / su : t / sd) + (float)up - 0.5f, fy;
+		int y0;
+		if (r < 0 || (unsigned)r >= h4) continue;
+		if (sy < 0.0f) sy = 0.0f;
+		if (sy > (float)(gh - 1)) sy = (float)(gh - 1);
+		y0 = (int)sy; fy = sy - (float)y0;
+		y = y0 + 1 < gh ? y0 + 1 : y0;
 		for (x = 0; x < gw; x++)
 		{
 			int dx = ox + x;
-			unsigned char a = gbm[y * gw + x];
+			unsigned char a = (unsigned char)(gbm[y0 * gw + x] * (1.0f - fy) + gbm[y * gw + x] * fy + 0.5f);
 			unsigned char *p;
+			int dy = r;
 			if (!a || dx < 0 || (unsigned)dx >= w4) continue;
 			p = big + ((size_t)dy * w4 + dx) * 4;
 			if (a >= p[3]) { p[0] = p[1] = p[2] = 255; p[3] = a; }   /* white + coverage (keep the strongest if cells touch) */
@@ -2612,11 +2780,12 @@ static unsigned *icon_glyph(unsigned ch, int w2, int h2)
  * else the game's own cell enlarged 4x with the HUD plates' smooth cubic (hud_enlarge), so it is not drawn as blocks;
  * nearest 4x only if neither can be done. Colour under zero alpha is cleared first: in a glyph it is not data, and
  * left in it would make hud_enlarge take the glyph for a packed sheet. page is BGRA. */
-static void text_copy_cell(unsigned char *big, unsigned w4, const unsigned *page, unsigned pw, int gx, int gy, int gw, int gh, unsigned ch)
+static void text_copy_cell(unsigned char *big, unsigned w4, const unsigned *page, unsigned pw, int gx, int gy, int gw, int gh, unsigned ch, int pixel_font)
 {
 	int sx, sy, dx, dy;
 	unsigned *cell, *hi;
 	if (gw <= 0 || gh <= 0) return;
+	if (pixel_font && (ch < 0xe000 || ch > 0xf8ff)) goto square;   /* a pixel font's letters and digits: square pixels */
 	if ((hi = icon_glyph(ch, gw * 2, gh * 2)) != NULL)
 	{
 		unsigned char *up;
@@ -2664,10 +2833,12 @@ static void text_copy_cell(unsigned char *big, unsigned w4, const unsigned *page
 			return;
 		}
 	}
+square:
 	for (sy = 0; sy < gh; sy++)
 		for (sx = 0; sx < gw; sx++)
 		{
 			unsigned px = page[(size_t)(gy + sy) * pw + (gx + sx)];
+			if (!(px >> 24)) px = 0;
 			for (dy = 0; dy < 4; dy++)
 				for (dx = 0; dx < 4; dx++)
 					*(unsigned *)(big + ((size_t)((gy + sy) * 4 + dy) * w4 + ((gx + sx) * 4 + dx)) * 4) = px;
@@ -2722,7 +2893,7 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 		c->face = (c->font >= 0 && c->font < 16) ? text_slot_face((unsigned)c->font) : -1;
 		if (c->face >= 0 && !g_face[c->face].ok) c->face = -1;
 		c->glyph = c->face >= 0 ? stbtt_FindGlyphIndex(&g_face[c->face].info, (int)c->ch) : 0;
-		c->by0 = c->gh; c->by1 = -1; c->cx = 0.0f; c->has_ink = 0;
+		c->by0 = c->gh; c->by1 = -1; c->ink_bot = 0; c->cx = 0.0f; c->has_ink = 0;
 		if (page)
 			for (y = 0; y < c->gh; y++)
 				for (x = 0; x < c->gw; x++)
@@ -2730,6 +2901,7 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 					unsigned a = page[(size_t)(c->gy + y) * t->width + (c->gx + x)] >> 24;
 					sum += a; sumx += a * (x + 0.5);
 					if (a >= 128) { if (y < c->by0) c->by0 = y; if (y > c->by1) c->by1 = y; }
+					if (a >= 32 && y + 1 > c->ink_bot) c->ink_bot = y + 1;   /* below the last row with real ink */
 				}
 		if (sum > 0.0) { c->cx = (float)(sumx / sum); c->has_ink = 1; }
 		ncells++;
@@ -2782,12 +2954,43 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 		if (c->face >= 0 && c->glyph && c->font >= 0 && c->font < 16 && g_font_nscale[c->font] > 0)
 		{
 			float base = g_font_nbase[c->font] > 0 ? (float)g_font_base[c->font] : (float)(c->by1 >= c->by0 ? c->by1 + 1 : c->gh);
+			/* bottom limit: the game clips text below the cell's bottom too (a "g" tail was cut flat where the "p" stem
+			 * ends), so a glyph may reach only as low as the original letter's own ink did - with at least one original
+			 * pixel below the baseline left for the round letters' overshoot - and never past the cell */
+			int bot4 = (c->gy + c->gh) * 4;
+			if (c->has_ink)
+			{
+				int ink4 = (c->gy + c->ink_bot) * 4, min4 = (int)floor((c->gy + base) * 4.0f + 0.5f) + 4;
+				if (ink4 < min4) ink4 = min4;
+				if (ink4 < bot4) bot4 = ink4;
+			}
+			/* the game's own "g": where its tail's left arm starts (the first ink in its left part below the gap under the
+			 * bowl), in 4x rows below the baseline, sub-pixel from that row's coverage - the single-storey "g" copies it */
+			float g_arm4 = -1.0f;
+			if (c->face == 0 && c->ch == 'g' && c->has_ink && page)
+			{
+				int bx = (int)base, x, y, l = c->gw, r = -1, gap = 0;
+				for (y = 0; y < c->gh; y++)
+					for (x = 0; x < c->gw; x++)
+						if ((page[(size_t)(c->gy + y) * t->width + (c->gx + x)] >> 24) >= 96) { if (x < l) l = x; if (x > r) r = x; }
+				for (y = bx; r > l && y < c->gh; y++)
+				{
+					unsigned amax = 0;
+					for (x = l; x <= l + (r - l) * 2 / 5; x++)
+					{
+						unsigned a = page[(size_t)(c->gy + y) * t->width + (c->gx + x)] >> 24;
+						if (a > amax) amax = a;
+					}
+					if (amax < 96) gap = 1;
+					else if (gap) { g_arm4 = (float)(y - bx) * 4.0f + (1.0f - (float)amax / 255.0f) * 4.0f; break; }
+				}
+			}
 			n_mapped++;
 			drawn = text_blit_glyph(big, w4, h4, &g_face[c->face], c->glyph, g_font_scale[c->font],
-				(float)(c->gy + base) * 4.0f, (float)(c->gx + c->cx) * 4.0f, c->has_ink, c->gx * 4);
+				(float)(c->gy + base) * 4.0f, (float)(c->gx + c->cx) * 4.0f, c->has_ink, c->gx * 4, c->gy * 4, bot4, c->face == 0 && c->ch == 'g', g_arm4);
 			if (drawn) n_drawn++;
 		}
-		if (!drawn && page) { text_copy_cell(big, w4, page, t->width, c->gx, c->gy, c->gw, c->gh, c->ch); n_copied++; }
+		if (!drawn && page) { text_copy_cell(big, w4, page, t->width, c->gx, c->gy, c->gw, c->gh, c->ch, c->font >= 0 && text_is_pixel_font((unsigned)c->font)); n_copied++; }
 	}
 	{ static unsigned told; if (told++ < 2) note("hi-res text: built page - mapped %u, re-rendered %u, copied-original %u", n_mapped, n_drawn, n_copied); }
 	{
@@ -2827,7 +3030,8 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 	texture_entry *e = NULL;
 	target_entry *target = target_find_sized(t->memory, t->width, t->height);
 	static unsigned seen_formats[24] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
-	unsigned levels = t->levels ? t->levels : 1;
+	unsigned levels = t->levels ? t->levels : 1, first_content = 0;
+	int tp, have_content = 0;
 
 	*enlarged = 0;
 	*kind = t->cube ? 2 : t->volume ? 3 : 1;
@@ -2864,17 +3068,32 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 	if (e->texture && (e->format != t->format || e->width != t->width || e->height != t->height || e->depth != t->depth || e->levels != levels || e->cube != t->cube || e->volume != t->volume))
 		texture_drop(&e->texture, &e->staging);
 	e->memory = t->memory;
+	tp = hudhires_on() && h2n_env_int("H2N_HUDTEXT", 1) && text_is_font_page(t);
 	if (!e->texture)
 	{
 		e->format = t->format; e->width = t->width; e->height = t->height; e->depth = t->depth; e->levels = levels; e->cube = t->cube; e->volume = t->volume;
 		e->hires = 0; e->no_hires = 0; e->confirmed = 0; e->change_streak = 0; e->change_frame = 0;
+		if (hudhires_on() && !tp && !t->cube && !t->volume)
+		{
+			unsigned content = first_content = content_hash(t);
+			IDirect3DBaseTexture9 *cached = hires_cache_get(t, content);
+			have_content = 1;
+			if (cached)            /* a sheet upgraded before, back again: its 4x copy straight away */
+			{
+				e->texture = cached; e->staging = NULL; e->hires = 1; e->confirmed = 1;
+				e->content = content; e->checked_frame = g_frame;
+				e->used_frame = g_frame;
+				*enlarged = 1;
+				return e->texture;
+			}
+		}
 		if (!texture_create(e, t, levels, 1))
 		{
 			note("a %ux%ux%u texture (format %#x, %u levels) could not be created", t->width, t->height, t->depth, t->format, levels);
 			*kind = 0;
 			return NULL;
 		}
-		e->content = content_hash(t);
+		e->content = have_content ? first_content : content_hash(t);
 		e->checked_frame = g_frame;
 		upload(e, t);
 	}
@@ -2889,10 +3108,20 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 			 * new pixels so the low-res sheet is never shown. Only sheets that keep changing on
 			 * near-consecutive frames (a glyph ring / video) skip the upgrade while they churn;
 			 * once they settle again, change_streak resets below and they can be upgraded. */
+			IDirect3DBaseTexture9 *cached;
 			if (g_frame - e->change_frame <= 2) e->change_streak++;
 			else e->change_streak = 1;
 			e->change_frame = g_frame;
 			e->content = content;
+			if (hudhires_on() && !tp && !t->cube && !t->volume && (cached = hires_cache_get(t, content)) != NULL)
+			{
+				/* pixels upgraded before (a variant it swaps back to, or a bitmap streamed in again): no 1x frame */
+				texture_drop(&e->texture, &e->staging);
+				e->texture = cached; e->hires = 1; e->confirmed = 1;
+				e->used_frame = g_frame;
+				*enlarged = 1;
+				return e->texture;
+			}
 			if (e->hires)
 			{
 				{
@@ -2909,7 +3138,7 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 				}
 			}
 			upload(e, t);
-			if (e->change_streak < 4 && hud_sheet(t))
+			if (e->change_streak < 4 && hud_sheet(t) && !tp)   /* (the letters' page is redrawn by text_page_texture) */
 			{
 				e->confirmed = 1;
 				hud_upgrade(e, t);
@@ -2922,7 +3151,7 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 			e->change_streak = 0;   /* settled: allow upgrade again after a churn */
 		}
 	}
-	if (e->texture && hudhires_on() && h2n_env_int("H2N_HUDTEXT", 1) && text_is_font_page(t))
+	if (e->texture && tp)
 		return text_page_texture(e, t, enlarged);     /* the letters' page: bind a 4x copy redrawn from the outline fonts */
 	if (e->texture && e->confirmed && !e->no_hires && !e->hires && hud_sheet(t))
 		hud_upgrade(e, t);
@@ -4178,6 +4407,27 @@ static void fps_overlay(void)
  *   Aspect Ratio: xapi.c has given the game its widescreen setting and the factor; here the picture's place in the window. */
 void __cdecl gx_fps_live(void) { g_fps_wanted = h2n_env_int("H2N_FPS", 0) ? 1 : 0; }
 void __cdecl gx_aa_live(void) { if (g_device && !g_lost) { aa_live(); ss_forget(); } }
+/* (s11a) Hi-Res HUD changed while the game runs (PC Options, settings.ini hud_hires). Turned on: a sheet is enlarged the
+ * next time it is bound while a HUD element or menu picture draws (texture_for already checks on every bind), and the
+ * letters' page is redrawn at 4x. Turned off: each enlarged texture is let go, and is made again at the game's size from
+ * the game's pixels the next time it is bound (the entry keeps its memory, so texture_for remakes it). */
+void __cdecl gx_hud_live(void)
+{
+	int on = h2n_env_int("H2N_HUDHIRES", 0) ? 1 : 0;
+	unsigned i, dropped = 0;
+	if (on == hudhires_on()) return;
+	g_hudhires = on;
+	if (!on)
+		for (i = 0; i < TEXTURE_SLOTS; i++)
+		{
+			texture_entry *e = &g_textures[i];
+			if (e->memory && e->texture && e->hires) { texture_drop(&e->texture, &e->staging); e->hires = 0; dropped++; }
+		}
+	g_tp_memory = NULL;
+	if (!on) hires_cache_clear();
+	note("HUD hi-res turned %s while the game runs%s", on ? "on: sheets are enlarged as they are drawn" : "off", on ? "" : ": the enlarged sheets go back to the game's size");
+	if (!on) note("HUD hi-res: %u enlarged textures let go", dropped);
+}
 static HRESULT reset_device(void)
 {
 	return g_ex ? IDirect3DDevice9Ex_ResetEx((IDirect3DDevice9Ex *)g_device, &g_pp, NULL) : IDirect3DDevice9_Reset(g_device, &g_pp);

@@ -13,6 +13,7 @@
  *
  * The texts are the game's: 16-bit characters (word), at most 0x100 with the terminating zero. ---- */
 #include "h2n.h"
+#include <math.h>
 
 typedef unsigned short wchar16;
 
@@ -123,13 +124,13 @@ static void make_sizes(void)
 /* ---- the options ---- */
 enum
 {
-	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_UNLOCK, OPT_VSYNC, OPT_AA, OPT_AAQ, OPT_FPS, OPT_INTRO, OPT_ATTRACT, OPT_VERSION,
-	OPT_COUNT                               /* twelve: the variant category screen's list has twelve rows */
+	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_BARS, OPT_ZOOM, OPT_UNLOCK, OPT_VSYNC, OPT_AA, OPT_AAQ, OPT_HUD, OPT_FPS, OPT_INTRO, OPT_ATTRACT, OPT_VERSION,
+	OPT_COUNT                               /* fifteen: the variant category screen's list shows twelve rows and scrolls */
 };
 #define SCALE_MOST 20
 static const char *const k_names[OPT_COUNT] = {
-	"Display Mode", "Window Size", "Render Scale", "Aspect Ratio", "Unlock Performance", "VSync", "Anti-Aliasing", "AA Quality",
-	"FPS Counter", "Skip Intro", "Skip Attract", "Game Version" };
+	"Display Mode", "Window Size", "Render Scale", "Aspect Ratio", "Cinematic Bars", "Cutscene Zoom", "Unlock Performance", "VSync", "Anti-Aliasing", "AA Quality",
+	"Hi-Res HUD", "FPS Counter", "Skip Intro", "Skip Attract", "Game Version" };
 static const char *const k_display[3] = { "fullscreen", "borderless", "windowed" }, *const k_display_names[3] = { "Full Screen", "Borderless", "Windowed" };
 static const char *const k_aspect[4] = { "4:3", "16:9", "21:9", "32:9" };
 static const char *const k_aa[5] = { "off", "fxaa", "smaa", "taa", "dlss" }, *const k_aa_names[5] = { "Off", "FXAA", "SMAA", "TAA", "DLSS (DLAA)" };
@@ -137,6 +138,7 @@ static const char *const k_smaa[4] = { "low", "medium", "high", "ultra" }, *cons
 static const char *const k_dlss[3] = { "default", "k", "j" }, *const k_dlss_names[3] = { "NVIDIA Default", "Preset K", "Preset J" };
 static const char *const k_off_on[2] = { "Off", "On" };
 static const char *const k_version[2] = { "1.0", "1.5" };
+static const char *const k_zoom_names[4] = { "Off", "A Little", "More", "Fill the Bars" };
 static int g_started_dlss = -1;             /* whether this run started with DLSS: a change to or from it waits for a start */
 
 static int pick_of(const char *value, const char *const *list, int count, int otherwise)
@@ -160,7 +162,8 @@ static int h2n_pc_value_count(int option)
 	case OPT_AA: return 5;
 	case OPT_AAQ: { int aa = (ini_load(), aa_now()); return aa == 2 ? 4 : aa == 4 ? 3 : 1; }
 	case OPT_VERSION: return 2;
-	case OPT_UNLOCK: case OPT_VSYNC: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: return 2;
+	case OPT_ZOOM: return 4;
+	case OPT_BARS: case OPT_UNLOCK: case OPT_VSYNC: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: return 2;
 	}
 	return 0;
 }
@@ -187,6 +190,8 @@ static int h2n_pc_current(int option)
 		return (n > SCALE_MOST ? SCALE_MOST : n) - 1;
 	}
 	case OPT_ASPECT: { const char *w = ini_get("widescreen", "16:9"); return !strcmp(w, "0") ? 0 : pick_of(w, k_aspect, 4, 1); }
+	case OPT_BARS: return atoi(ini_get("cinematic_bars", "0")) ? 1 : 0;
+	case OPT_ZOOM: { int z = atoi(ini_get("cutscene_zoom", "0")); return z < 0 ? 0 : z > 3 ? 3 : z; }
 	case OPT_UNLOCK: return atoi(ini_get("unlock_performance", "1")) ? 1 : 0;
 	case OPT_VSYNC: return atoi(ini_get("vsync", "1")) ? 1 : 0;
 	case OPT_AA: return aa_now();
@@ -197,6 +202,7 @@ static int h2n_pc_current(int option)
 		if (aa == 4) return pick_of(ini_get("dlss_preset", "default"), k_dlss, 3, 0);
 		return 0;
 	}
+	case OPT_HUD: return atoi(ini_get("hud_hires", "0")) ? 1 : 0;
 	case OPT_FPS: return atoi(ini_get("fps_counter", "0")) ? 1 : 0;
 	case OPT_INTRO: return atoi(ini_get("skip_intro", "0")) ? 1 : 0;
 	case OPT_ATTRACT: return atoi(ini_get("skip_attract", "0")) ? 1 : 0;
@@ -237,7 +243,8 @@ static void h2n_pc_value_name(int option, int value, wchar16 *out)
 		break;
 	}
 	case OPT_VERSION: if (value < 2) s = k_version[value]; break;
-	case OPT_UNLOCK: case OPT_VSYNC: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: s = k_off_on[value ? 1 : 0]; break;
+	case OPT_ZOOM: if (value < 4) s = k_zoom_names[value]; break;
+	case OPT_BARS: case OPT_UNLOCK: case OPT_VSYNC: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: s = k_off_on[value ? 1 : 0]; break;
 	}
 	to_wide(s, out);
 }
@@ -252,10 +259,13 @@ static void h2n_pc_description(int option, wchar16 *out)
 	case OPT_SIZE: s = "The window's size. Used when the Display Mode is Windowed."; break;
 	case OPT_SCALE: s = "How many times the Xbox's 640x480 the picture is drawn at. Higher is sharper and costs more."; break;
 	case OPT_ASPECT: s = "The shape of the picture. 4:3 is the Xbox's own."; break;
+	case OPT_BARS: s = "Black bars above and below cutscenes, as the game draws them at 4:3, at every aspect ratio."; break;
+	case OPT_ZOOM: s = "Widens the camera during cutscenes. Fill the Bars shows what the Cinematic Bars cover, the picture as tall as without them."; break;
 	case OPT_UNLOCK: s = "Frames drawn between the game's 30 ticks a second, for a smoother picture."; break;
 	case OPT_VSYNC: s = "Waits for the display before showing a frame: no tearing."; break;
 	case OPT_AA: s = "Smooths edges. A change to or from DLSS is taken the next time the game starts."; break;
 	case OPT_AAQ: s = "SMAA's quality, or DLSS's preset. The other methods have no levels."; break;
+	case OPT_HUD: s = "Draws the HUD, the motion tracker and menu pictures from sharper, enlarged art."; break;
 	case OPT_FPS: s = "The frames a second, in the top left corner."; break;
 	case OPT_INTRO: s = "Starts at the menu without the intro video. Taken the next time the game starts."; break;
 	case OPT_ATTRACT: s = "No attract video at the menu. Taken the next time the game starts."; break;
@@ -281,6 +291,8 @@ static void h2n_pc_choose(int option, int value)
 		break;
 	case OPT_SCALE: snprintf(text, sizeof(text), "%d", value + 1); ini_set("render_multiplier", text); ini_remove("render_scale"); break;
 	case OPT_ASPECT: ini_set("widescreen", k_aspect[value]); break;
+	case OPT_BARS: ini_set("cinematic_bars", value ? "1" : "0"); break;
+	case OPT_ZOOM: snprintf(text, sizeof(text), "%d", value); ini_set("cutscene_zoom", text); break;
 	case OPT_UNLOCK: ini_set("unlock_performance", value ? "1" : "0"); break;
 	case OPT_VSYNC: ini_set("vsync", value ? "1" : "0"); break;
 	case OPT_AA: ini_set("anti_aliasing", k_aa[value]); break;
@@ -288,6 +300,7 @@ static void h2n_pc_choose(int option, int value)
 		if (aa_now() == 2) ini_set("smaa_quality", k_smaa[value]);
 		else if (aa_now() == 4) ini_set("dlss_preset", k_dlss[value]);
 		break;
+	case OPT_HUD: ini_set("hud_hires", value ? "1" : "0"); break;
 	case OPT_FPS: ini_set("fps_counter", value ? "1" : "0"); break;
 	case OPT_INTRO: ini_set("skip_intro", value ? "1" : "0"); break;
 	case OPT_ATTRACT: ini_set("skip_attract", value ? "1" : "0"); break;
@@ -506,6 +519,94 @@ static int swap(void **slot, void *expected, void *ours, void **old)
 	VirtualProtect(slot, sizeof(*slot), was, &was);
 	return 1;
 }
+/* ---- (s11a) Cinematic Bars: the game's cutscene letterbox at every aspect ratio ----
+ * function_13ccf0 gives the screen between the letterbox bars and the two bars; function_13c780 fills the bars (their
+ * alpha and their height follow the cutscene's letterbox amount, so they slide in), and function_13cf00 puts the
+ * subtitles above the lower one. The height is the letterbox amount times an eighth of the screen, but only when the
+ * console is not set to widescreen (g_485ac2), or at the main menu: at 16:9 the bars have no height. With
+ * cinematic_bars=1 (H2N_CINEBARS) the two calls are sent here, and the game's own function is asked with the
+ * widescreen byte clear for that moment, so it gives the 4:3 bars: an eighth of the picture's height each. */
+extern void PC_FASTCALL g_letterbox(short *screen, short *top_bar, short *bottom_bar) __asm__("?function_13ccf0@@YIXPAUshort_rectangle2d@@00@Z");
+extern void PC_FASTCALL g_cutscene_bars(void) __asm__("?function_13c780@@YIXXZ");
+extern void PC_FASTCALL g_cutscene_subtitles(void) __asm__("?function_13cf00@@YIXXZ");
+int h2n_env_int(const char *name, int otherwise);   /* main.c */
+extern unsigned char g_console_wide __asm__("?g_485ac2@@3_NA");
+static void PC_FASTCALL pc_letterbox(short *screen, short *top_bar, short *bottom_bar)
+{
+	unsigned char wide = g_console_wide;
+	if (wide && h2n_env_int("H2N_CINEBARS", 0)) g_console_wide = 0;
+	g_letterbox(screen, top_bar, bottom_bar);
+	g_console_wide = wide;
+}
+static int bars_redirect(unsigned char *function)
+{
+	for (unsigned i = 0; i < 0x180; i++)
+	{
+		unsigned char *call = function + i;
+		DWORD was;
+		if (call[0] != 0xe8 || call + 5 + *(long *)(call + 1) != (unsigned char *)g_letterbox) continue;
+		if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &was)) return 0;
+		*(long *)(call + 1) = (long)((unsigned char *)pc_letterbox - (call + 5));
+		VirtualProtect(call + 1, 4, was, &was);
+		FlushInstructionCache(GetCurrentProcess(), call, 5);
+		return 1;
+	}
+	return 0;
+}
+/* (s11a) Cutscene Zoom: function_2f800 copies the camera into the view that is drawn (its position, its directions, its
+ * field of view); the projection, the culling and the level of detail all come from that view. During a cutscene
+ * (g_510c50 byte 5) the field of view's tangent is made wider by the chosen amount times the letterbox amount (the
+ * float at g_510c50, 0 to 1 as the bars slide in), so the camera eases out with the bars. Fill the Bars is 4/3: the bars
+ * cover a quarter of the height, and the picture between them then reaches as high and low as the whole screen did. */
+extern void PC_FASTCALL g_view_from_camera(void *view, const void *source, const void *first, const void *second) __asm__("?function_2f800@@YIXPAUs_2f800_view@@PBUs_2f800_source@@PBUs_2f800_size@@2@Z");
+extern unsigned char *g_cinematic __asm__("?g_510c50@@3PAUs_unknown_13bf00@@A");
+static void PC_FASTCALL pc_view_from_camera(void *view, const void *source, const void *first, const void *second)
+{
+	static const float k_zoom[4] = { 1.0f, 1.1f, 1.2f, 4.0f / 3.0f };
+	int zoom;
+	g_view_from_camera(view, source, first, second);
+	if (!source || !g_cinematic || !g_cinematic[5]) return;
+	zoom = h2n_env_int("H2N_CUTSCENE_ZOOM", 0);
+	if (zoom > 0 && zoom < 4)
+	{
+		float amount = *(float *)g_cinematic, *angle = (float *)((unsigned char *)view + 0x28);
+		if (!(amount > 0.0f)) return;
+		if (amount > 1.0f) amount = 1.0f;
+		float k = 1.0f + (k_zoom[zoom] - 1.0f) * amount, wide = 2.0f * atanf(tanf(*angle * 0.5f) * k);
+		if (wide > 0.0f && wide < 3.0f) *angle = wide;
+	}
+}
+extern void PC_FASTCALL g_player_view(void) __asm__("?function_223080@@YIXJJJPAUs_223080@@JJPBUs_223081@@@Z");
+static unsigned zoom_install(void)
+{
+	/* the two calls in function_223080, which sets up each player's view from the camera (a split screen's too) */
+	unsigned char *function = (unsigned char *)g_player_view;
+	unsigned found = 0;
+	for (unsigned i = 0; i < 0x300 && found < 2; i++)
+	{
+		unsigned char *call = function + i;
+		DWORD was;
+		if (call[0] != 0xe8 || call + 5 + *(long *)(call + 1) != (unsigned char *)g_view_from_camera) continue;
+		if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &was)) continue;
+		*(long *)(call + 1) = (long)((unsigned char *)pc_view_from_camera - (call + 5));
+		VirtualProtect(call + 1, 4, was, &was);
+		FlushInstructionCache(GetCurrentProcess(), call, 5);
+		found++;
+	}
+	return found;
+}
+
+static void bars_install(void)
+{
+	int a = bars_redirect((unsigned char *)g_cutscene_bars), b = bars_redirect((unsigned char *)g_cutscene_subtitles);
+	h2n_log("Cinematic Bars: %s (cinematic_bars / H2N_CINEBARS: %s)\n", a && b ? "ready" : a || b ? "only partly ready - a call to the letterbox was not found" : "not available - the calls to the letterbox were not found",
+		h2n_env_int("H2N_CINEBARS", 0) ? "on" : "off");
+	{
+		unsigned calls = zoom_install();
+		h2n_log("Cutscene Zoom: %u of 2 calls to the camera's view sent through it (cutscene_zoom / H2N_CUTSCENE_ZOOM: %d)\n", calls, h2n_env_int("H2N_CUTSCENE_ZOOM", 0));
+	}
+}
+
 void h2n_pc_install(void)
 {
 	static const unsigned char pool_size[] = { 0x6a, 0x04, 0x6a, 0x02, 0x33, 0xdb, 0x5a };   /* push 4; push 2; xor ebx, ebx; pop edx */
@@ -513,6 +614,7 @@ void h2n_pc_install(void)
 	void *unused;
 	DWORD was;
 	const char *off = getenv("H2N_PCOPTIONS");
+	bars_install();
 	if (off && (!strcmp(off, "0") || !_stricmp(off, "off"))) { h2n_log("PC Options: off (H2N_PCOPTIONS)\n"); return; }
 	for (unsigned i = 0; i < 0x80; i++)
 		if (!memcmp(g_settings_list_construct + i, pool_size, sizeof(pool_size))) { at = g_settings_list_construct + i + 3; break; }
@@ -536,4 +638,39 @@ void h2n_pc_install(void)
 	swap(&g_vt_values_screen[19], g_values_screen_v19, (void *)pc_values_screen_v19, (void **)&g_old_values_screen_v19);
 	g_pc_installed = 1;
 	h2n_log("PC Options: added to Settings (the game's variant screens 0xdd and 0xdf show the layer's options)\n");
+}
+
+/* ---- a first start without settings (no H2Classic Settings before it): settings.ini gets what H2Classic Settings
+ * saves when nothing has been chosen there (its show() and save() on an empty file), so the window is the settings'
+ * one - borderless, the screen's size - and every PC Options change can be taken while the game runs. The test
+ * launcher's runs (H2N_SETTINGS=off) are left as they are. Before main.c reads the file. ---- */
+void h2n_pc_first_settings(void)
+{
+	const char *use = getenv("H2N_SETTINGS");
+	FILE *f;
+	int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN), n;
+	double ph;
+	char text[32];
+	if (use && (!_stricmp(use, "off") || !strcmp(use, "0"))) return;
+	if ((f = h2n_real_fopen(k_ini, "r"))) { fclose(f); return; }
+	g_ini_count = 0;
+	/* Render Scale: H2Classic Settings' multiplier_for(screen, "16:9", 100%): the picture's height over 480 */
+	ph = w <= 0 || h <= 0 ? 480.0 : (double)w / h > 16.0 / 9.0 ? (double)h : w / (16.0 / 9.0);
+	n = (int)(ph / 480.0 + 0.5);
+	snprintf(text, sizeof(text), "%d", n < 1 ? 1 : n > SCALE_MOST ? SCALE_MOST : n); ini_set("render_multiplier", text);
+	snprintf(text, sizeof(text), "%d", w); ini_set("window_width", text);
+	snprintf(text, sizeof(text), "%d", h); ini_set("window_height", text);
+	ini_set("widescreen", "16:9");
+	ini_set("display_mode", "borderless");
+	ini_set("unlock_performance", "1");
+	ini_set("vsync", "1");
+	ini_set("fps_counter", "0");
+	ini_set("anti_aliasing", "off");
+	ini_set("skip_intro", "0");
+	ini_set("skip_attract", "0");
+	ini_set("game_version", "1.0");
+	ini_set("network", "retail");
+	ini_set("network_peer", "127.0.0.1:9368");
+	ini_set("network_port", "9369");
+	if (ini_save()) h2n_log("settings: no h2classic\\settings.ini yet - written with H2Classic Settings' defaults (borderless %dx%d, render scale x%s); PC Options under Settings changes them\n", w, h, ini_get("render_multiplier", "?"));
 }

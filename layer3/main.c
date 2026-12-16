@@ -707,7 +707,7 @@ static int g_settings_read;
 /* (s10u) The file is read again when H2Classic Settings changes it while the game runs (h2n_live_poll below). The rule
  * stays "a value already in the environment wins": the names that were in the environment at the start are kept, and a
  * later pass leaves them alone; of the others it notes which kind of setting changed. */
-enum { LIVE_PICTURE = 1, LIVE_ASPECT = 2, LIVE_PACING = 4, LIVE_FPS = 8, LIVE_AA = 16, LIVE_INPUT = 32 };
+enum { LIVE_PICTURE = 1, LIVE_ASPECT = 2, LIVE_PACING = 4, LIVE_FPS = 8, LIVE_AA = 16, LIVE_INPUT = 32, LIVE_HUD = 64 };
 #define ENV_MOST 80                      /* (s10v: the keys and the mouse's settings are among them) */
 static char g_env_kept[ENV_MOST][24], g_env_ours[ENV_MOST][24];
 static unsigned g_env_kept_count, g_env_ours_count, g_live_changed;
@@ -732,7 +732,8 @@ static void setting(const char *name, const char *value)
 		g_live_changed |= !strcmp(name, "H2N_WIDE") || !strcmp(name, "H2N_ASPECT") ? LIVE_ASPECT : !strcmp(name, "H2N_UNLOCK") || !strcmp(name, "H2N_VSYNC") ? LIVE_PACING
 			: !strcmp(name, "H2N_FPS") ? LIVE_FPS : !strcmp(name, "H2N_AA") || !strcmp(name, "H2N_SMAA") ? LIVE_AA
 			: !strcmp(name, "H2N_RENDER") || !strcmp(name, "H2N_RENDERSCALE") || !strcmp(name, "H2N_WINDOW_SIZE") || !strcmp(name, "H2N_DISPLAY") ? LIVE_PICTURE
-			: !strncmp(name, "H2N_KEY_", 8) || !strncmp(name, "H2N_MOUSE_", 10) || !strcmp(name, "H2N_KBM") ? LIVE_INPUT : 0;
+			: !strncmp(name, "H2N_KEY_", 8) || !strncmp(name, "H2N_MOUSE_", 10) || !strcmp(name, "H2N_KBM") ? LIVE_INPUT
+			: !strcmp(name, "H2N_HUDHIRES") ? LIVE_HUD : 0;
 	}
 	snprintf(text, sizeof(text), "%s=%s", name, value); _putenv(text);
 }
@@ -781,6 +782,9 @@ static void h2n_settings_apply(void)
 		else if (!_stricmp(key, "mouse_sensitivity")) setting("H2N_MOUSE_SENS", value);
 		else if (!_stricmp(key, "mouse_zoom_sensitivity")) setting("H2N_MOUSE_ZOOM", value);
 		else if (!_stricmp(key, "mouse_invert")) setting("H2N_MOUSE_INVERT", value);
+		else if (!_stricmp(key, "cutscene_zoom")) setting("H2N_CUTSCENE_ZOOM", value);   /* (s11a) Cutscene Zoom 0-3 (read at each use) */
+		else if (!_stricmp(key, "cinematic_bars")) setting("H2N_CINEBARS", value);      /* (s11a) Cinematic Bars (PC Options; read at each use) */
+		else if (!_stricmp(key, "hud_hires")) setting("H2N_HUDHIRES", value);           /* (s11a) Hi-Res HUD (PC Options; live: gx_hud_live) */
 		else if (g_live_pass) continue;                 /* (s10u) the rest is read when the game starts only */
 		else if (!_stricmp(key, "dlss_preset")) setting("H2N_DLSS_PRESET", value);    /* (s10g) k, j (or default) */
 		else if (!_stricmp(key, "skip_intro")) setting("H2N_SKIPINTRO", value);
@@ -810,6 +814,7 @@ void __cdecl h2n_pacing_live(void);    /* timing.c */
 void __cdecl gx_live(void);            /* gfx9.c */
 void __cdecl gx_fps_live(void);
 void __cdecl gx_aa_live(void);
+void __cdecl gx_hud_live(void);
 void __cdecl h2n_input_live(void);     /* input.c */
 static void h2n_live_start(void)
 {
@@ -827,16 +832,17 @@ void __cdecl h2n_live_poll(void)
 	g_live_changed = 0;
 	g_live_pass = 1; h2n_settings_apply(); g_live_pass = 0;
 	if (!g_live_changed) return;
-	h2n_log("settings: h2classic\\settings.ini changed while the game runs:%s%s%s%s%s%s\n", g_live_changed & LIVE_PICTURE ? " the window or the render scale;" : "",
+	h2n_log("settings: h2classic\\settings.ini changed while the game runs:%s%s%s%s%s%s%s\n", g_live_changed & LIVE_PICTURE ? " the window or the render scale;" : "",
 		g_live_changed & LIVE_ASPECT ? " the aspect ratio;" : "", g_live_changed & LIVE_PACING ? " Unlock Performance or VSync;" : "",
 		g_live_changed & LIVE_FPS ? " the FPS counter;" : "", g_live_changed & LIVE_AA ? " anti-aliasing;" : "",
-		g_live_changed & LIVE_INPUT ? " the keys or the mouse;" : "");
+		g_live_changed & LIVE_INPUT ? " the keys or the mouse;" : "", g_live_changed & LIVE_HUD ? " Hi-Res HUD;" : "");
 	if (g_live_changed & LIVE_PACING) h2n_pacing_live();
 	if (g_live_changed & LIVE_ASPECT) h2n_aspect_live();
 	if (g_live_changed & (LIVE_PICTURE | LIVE_ASPECT)) gx_live();
 	if (g_live_changed & LIVE_FPS) gx_fps_live();
 	if (g_live_changed & LIVE_AA) gx_aa_live();
 	if (g_live_changed & LIVE_INPUT) h2n_input_live();
+	if (g_live_changed & LIVE_HUD) gx_hud_live();
 }
 
 /* (s10b) a first start with no h2classic\settings.ini (not started from the launcher, which always writes the file before
@@ -962,6 +968,7 @@ int main(int argc, char **argv)
 	InitializeCriticalSection(&g_log_lock); g_log_lock_ready = 1;
 	g_log = h2n_real_fopen("h2classic_log.txt", "w");
 	SetUnhandledExceptionFilter(crash_filter);
+	{ extern void h2n_pc_first_settings(void); h2n_pc_first_settings(); }   /* (s11a) no settings yet: the defaults, written (pcopts.c) */
 	h2n_settings_apply();                   /* (s9w: h2classic\settings.ini, before any H2N_ value is read) */
 	h2n_live_start();                       /* (s10u: the event H2Classic Settings finds a running game by, and sets when the file changed) */
 	h2n_set_stack_mode(getenv("H2N_STACK"));
