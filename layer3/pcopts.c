@@ -281,7 +281,7 @@ static void h2n_pc_description(int option, wchar16 *out)
 	case OPT_SCALE: s = "How many times the Xbox's 640x480 the picture is drawn at. Higher is sharper and costs more."; break;
 	case OPT_ASPECT: s = "The shape of the picture. 4:3 is the Xbox's own."; break;
 	case OPT_FOV: s = "How wide the view is, side to side, in degrees. A scope's zoom stays as strong. Cutscenes keep their own (see Cutscene Zoom)."; break;
-	case OPT_BARS: s = "Black bars above and below cutscenes, as the game draws them at 4:3, at every aspect ratio."; break;
+	case OPT_BARS: s = "Black bars above and below cutscenes, as the game draws them at 4:3."; break;
 	case OPT_ZOOM: s = "Widens the camera during cutscenes. Fill the Bars shows what the Cinematic Bars cover, the picture as tall as without them."; break;
 	case OPT_UNLOCK: s = "Frames drawn between the game's 30 ticks a second, for a smoother picture."; break;
 	case OPT_VSYNC: s = "Waits for the display before showing a frame: no tearing."; break;
@@ -465,6 +465,226 @@ static void PC_THISCALL pc_settings_v20(void *list, void *item, long index)
 	if ((short)AT(item, ITEM_DATUM, long) == 2)
 	{
 		static wchar16 text[] = { 'P', 'C', ' ', 'O', 'p', 't', 'i', 'o', 'n', 's', 0 };
+		set_widget_text(g_find_child(item, 6, 0, 0), text);
+	}
+}
+
+/* ---- (s11a) the campaign pause menu: Settings (Controller Settings and PC Options) ----
+ * c_pause_game_list (pause_game.cpp; its constructor in unknown_23068b.cpp) makes five records (resume, revert, restart,
+ * controller settings, quit) and names them in v20. v20 names the fourth "Settings", and its handler (+0x308) sends it
+ * here: as the controller settings open (pause_game_list_choose_settings), the pause screen goes and a Settings screen
+ * of ours (two rows: the game's Controller Settings, and PC Options) opens in its channel (screen vtable slot 20) and
+ * window (slot 21). */
+#define PAUSE_HANDLER 0x308
+extern void PC_THISCALL g_pause_handle_item(void *list, void **controller, long *item) __asm__("?handle_item@c_pause_game_list@@QAEXPAPAUs_controller_reference@@PAJ@Z");
+extern unsigned char g_pause_v20[] __asm__("?v20@c_pause_game_list@@UAEXPAVc_class_1a2c81@@J@Z");
+extern void *g_vt_pause[] __asm__("??_7c_pause_game_list@@6B@");
+static method_widget g_old_pause_v20;
+/* ---- (s11a) PC Options in a game ----
+ * The variant screens the main menu's PC Options uses (0xdd, 0xdf) are the main menu's: a level does not load them, and
+ * opened there they draw nothing. In a game the pause menu's own screens are used: Controller Settings (0xc8,
+ * c_mp_controller_settings_screen and its list: five rows, scrolling) lists the options as "name: value", and Look
+ * Sensitivity (0x2a, c_look_sensitivity_settings_screen: four rows, scrolling) the values of the one chosen. Each is
+ * made by a load proc of ours that runs the game's, then gives its list our records under our pool's name (which is how
+ * every other hook knows the list is ours) and binds the rows to them again (assign_items). Each screen's get_load_proc gives ours for ours, so going back (function_14800c
+ * makes the screen again from it) brings back the PC Options list, showing the value just chosen. */
+#define INGAME_LIST_POOL "pc options in game"
+#define INGAME_SETTINGS_POOL "settings in game"      /* the pause menu's Settings: Controller Settings, PC Options */
+#define INGAME_VALUES_POOL "pc option values in game"
+#define MPCS_HANDLER 0x308                  /* c_mp_controller_settings_game_list's handler (after items[5]) */
+#define LOOK_HANDLER 0x28c                  /* c_look_sensitivity_settings_edit_list's (after items[4] and value288) */
+extern void *PC_STDCALL g_load_mpcs(void *parameters) __asm__("?function_231db5@@YGPAVc_class_1473c9@@PAUs_screen_parameters@@@Z");
+extern void *PC_STDCALL g_load_look(void *parameters) __asm__("?function_2b4397@@YGPAVc_class_1473c9@@PAUs_screen_parameters@@@Z");
+extern void PC_FASTCALL g_go_back(long channel, long window) __asm__("?function_14800c@@YIXJJ@Z");
+extern void PC_THISCALL g_select_item(void *list, short item) __asm__("?select_item@c_class_1474e8@@QAEXF@Z");
+extern void *g_vt_mpcs_list[] __asm__("??_7c_mp_controller_settings_game_list@@6B@");
+extern void *g_vt_look_list[] __asm__("??_7c_look_sensitivity_settings_edit_list@@6B@");
+extern void *g_vt_mpcs_screen[] __asm__("??_7c_mp_controller_settings_screen@@6B@");
+extern void *g_vt_look_screen[] __asm__("??_7c_look_sensitivity_settings_screen@@6B@");
+extern unsigned char g_mpcs_v20[] __asm__("?v20@c_mp_controller_settings_game_list@@UAEXPAVc_class_1a2c81@@J@Z");
+extern unsigned char g_look_v20[] __asm__("?v20@c_look_sensitivity_settings_edit_list@@UAEXPAVc_class_1a2c81@@J@Z");
+extern unsigned char g_look_screen_v19[] __asm__("?v19@c_look_sensitivity_settings_screen@@UAEXXZ");
+extern unsigned char g_mpcs_get_load[] __asm__("?get_load_proc@c_mp_controller_settings_screen@@UAEP6GPAVc_class_1473c9@@PAUs_screen_parameters@@@ZXZ");
+extern unsigned char g_look_get_load[] __asm__("?get_load_proc@c_look_sensitivity_settings_screen@@UAEP6GPAVc_class_1473c9@@PAUs_screen_parameters@@@ZXZ");
+static method_widget g_old_mpcs_v20, g_old_look_v20;
+static method_void g_old_mpcs_screen_v19, g_old_look_screen_v19;
+static int g_ingame_option = -1;
+extern void PC_THISCALL g_assign_items(void *list, long datum) __asm__("?assign_items@c_class_1474e8@@QAEXJ@Z");
+
+static void PC_THISCALL pc_ingame_list_handle_item_fwd(void *list, void **controller, long *item);
+static int pool_is(void *list, const char *name) { char *pool = AT(list, LIST_POOL, char *); return pool && !strncmp(pool, name, 0x20); }
+static long list_call(void *list, int slot) { return ((long (PC_THISCALL *)(void *))(*(void ***)list)[slot])(list); }   /* v11: channel, v12: window */
+static void open_ingame(void *list_or_screen, int channel_slot, int window_slot, void **controller, screen_load load)
+{
+	unsigned char parameters[PARAMETERS_SIZE];
+	long window = list_call(list_or_screen, window_slot), channel = list_call(list_or_screen, channel_slot);
+	memset(parameters, 0, sizeof(parameters));
+	g_screen_request(parameters, 0, NULL, (short)(1 << AT(*controller, 4, long)), channel, window, (long)(ULONG_PTR)load);
+	AT(parameters, PARAMETERS_LOAD, screen_load)(parameters);
+}
+/* the list given our records (its handler calling the method given; the constructor registered the handler) and its
+   rows bound to them from the first */
+static void ingame_records(void *list, const char *name, long count, long handler, void *method)
+{
+	void *pool = g_data_new(name, count > 0 ? count : 1, 8);
+	long first = -1;
+	g_pool_ready(pool);
+	for (long i = 0; i < AT(pool, POOL_COUNT, long); i++)
+	{
+		long datum = g_pool_allocate(pool);
+		if (i == 0) first = datum;
+		AT(AT(pool, POOL_RECORDS, char *), (datum & 0xffff) * 8 + 4, long) = i + 1;
+	}
+	AT(list, LIST_POOL, void *) = pool;
+	AT(list, handler + HANDLER_METHOD, void *) = method;
+	if (first != -1) g_assign_items(list, first);
+}
+static void ingame_values_records(void *list);
+static void *PC_STDCALL pc_load_ingame_list(void *parameters)
+{
+	void *screen = g_load_mpcs(parameters);
+	if (screen) ingame_records((char *)screen + SCREEN_LIST, INGAME_LIST_POOL, h2n_pc_count(), MPCS_HANDLER, (void *)pc_ingame_list_handle_item_fwd);
+	return screen;
+}
+static void PC_THISCALL pc_ingame_settings_handle_item(void *list, void **controller, long *item);
+static void *PC_STDCALL pc_load_ingame_settings(void *parameters)
+{
+	void *screen = g_load_mpcs(parameters);
+	if (screen) ingame_records((char *)screen + SCREEN_LIST, INGAME_SETTINGS_POOL, 2, MPCS_HANDLER, (void *)pc_ingame_settings_handle_item);
+	return screen;
+}
+static void *PC_STDCALL pc_load_ingame_values(void *parameters)
+{
+	void *screen = g_load_look(parameters);
+	if (screen && g_ingame_option >= 0) ingame_values_records((char *)screen + SCREEN_LIST);
+	return screen;
+}
+static void PC_THISCALL pc_ingame_values_handle_item(void *list, void **controller, long *item)
+{
+	void *record = g_pool_lookup(AT(list, LIST_POOL, void *), *item);
+	(void)controller;
+	if (record && AT(record, 4, long) > 0 && g_ingame_option >= 0) h2n_pc_choose(g_ingame_option, AT(record, 4, long) - 1);
+	g_go_back(list_call(list, 11), list_call(list, 12));
+}
+static void PC_THISCALL pc_ingame_list_handle_item_fwd(void *list, void **controller, long *item)
+{
+	void *record = g_pool_lookup(AT(list, LIST_POOL, void *), *item);
+	if (!record || AT(record, 4, long) <= 0) return;
+	g_ingame_option = AT(record, 4, long) - 1;
+	open_ingame(list, 11, 12, controller, pc_load_ingame_values);   /* as the controller settings open theirs */
+}
+static void ingame_values_records(void *list)
+{
+	ingame_records(list, INGAME_VALUES_POOL, h2n_pc_value_count(g_ingame_option), LOOK_HANDLER, (void *)pc_ingame_values_handle_item);
+}
+/* Settings: the game's own Controller Settings, or PC Options, each in its place (as the controller settings open theirs) */
+static void PC_THISCALL pc_ingame_settings_handle_item(void *list, void **controller, long *item)
+{
+	void *record = g_pool_lookup(AT(list, LIST_POOL, void *), *item);
+	if (!record) return;
+	if (AT(record, 4, long) == 1) open_ingame(list, 11, 12, controller, g_load_mpcs);
+	else if (AT(record, 4, long) == 2) open_ingame(list, 11, 12, controller, pc_load_ingame_list);
+}
+static void PC_THISCALL pc_mpcs_v20(void *list, void *item, long index)
+{
+	wchar16 text[0x100], value[0x80];
+	long option, n;
+	if (pool_is(list, INGAME_SETTINGS_POOL))
+	{
+		static wchar16 controller_text[] = { 'C', 'o', 'n', 't', 'r', 'o', 'l', 'l', 'e', 'r', ' ', 'S', 'e', 't', 't', 'i', 'n', 'g', 's', 0 }, pc_text[] = { 'P', 'C', ' ', 'O', 'p', 't', 'i', 'o', 'n', 's', 0 };
+		long which = item_value(list, item);
+		if (which == 1 || which == 2) set_widget_text(g_find_child(item, 6, 0, 0), which == 1 ? controller_text : pc_text);
+		return;
+	}
+	if (!pool_is(list, INGAME_LIST_POOL)) { g_old_mpcs_v20(list, item, index); return; }
+	if ((option = item_value(list, item) - 1) < 0) return;
+	text[0] = 0; h2n_pc_name(option, text);
+	for (n = 0; text[n]; n++) {}
+	text[n++] = ':'; text[n++] = ' ';
+	value[0] = 0; h2n_pc_value_name(option, -1, value);
+	for (long i = 0; value[i] && n < 0xff; i++) text[n++] = value[i];
+	text[n] = 0;
+	set_widget_text(g_find_child(item, 6, 0, 0), text);
+}
+static void PC_THISCALL pc_look_v20(void *list, void *item, long index)
+{
+	wchar16 text[0x100];
+	long value;
+	if (!pool_is(list, INGAME_VALUES_POOL)) { g_old_look_v20(list, item, index); return; }
+	if ((value = item_value(list, item) - 1) < 0) return;
+	text[0] = 0; h2n_pc_value_name(g_ingame_option, value, text);
+	set_widget_text(g_find_child(item, 6, 0, 0), text);
+}
+static void PC_THISCALL pc_mpcs_screen_v19(void *screen)
+{
+	if (pool_is((char *)screen + SCREEN_LIST, INGAME_LIST_POOL))
+	{
+		static wchar16 title[] = { 'P', 'C', ' ', 'O', 'P', 'T', 'I', 'O', 'N', 'S', 0 };
+		set_widget_text(g_find_child(screen, 6, 0, 0), title);
+	}
+	else if (pool_is((char *)screen + SCREEN_LIST, INGAME_SETTINGS_POOL))
+	{
+		static wchar16 title[] = { 'S', 'E', 'T', 'T', 'I', 'N', 'G', 'S', 0 };
+		set_widget_text(g_find_child(screen, 6, 0, 0), title);
+	}
+	g_old_mpcs_screen_v19(screen);
+}
+static void PC_THISCALL pc_look_screen_v19(void *screen)
+{
+	void *list = (char *)screen + SCREEN_LIST;
+	wchar16 text[0x100];
+	if (!pool_is(list, INGAME_VALUES_POOL)) { g_old_look_screen_v19(screen); return; }
+	text[0] = 0; h2n_pc_name(g_ingame_option, text); set_widget_text(g_find_child(screen, 6, 0, 0), text);
+	text[0] = 0; h2n_pc_description(g_ingame_option, text);
+	for (long i = 0; text[i]; i++) if (text[i] == '.' && text[i + 1] == ' ') { text[i + 1] = 0; break; }   /* its first sentence: this screen has two lines for it */
+	set_widget_text(g_find_child(screen, 6, 2, 0), text);   /* the screen's third text: its description (the second is the line at the bottom) */
+	g_select_item(list, (short)h2n_pc_current(g_ingame_option));
+	g_screen_v19(screen);
+}
+static void *PC_THISCALL pc_mpcs_get_load(void *screen)
+{
+	void *list = (char *)screen + SCREEN_LIST;
+	return pool_is(list, INGAME_LIST_POOL) ? (void *)pc_load_ingame_list : pool_is(list, INGAME_SETTINGS_POOL) ? (void *)pc_load_ingame_settings : (void *)g_load_mpcs;
+}
+static void *PC_THISCALL pc_look_get_load(void *screen) { return pool_is((char *)screen + SCREEN_LIST, INGAME_VALUES_POOL) ? (void *)pc_load_ingame_values : (void *)g_load_look; }
+static int swap(void **slot, void *expected, void *ours, void **old);
+static int vtable_slot(void **vtable, void *method) { for (int i = 0; i < 40; i++) if (vtable[i] == method) return i; return -1; }
+static int ingame_install(void)
+{
+	int mpcs_load = vtable_slot(g_vt_mpcs_screen, g_mpcs_get_load), look_load = vtable_slot(g_vt_look_screen, g_look_get_load);
+	void *unused;
+	if (mpcs_load < 0 || look_load < 0 || g_vt_mpcs_list[20] != (void *)g_mpcs_v20 || g_vt_look_list[20] != (void *)g_look_v20
+		|| g_vt_look_screen[19] != (void *)g_look_screen_v19 || g_vt_mpcs_screen[19] != (void *)g_screen_v19)
+		return 0;
+	swap(&g_vt_mpcs_list[20], g_mpcs_v20, (void *)pc_mpcs_v20, (void **)&g_old_mpcs_v20);
+	swap(&g_vt_look_list[20], g_look_v20, (void *)pc_look_v20, (void **)&g_old_look_v20);
+	swap(&g_vt_mpcs_screen[19], g_screen_v19, (void *)pc_mpcs_screen_v19, (void **)&g_old_mpcs_screen_v19);
+	swap(&g_vt_look_screen[19], g_look_screen_v19, (void *)pc_look_screen_v19, (void **)&g_old_look_screen_v19);
+	swap(&g_vt_mpcs_screen[mpcs_load], g_mpcs_get_load, (void *)pc_mpcs_get_load, &unused);
+	swap(&g_vt_look_screen[look_load], g_look_get_load, (void *)pc_look_get_load, &unused);
+	return 1;
+}
+static void PC_THISCALL pc_pause_handle_item(void *list, void **controller, long *item)
+{
+	if ((short)*item == 3)
+	{	/* Settings, where Controller Settings was: as those open (pause_game_list_choose_settings), the pause screen goes and
+		   ours opens in its place */
+		void *screen = g_get_screen(list);
+		if (!screen || !g_pool_lookup(AT(list, LIST_POOL, void *), *item)) return;
+		g_start_animation(screen, 3);
+		open_ingame(screen, 20, 21, controller, pc_load_ingame_settings);
+		return;
+	}
+	g_pause_handle_item(list, controller, item);
+}
+static void PC_THISCALL pc_pause_v20(void *list, void *item, long index)
+{
+	g_old_pause_v20(list, item, index);
+	if (AT(list, PAUSE_HANDLER + HANDLER_OWNER, void *) == list && AT(list, PAUSE_HANDLER + HANDLER_METHOD, void *) == (void *)g_pause_handle_item)
+		AT(list, PAUSE_HANDLER + HANDLER_METHOD, void *) = (void *)pc_pause_handle_item;
+	if ((short)AT(item, ITEM_DATUM, long) == 3)
+	{
+		static wchar16 text[] = { 'S', 'e', 't', 't', 'i', 'n', 'g', 's', 0 };
 		set_widget_text(g_find_child(item, 6, 0, 0), text);
 	}
 }
@@ -678,6 +898,15 @@ void h2n_pc_install(void)
 	swap(&g_vt_values_screen[19], g_values_screen_v19, (void *)pc_values_screen_v19, (void **)&g_old_values_screen_v19);
 	g_pc_installed = 1;
 	h2n_log("PC Options: added to Settings (the game's variant screens 0xdd and 0xdf show the layer's options)\n");
+	{	/* (s11a) and to the campaign pause menu: its Controller Settings becomes Settings (Controller Settings, PC Options) */
+		if (g_vt_pause[20] != (void *)g_pause_v20 || !ingame_install())
+			h2n_log("PC Options: not added to the pause menu - its list or the controller settings' screens are not as this build expects\n");
+		else
+		{
+			swap(&g_vt_pause[20], g_pause_v20, (void *)pc_pause_v20, (void **)&g_old_pause_v20);
+			h2n_log("PC Options: added to the pause menu (Settings: Controller Settings, PC Options)\n");
+		}
+	}
 }
 
 /* ---- a first start without settings (no H2Classic Settings before it): settings.ini gets what H2Classic Settings
