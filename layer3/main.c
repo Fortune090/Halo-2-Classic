@@ -782,6 +782,7 @@ static void h2n_settings_apply(void)
 		else if (!_stricmp(key, "mouse_sensitivity")) setting("H2N_MOUSE_SENS", value);
 		else if (!_stricmp(key, "mouse_zoom_sensitivity")) setting("H2N_MOUSE_ZOOM", value);
 		else if (!_stricmp(key, "mouse_invert")) setting("H2N_MOUSE_INVERT", value);
+		else if (!_stricmp(key, "field_of_view")) setting("H2N_FOV", value);          /* (s11a) Field of View: 0 the game's, or degrees across (read at each use) */
 		else if (!_stricmp(key, "cutscene_zoom")) setting("H2N_CUTSCENE_ZOOM", value);   /* (s11a) Cutscene Zoom 0-3 (read at each use) */
 		else if (!_stricmp(key, "cinematic_bars")) setting("H2N_CINEBARS", value);      /* (s11a) Cinematic Bars (PC Options; read at each use) */
 		else if (!_stricmp(key, "hud_hires")) setting("H2N_HUDHIRES", value);           /* (s11a) Hi-Res HUD (PC Options; live: gx_hud_live) */

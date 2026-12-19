@@ -121,15 +121,30 @@ static void make_sizes(void)
 	if (!have && g_size_count < 15) { g_sizes[g_size_count][0] = dw; g_sizes[g_size_count][1] = dh; g_size_count++; }
 }
 
+/* ---- the field of view (s11a) ----
+ * Halo 2 keeps the view's height and widens it with the picture: across, a single player sees 62 degrees at 4:3 and 78
+ * at 16:9 (the published figures, rounded; about 48.7 degrees high). FOV_HIGH is that height; across at any shape
+ * is the shape times its tangent. The slider (Default, then 60 to 120 degrees across, in fives) widens the game's own
+ * view by the ratio of the two tangents, so a scope's zoom and a split screen's share keep their proportion. */
+#define FOV_HIGH 0.85081f                   /* 2 atan(tan(38.85 degrees) x 9/16), in radians: 62 at 4:3, 78 at 16:9 once rounded */
+#define FOV_LEAST 60
+#define FOV_MOST 120
+#define FOV_STEP 5
+#define FOV_STEPS ((FOV_MOST - FOV_LEAST) / FOV_STEP + 1)
+float __cdecl h2n_ws_factor(void);          /* xapi.c */
+int h2n_env_int(const char *name, int otherwise);   /* main.c */
+static float fov_picture_shape(void) { return 4.0f / 3.0f * (h2n_env_int("H2N_WIDE", 0) ? h2n_ws_factor() : 1.0f); }
+static float fov_default_degrees(void) { return 2.0f * atanf(tanf(FOV_HIGH * 0.5f) * fov_picture_shape()) * 57.29578f; }
+
 /* ---- the options ---- */
 enum
 {
-	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_BARS, OPT_ZOOM, OPT_UNLOCK, OPT_VSYNC, OPT_AA, OPT_AAQ, OPT_HUD, OPT_FPS, OPT_INTRO, OPT_ATTRACT, OPT_VERSION,
-	OPT_COUNT                               /* fifteen: the variant category screen's list shows twelve rows and scrolls */
+	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_FOV, OPT_BARS, OPT_ZOOM, OPT_UNLOCK, OPT_VSYNC, OPT_AA, OPT_AAQ, OPT_HUD, OPT_FPS, OPT_INTRO, OPT_ATTRACT, OPT_VERSION,
+	OPT_COUNT                               /* sixteen: the variant category screen's list shows twelve rows and scrolls */
 };
 #define SCALE_MOST 20
 static const char *const k_names[OPT_COUNT] = {
-	"Display Mode", "Window Size", "Render Scale", "Aspect Ratio", "Cinematic Bars", "Cutscene Zoom", "Unlock Performance", "VSync", "Anti-Aliasing", "AA Quality",
+	"Display Mode", "Window Size", "Render Scale", "Aspect Ratio", "Field of View", "Cinematic Bars", "Cutscene Zoom", "Unlock Performance", "VSync", "Anti-Aliasing", "AA Quality",
 	"Hi-Res HUD", "FPS Counter", "Skip Intro", "Skip Attract", "Game Version" };
 static const char *const k_display[3] = { "fullscreen", "borderless", "windowed" }, *const k_display_names[3] = { "Full Screen", "Borderless", "Windowed" };
 static const char *const k_aspect[4] = { "4:3", "16:9", "21:9", "32:9" };
@@ -163,6 +178,7 @@ static int h2n_pc_value_count(int option)
 	case OPT_AAQ: { int aa = (ini_load(), aa_now()); return aa == 2 ? 4 : aa == 4 ? 3 : 1; }
 	case OPT_VERSION: return 2;
 	case OPT_ZOOM: return 4;
+	case OPT_FOV: return 1 + FOV_STEPS;
 	case OPT_BARS: case OPT_UNLOCK: case OPT_VSYNC: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: return 2;
 	}
 	return 0;
@@ -190,6 +206,7 @@ static int h2n_pc_current(int option)
 		return (n > SCALE_MOST ? SCALE_MOST : n) - 1;
 	}
 	case OPT_ASPECT: { const char *w = ini_get("widescreen", "16:9"); return !strcmp(w, "0") ? 0 : pick_of(w, k_aspect, 4, 1); }
+	case OPT_FOV: { int d = atoi(ini_get("field_of_view", "0")); return d < FOV_LEAST ? 0 : d > FOV_MOST ? FOV_STEPS : (d - FOV_LEAST + FOV_STEP / 2) / FOV_STEP + 1; }
 	case OPT_BARS: return atoi(ini_get("cinematic_bars", "0")) ? 1 : 0;
 	case OPT_ZOOM: { int z = atoi(ini_get("cutscene_zoom", "0")); return z < 0 ? 0 : z > 3 ? 3 : z; }
 	case OPT_UNLOCK: return atoi(ini_get("unlock_performance", "1")) ? 1 : 0;
@@ -244,6 +261,10 @@ static void h2n_pc_value_name(int option, int value, wchar16 *out)
 	}
 	case OPT_VERSION: if (value < 2) s = k_version[value]; break;
 	case OPT_ZOOM: if (value < 4) s = k_zoom_names[value]; break;
+	case OPT_FOV:
+		if (value == 0) snprintf(text, sizeof(text), "Default (%d)", (int)(fov_default_degrees() + 0.5f));
+		else snprintf(text, sizeof(text), "%d", FOV_LEAST + (value - 1) * FOV_STEP);
+		s = text; break;
 	case OPT_BARS: case OPT_UNLOCK: case OPT_VSYNC: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: s = k_off_on[value ? 1 : 0]; break;
 	}
 	to_wide(s, out);
@@ -259,6 +280,7 @@ static void h2n_pc_description(int option, wchar16 *out)
 	case OPT_SIZE: s = "The window's size. Used when the Display Mode is Windowed."; break;
 	case OPT_SCALE: s = "How many times the Xbox's 640x480 the picture is drawn at. Higher is sharper and costs more."; break;
 	case OPT_ASPECT: s = "The shape of the picture. 4:3 is the Xbox's own."; break;
+	case OPT_FOV: s = "How wide the view is, side to side, in degrees. A scope's zoom stays as strong. Cutscenes keep their own (see Cutscene Zoom)."; break;
 	case OPT_BARS: s = "Black bars above and below cutscenes, as the game draws them at 4:3, at every aspect ratio."; break;
 	case OPT_ZOOM: s = "Widens the camera during cutscenes. Fill the Bars shows what the Cinematic Bars cover, the picture as tall as without them."; break;
 	case OPT_UNLOCK: s = "Frames drawn between the game's 30 ticks a second, for a smoother picture."; break;
@@ -291,6 +313,7 @@ static void h2n_pc_choose(int option, int value)
 		break;
 	case OPT_SCALE: snprintf(text, sizeof(text), "%d", value + 1); ini_set("render_multiplier", text); ini_remove("render_scale"); break;
 	case OPT_ASPECT: ini_set("widescreen", k_aspect[value]); break;
+	case OPT_FOV: snprintf(text, sizeof(text), "%d", value ? FOV_LEAST + (value - 1) * FOV_STEP : 0); ini_set("field_of_view", text); break;
 	case OPT_BARS: ini_set("cinematic_bars", value ? "1" : "0"); break;
 	case OPT_ZOOM: snprintf(text, sizeof(text), "%d", value); ini_set("cutscene_zoom", text); break;
 	case OPT_UNLOCK: ini_set("unlock_performance", value ? "1" : "0"); break;
@@ -560,12 +583,29 @@ static int bars_redirect(unsigned char *function)
  * cover a quarter of the height, and the picture between them then reaches as high and low as the whole screen did. */
 extern void PC_FASTCALL g_view_from_camera(void *view, const void *source, const void *first, const void *second) __asm__("?function_2f800@@YIXPAUs_2f800_view@@PBUs_2f800_source@@PBUs_2f800_size@@2@Z");
 extern unsigned char *g_cinematic __asm__("?g_510c50@@3PAUs_unknown_13bf00@@A");
+extern void *g_game_options __asm__("?g_4e6948@@3PAUs_game_options_view@@A");
 static void PC_FASTCALL pc_view_from_camera(void *view, const void *source, const void *first, const void *second)
 {
 	static const float k_zoom[4] = { 1.0f, 1.1f, 1.2f, 4.0f / 3.0f };
 	int zoom;
 	g_view_from_camera(view, source, first, second);
-	if (!source || !g_cinematic || !g_cinematic[5]) return;
+	if (!source) return;
+	if (!g_cinematic || !g_cinematic[5])
+	{	/* the Field of View slider: in a campaign or a multiplayer game (not the main menu's scene), not in a cutscene */
+		int degrees = h2n_env_int("H2N_FOV", 0);
+		long state = g_game_options ? *(long *)((unsigned char *)g_game_options + 8) : 0;
+		float camera = *(const float *)((const unsigned char *)source + 0x4c), *angle = (float *)((unsigned char *)view + 0x28);
+		if (degrees >= 30 && degrees <= 150 && (state == 1 || state == 2) && camera > 0.01f && *angle > 0.01f)
+		{
+			float k = tanf(degrees * 0.5f / 57.29578f) / tanf(fov_default_degrees() * 0.5f / 57.29578f), wide = 2.0f * atanf(tanf(*angle * 0.5f) * k);
+			if (wide > 0.0f && wide < 3.0f) *angle = wide;
+		}
+		return;
+	}
+	{	/* the main menu's scene counts as a cutscene too (byte 5 set, state 3): it keeps the game's own framing */
+		long state = g_game_options ? *(long *)((unsigned char *)g_game_options + 8) : 0;
+		if (state != 1 && state != 2) return;
+	}
 	zoom = h2n_env_int("H2N_CUTSCENE_ZOOM", 0);
 	if (zoom > 0 && zoom < 4)
 	{
