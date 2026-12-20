@@ -139,23 +139,38 @@ static float fov_default_degrees(void) { return 2.0f * atanf(tanf(FOV_HIGH * 0.5
 /* ---- the options ---- */
 enum
 {
-	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_FOV, OPT_BARS, OPT_ZOOM, OPT_UNLOCK, OPT_VSYNC, OPT_AA, OPT_ANISO, OPT_SHADOW, OPT_DRAW, OPT_LODS, OPT_STREAM, OPT_HUD, OPT_ICONS, OPT_FPS, OPT_INTRO,
+	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_FOV, OPT_BARS, OPT_ZOOM, OPT_VSYNC, OPT_LIMIT, OPT_AA, OPT_ANISO, OPT_SHADOW, OPT_DRAW, OPT_LODS, OPT_STREAM, OPT_HUD, OPT_ICONS, OPT_FPS, OPT_INTRO,
 	OPT_ATTRACT, OPT_VERSION,
 	OPT_COUNT                               /* twenty-one: the variant category screen's list shows twelve rows and scrolls */
 };
 #define SCALE_MOST 20
 static const char *const k_names[OPT_COUNT] = {
-	"Display Mode", "Window Size", "Render Scale", "Aspect Ratio", "Field of View", "Cinematic Bars", "Cutscene Zoom", "Unlock Performance", "VSync", "Anti-Aliasing",
+	"Display Mode", "Window Size", "Render Resolution", "Aspect Ratio", "Field of View", "Cinematic Bars", "Cutscene Zoom", "VSync", "Frame Limit", "Anti-Aliasing",
 	"Anisotropic Filtering", "Shadow Map Size", "Draw Distance", "Increased LODs", "Texture Streaming", "Hi-Res HUD", "Button Icons", "FPS Counter", "Skip Intro", "Skip Attract", "Game Version" };
 static const char *const k_icons[3] = { "auto", "xbox", "playstation" }, *const k_icons_names[3] = { "Automatic", "Xbox", "PlayStation" };
 static const char *const k_display[3] = { "fullscreen", "borderless", "windowed" }, *const k_display_names[3] = { "Full Screen", "Borderless", "Windowed" };
 static const char *const k_aspect[4] = { "4:3", "16:9", "21:9", "32:9" };
 /* (s11a) Anti-Aliasing: DLSS and the quality levels are not offered here (settings.ini keeps what H2Classic Settings wrote) */
 static const char *const k_aa[4] = { "off", "fxaa", "smaa", "taa" }, *const k_aa_names[4] = { "Off", "FXAA", "SMAA", "TAA" };
-/* (s11a) Render Scale: render_resolution= (gfx9.c wanted_scale) */
-static const char *const k_res[5] = { "native", "75", "50", "25", "xbox" }, *const k_res_names[5] = { "Native", "75% of Native", "50% of Native", "25% of Native", "Xbox (640x480)" };
+/* (s11a) Render Resolution: render_resolution= (gfx9.c wanted_scale): the picture's height, its width from its shape */
+static const char *const k_res[5] = { "xbox", "720p", "1080p", "1440p", "2160p" }, *const k_res_names[5] = { "Xbox (480p)", "720p", "1080p", "1440p", "2160p (4K)" };
+static const int k_res_lines[5] = { 480, 720, 1080, 1440, 2160 };
+/* the one of them nearest a height */
+static int res_nearest(double lines) { int i = 0; while (i < 4 && lines >= (k_res_lines[i] + k_res_lines[i + 1]) / 2.0) i++; return i; }
+/* the picture's height on this screen (borderless, at the Aspect Ratio) */
+static double screen_lines(void)
+{
+	int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+	const char *a = ini_get("widescreen", "16:9");
+	double shape = !strcmp(a, "4:3") || !strcmp(a, "0") ? 4.0 / 3.0 : !strcmp(a, "21:9") ? 64.0 / 27.0 : !strcmp(a, "32:9") ? 32.0 / 9.0 : 16.0 / 9.0;
+	if (w <= 0 || h <= 0) return 480.0;
+	return (double)w / h > shape ? (double)h : w / shape;
+}
 /* (s11a) Shadow Map Size: shadow_map_size= (the size a light's 512x512 shadow map is made at; 2048 when not set) */
 static const int k_shadow[4] = { 512, 1024, 2048, 4096 };
+/* (s11a) Frame Limit: frame_limit= (0 = uncapped, the default), and Unlock Performance with it (it has no row of its own):
+   30 is unlock_performance=0 (the game's own pacing), the others unlock_performance=1 */
+static const int k_limit[5] = { 30, 60, 90, 120, 0 };
 static const char *const k_off_on[2] = { "Off", "On" };
 static const char *const k_version[2] = { "1.0", "1.5" };
 static const char *const k_zoom_names[4] = { "Off", "A Little", "More", "Fill the Bars" };
@@ -183,6 +198,7 @@ static int h2n_pc_value_count(int option)
 	case OPT_SIZE: make_sizes(); return g_size_count;
 	case OPT_SCALE: return 5;
 	case OPT_SHADOW: return 4;
+	case OPT_LIMIT: return 5;
 	case OPT_ASPECT: return 4;
 	case OPT_AA: return 4;
 	case OPT_VERSION: return 2;
@@ -191,7 +207,7 @@ static int h2n_pc_value_count(int option)
 	case OPT_FOV: return 1 + FOV_STEPS;
 	case OPT_ANISO: return 5;
 	case OPT_DRAW: return 4;
-	case OPT_BARS: case OPT_UNLOCK: case OPT_VSYNC: case OPT_LODS: case OPT_STREAM: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: return 2;
+	case OPT_BARS: case OPT_VSYNC: case OPT_LODS: case OPT_STREAM: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: return 2;
 	}
 	return 0;
 }
@@ -213,15 +229,19 @@ static int h2n_pc_current(int option)
 	case OPT_SCALE:
 	{
 		const char *r = ini_get("render_resolution", "");
-		if (*r) return pick_of(r, k_res, 5, 0);
-		return atoi(ini_get("render_multiplier", "0")) == 1 ? 4 : 0;   /* (not chosen here yet: the Xbox's size, or else Native) */
+		size_t n = strlen(r);
+		if (!_stricmp(r, "xbox")) return 0;
+		if (n > 1 && r[n - 1] == 'p') return res_nearest(atof(r));
+		if (!_stricmp(r, "native")) return res_nearest(screen_lines());
+		if (*r) return res_nearest(screen_lines() * atoi(r) / 100.0);
+		{ int m = atoi(ini_get("render_multiplier", "1")); return res_nearest(480.0 * (m < 1 ? 1 : m)); }   /* (not chosen here yet: render_multiplier) */
 	}
+	case OPT_LIMIT: { int z = atoi(ini_get("frame_limit", "0")), i; if (!unlock_now()) return 0; if (z <= 0) return 4; i = 0; while (i < 3 && z > (k_limit[i] + k_limit[i + 1]) / 2) i++; return i; }
 	case OPT_SHADOW: { int z = atoi(ini_get("shadow_map_size", "2048")), i = 0; while (i < 3 && z >= k_shadow[i + 1]) i++; return i; }
 	case OPT_ASPECT: { const char *w = ini_get("widescreen", "16:9"); return !strcmp(w, "0") ? 0 : pick_of(w, k_aspect, 4, 1); }
 	case OPT_FOV: { int d = atoi(ini_get("field_of_view", "0")); return d < FOV_LEAST ? 0 : d > FOV_MOST ? FOV_STEPS : (d - FOV_LEAST + FOV_STEP / 2) / FOV_STEP + 1; }
 	case OPT_BARS: return atoi(ini_get("cinematic_bars", "0")) ? 1 : 0;
 	case OPT_ZOOM: { int z = atoi(ini_get("cutscene_zoom", "0")); return z < 0 ? 0 : z > 3 ? 3 : z; }
-	case OPT_UNLOCK: return atoi(ini_get("unlock_performance", "1")) ? 1 : 0;
 	case OPT_VSYNC: return atoi(ini_get("vsync", "1")) ? 1 : 0;
 	case OPT_AA: return aa_now();
 	case OPT_ANISO: { int a = atoi(ini_get("anisotropic_filtering", "0")), i = 0; while (i < 4 && a >= k_aniso[i + 1]) i++; return i; }
@@ -267,6 +287,7 @@ static void h2n_pc_value_name(int option, int value, wchar16 *out)
 	case OPT_DISPLAY: if (value < 3) s = k_display_names[value]; break;
 	case OPT_SIZE: make_sizes(); if (value < g_size_count) { snprintf(text, sizeof(text), "%dx%d", g_sizes[value][0], g_sizes[value][1]); s = text; } break;
 	case OPT_SCALE: if (value < 5) s = k_res_names[value]; break;
+	case OPT_LIMIT: if (value < 4) { snprintf(text, sizeof(text), "%d", k_limit[value]); s = text; } else s = "Uncapped"; break;
 	case OPT_SHADOW: if (value < 4) { snprintf(text, sizeof(text), value ? "%dx%d" : "%dx%d (Xbox)", k_shadow[value], k_shadow[value]); s = text; } break;
 	case OPT_ASPECT: if (value < 4) s = k_aspect[value]; break;
 	case OPT_AA: if (value < 4) s = k_aa_names[value]; break;
@@ -280,7 +301,7 @@ static void h2n_pc_value_name(int option, int value, wchar16 *out)
 		if (value == 0) snprintf(text, sizeof(text), "Default (%d)", (int)(fov_default_degrees() + 0.5f));
 		else snprintf(text, sizeof(text), "%d", FOV_LEAST + (value - 1) * FOV_STEP);
 		s = text; break;
-	case OPT_BARS: case OPT_UNLOCK: case OPT_VSYNC: case OPT_LODS: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: s = k_off_on[value ? 1 : 0]; break;
+	case OPT_BARS: case OPT_VSYNC: case OPT_LODS: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: s = k_off_on[value ? 1 : 0]; break;
 	}
 	to_wide(s, out);
 }
@@ -293,13 +314,13 @@ static void h2n_pc_description(int option, wchar16 *out)
 	{
 	case OPT_DISPLAY: s = "How the game's window covers the screen. Borderless is a window the size of the screen."; break;
 	case OPT_SIZE: s = "The window's size. Used when the Display Mode is Windowed."; break;
-	case OPT_SCALE: s = "The resolution the game is drawn at. Native matches your screen; lower is faster and softer."; break;
+	case OPT_SCALE: s = "The resolution the game is drawn at, then fitted to the screen. Higher is sharper and costs more."; break;
+	case OPT_LIMIT: s = "The most frames a second. 30 is the game's own pacing; above it, frames are drawn between the game's ticks. VSync caps at the display's rate."; break;
 	case OPT_SHADOW: s = "The size of the shadow maps lights cast. Larger is sharper and costs more."; break;
 	case OPT_ASPECT: s = "The shape of the picture. 4:3 is the Xbox's own."; break;
 	case OPT_FOV: s = "How wide the view is, side to side, in degrees. A scope's zoom stays as strong. Cutscenes keep their own (see Cutscene Zoom)."; break;
 	case OPT_BARS: s = "Black bars above and below cutscenes, as the game draws them at 4:3."; break;
 	case OPT_ZOOM: s = "Widens the camera during cutscenes. Fill the Bars shows what the Cinematic Bars cover, the picture as tall as without them."; break;
-	case OPT_UNLOCK: s = "Frames drawn between the game's 30 ticks a second, for a smoother picture."; break;
 	case OPT_VSYNC: s = "Waits for the display before showing a frame: no tearing."; break;
 	case OPT_AA: s = "Smooths jagged edges."; break;
 	case OPT_ANISO: s = "Keeps floors, walls and ground sharp when seen at an angle. Bump maps keep the game's own filtering."; break;
@@ -331,12 +352,18 @@ static void h2n_pc_choose(int option, int value)
 		snprintf(text, sizeof(text), "%d", g_sizes[value][1]); ini_set("window_height", text);
 		break;
 	case OPT_SCALE: ini_set("render_resolution", k_res[value]); break;
+	case OPT_LIMIT:
+		/* Draw Distance and Increased LODs not chosen yet follow Unlock Performance: kept as they are shown now */
+		if (!*ini_get("draw_distance", "")) { snprintf(text, sizeof(text), "%d", k_draw[h2n_pc_current(OPT_DRAW)]); ini_set("draw_distance", text); }
+		if (!*ini_get("increased_lods", "")) ini_set("increased_lods", h2n_pc_current(OPT_LODS) ? "1" : "0");
+		snprintf(text, sizeof(text), "%d", k_limit[value]); ini_set("frame_limit", text);
+		ini_set("unlock_performance", value ? "1" : "0");
+		break;
 	case OPT_SHADOW: snprintf(text, sizeof(text), "%d", k_shadow[value]); ini_set("shadow_map_size", text); break;
 	case OPT_ASPECT: ini_set("widescreen", k_aspect[value]); break;
 	case OPT_FOV: snprintf(text, sizeof(text), "%d", value ? FOV_LEAST + (value - 1) * FOV_STEP : 0); ini_set("field_of_view", text); break;
 	case OPT_BARS: ini_set("cinematic_bars", value ? "1" : "0"); break;
 	case OPT_ZOOM: snprintf(text, sizeof(text), "%d", value); ini_set("cutscene_zoom", text); break;
-	case OPT_UNLOCK: ini_set("unlock_performance", value ? "1" : "0"); break;
 	case OPT_VSYNC: ini_set("vsync", value ? "1" : "0"); break;
 	case OPT_AA: ini_set("anti_aliasing", k_aa[value]); break;
 	case OPT_ANISO: snprintf(text, sizeof(text), "%d", k_aniso[value]); ini_set("anisotropic_filtering", text); break;
@@ -1097,7 +1124,7 @@ void h2n_pc_first_settings(void)
 	ph = w <= 0 || h <= 0 ? 480.0 : (double)w / h > 16.0 / 9.0 ? (double)h : w / (16.0 / 9.0);
 	n = (int)(ph / 480.0 + 0.5);
 	snprintf(text, sizeof(text), "%d", n < 1 ? 1 : n > SCALE_MOST ? SCALE_MOST : n); ini_set("render_multiplier", text);
-	ini_set("render_resolution", "native");       /* (s11a) PC Options' Render Scale: the screen's own resolution */
+	ini_set("render_resolution", k_res[res_nearest(ph)]);   /* (s11a) PC Options' Render Resolution: the one nearest the screen's */
 	snprintf(text, sizeof(text), "%d", w); ini_set("window_width", text);
 	snprintf(text, sizeof(text), "%d", h); ini_set("window_height", text);
 	ini_set("widescreen", "16:9");

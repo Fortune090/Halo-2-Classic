@@ -707,7 +707,7 @@ static int g_settings_read;
 /* (s10u) The file is read again when H2Classic Settings changes it while the game runs (h2n_live_poll below). The rule
  * stays "a value already in the environment wins": the names that were in the environment at the start are kept, and a
  * later pass leaves them alone; of the others it notes which kind of setting changed. */
-enum { LIVE_PICTURE = 1, LIVE_ASPECT = 2, LIVE_PACING = 4, LIVE_FPS = 8, LIVE_AA = 16, LIVE_INPUT = 32, LIVE_HUD = 64, LIVE_ANISO = 128, LIVE_DETAIL = 256, LIVE_STREAM = 512, LIVE_SHADOW = 1024 };
+enum { LIVE_PICTURE = 1, LIVE_ASPECT = 2, LIVE_PACING = 4, LIVE_FPS = 8, LIVE_AA = 16, LIVE_INPUT = 32, LIVE_HUD = 64, LIVE_ANISO = 128, LIVE_DETAIL = 256, LIVE_STREAM = 512, LIVE_SHADOW = 1024, LIVE_LIMIT = 2048 };
 #define ENV_MOST 80                      /* (s10v: the keys and the mouse's settings are among them) */
 static char g_env_kept[ENV_MOST][24], g_env_ours[ENV_MOST][24];
 static unsigned g_env_kept_count, g_env_ours_count, g_live_changed;
@@ -734,7 +734,7 @@ static void setting(const char *name, const char *value)
 			: !strcmp(name, "H2N_RENDER") || !strcmp(name, "H2N_RENDERSCALE") || !strcmp(name, "H2N_RESOLUTION") || !strcmp(name, "H2N_WINDOW_SIZE") || !strcmp(name, "H2N_DISPLAY") ? LIVE_PICTURE
 			: !strncmp(name, "H2N_KEY_", 8) || !strncmp(name, "H2N_MOUSE_", 10) || !strcmp(name, "H2N_KBM") ? LIVE_INPUT
 			: !strcmp(name, "H2N_HUDHIRES") ? LIVE_HUD : !strcmp(name, "H2N_ANISO") ? LIVE_ANISO
-			: !strcmp(name, "H2N_DRAWDIST") || !strcmp(name, "H2N_LODS") ? LIVE_DETAIL : !strcmp(name, "H2N_TEXSTREAM") ? LIVE_STREAM : !strcmp(name, "H2N_SHADOWRES") ? LIVE_SHADOW : 0;
+			: !strcmp(name, "H2N_DRAWDIST") || !strcmp(name, "H2N_LODS") ? LIVE_DETAIL : !strcmp(name, "H2N_TEXSTREAM") ? LIVE_STREAM : !strcmp(name, "H2N_SHADOWRES") ? LIVE_SHADOW : !strcmp(name, "H2N_FPSLIMIT") ? LIVE_LIMIT : 0;
 	}
 	snprintf(text, sizeof(text), "%s=%s", name, value); _putenv(text);
 }
@@ -763,6 +763,7 @@ static void h2n_settings_apply(void)
 		if (!_stricmp(key, "render_multiplier")) setting("H2N_RENDER", value);      /* (s10t) 1 to 10 times the game's 640x480; (s10z) to 20 */
 		else if (!_stricmp(key, "render_scale")) setting("H2N_RENDERSCALE", value);
 		else if (!_stricmp(key, "render_resolution")) setting("H2N_RESOLUTION", value);  /* (s11a) native, 75, 50, 25 (% of native), xbox: wins over render_multiplier */
+		else if (!_stricmp(key, "frame_limit")) setting("H2N_FPSLIMIT", value);     /* (s11a) 30, 60, 90, 120, 0 = uncapped (PC Options; live: gx_fpslimit_live) */
 		else if (!_stricmp(key, "shadow_map_size")) setting("H2N_SHADOWRES", value);     /* (s11a) 512, 1024, 2048, 4096 (PC Options; live: gx_shadow_live) */  /* (a settings.ini from before s10t: a percentage) */
 		else if (!_stricmp(key, "window_width")) snprintf(width, sizeof(width), "%s", value);
 		else if (!_stricmp(key, "window_height")) snprintf(height, sizeof(height), "%s", value);
@@ -834,6 +835,7 @@ void __cdecl gx_aniso_live(void);
 void __cdecl h2n_detail_live(void);    /* interp.c */
 void h2n_pc_streaming_live(void);      /* pcopts.c */
 void __cdecl gx_shadow_live(void);     /* gfx9.c */
+void __cdecl gx_fpslimit_live(void);   /* gfx9.c */
 void __cdecl h2n_input_live(void);     /* input.c */
 static void h2n_live_start(void)
 {
@@ -851,11 +853,11 @@ void __cdecl h2n_live_poll(void)
 	g_live_changed = 0;
 	g_live_pass = 1; h2n_settings_apply(); g_live_pass = 0;
 	if (!g_live_changed) return;
-	h2n_log("settings: h2classic\\settings.ini changed while the game runs:%s%s%s%s%s%s%s%s%s%s%s\n", g_live_changed & LIVE_PICTURE ? " the window or the render scale;" : "",
+	h2n_log("settings: h2classic\\settings.ini changed while the game runs:%s%s%s%s%s%s%s%s%s%s%s%s\n", g_live_changed & LIVE_PICTURE ? " the window or the render scale;" : "",
 		g_live_changed & LIVE_ASPECT ? " the aspect ratio;" : "", g_live_changed & LIVE_PACING ? " Unlock Performance or VSync;" : "",
 		g_live_changed & LIVE_FPS ? " the FPS counter;" : "", g_live_changed & LIVE_AA ? " anti-aliasing;" : "",
 		g_live_changed & LIVE_INPUT ? " the keys or the mouse;" : "", g_live_changed & LIVE_HUD ? " Hi-Res HUD;" : "",
-		g_live_changed & LIVE_ANISO ? " Anisotropic Filtering;" : "", g_live_changed & LIVE_DETAIL ? " Draw Distance or Increased LODs;" : "", g_live_changed & LIVE_STREAM ? " Texture Streaming;" : "", g_live_changed & LIVE_SHADOW ? " Shadow Map Size;" : "");
+		g_live_changed & LIVE_ANISO ? " Anisotropic Filtering;" : "", g_live_changed & LIVE_DETAIL ? " Draw Distance or Increased LODs;" : "", g_live_changed & LIVE_STREAM ? " Texture Streaming;" : "", g_live_changed & LIVE_SHADOW ? " Shadow Map Size;" : "", g_live_changed & LIVE_LIMIT ? " Frame Limit;" : "");
 	if (g_live_changed & LIVE_PACING) h2n_pacing_live();
 	if (g_live_changed & LIVE_ASPECT) h2n_aspect_live();
 	if (g_live_changed & (LIVE_PICTURE | LIVE_ASPECT)) gx_live();
@@ -867,6 +869,7 @@ void __cdecl h2n_live_poll(void)
 	if (g_live_changed & LIVE_DETAIL) h2n_detail_live();
 	if (g_live_changed & LIVE_STREAM) h2n_pc_streaming_live();
 	if (g_live_changed & LIVE_SHADOW) gx_shadow_live();
+	if (g_live_changed & LIVE_LIMIT) gx_fpslimit_live();
 }
 
 /* (s10b) a first start with no h2classic\settings.ini (not started from the launcher, which always writes the file before

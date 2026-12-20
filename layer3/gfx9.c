@@ -174,8 +174,9 @@ static void picture_size(int w, int h, int *pw_out, int *ph_out)
 	if (ph > h) ph = h;
 	*pw_out = pw; *ph_out = ph;
 }
-/* (s11a) Render Scale's factors for a picture of pw x ph on the screen. H2N_RESOLUTION (settings.ini render_resolution):
- * native, xbox, or a percentage of native (75, 50, 25). Without it, as before: H2N_RENDER, a whole number of times the
+/* (s11a) Render Resolution's factors for a picture of pw x ph on the screen. H2N_RESOLUTION (settings.ini
+ * render_resolution): xbox, or a height in pixels - 720p, 1080p, 1440p, 2160p - drawn at the picture's shape (16:9 at
+ * 1440p: 2560x1440; 4:3: 1920x1440); also native, or a percentage of native (75, 50, 25). Without it, as before: H2N_RENDER, a whole number of times the
  * game's 640x480 (render_multiplier), or H2N_RENDERSCALE, a percentage of the picture's height (a settings.ini from
  * before s10t). Each factor at least a quarter of the Xbox's, and at most what the device allows. */
 static void wanted_scale(int pw, int ph, float *sx, float *sy)
@@ -184,9 +185,18 @@ static void wanted_scale(int pw, int ph, float *sx, float *sy)
 	float w = (float)(g_width ? g_width : 640), h = (float)(g_height ? g_height : 480);
 	if (res && *res)
 	{
-		float k = !_stricmp(res, "xbox") ? 0.0f : !_stricmp(res, "native") ? 1.0f : (float)atoi(res) / 100.0f;
-		if (k <= 0.0f || pw <= 0 || ph <= 0) *sx = *sy = 1.0f;
-		else { *sx = pw * k / w; *sy = ph * k / h; }
+		size_t n = strlen(res);
+		if (n > 1 && (res[n - 1] == 'p' || res[n - 1] == 'P') && atoi(res) >= 240 && pw > 0 && ph > 0)
+		{	/* a height: that many lines, as wide as the picture's shape makes them */
+			float lines = (float)atoi(res);
+			*sy = lines / h; *sx = lines * pw / ph / w;
+		}
+		else
+		{
+			float k = !_stricmp(res, "xbox") ? 0.0f : !_stricmp(res, "native") ? 1.0f : (float)atoi(res) / 100.0f;
+			if (k <= 0.0f || pw <= 0 || ph <= 0) *sx = *sy = 1.0f;
+			else { *sx = pw * k / w; *sy = ph * k / h; }
+		}
 	}
 	else if (getenv("H2N_RENDER")) { int n = h2n_env_int("H2N_RENDER", 1); *sx = *sy = (float)(n < 1 || n > SCALE_LIMIT ? 1 : n); }
 	else
@@ -203,7 +213,8 @@ static const char *scale_name(void)
 {
 	static char text[64];
 	const char *res = getenv("H2N_RESOLUTION");
-	if (res && *res) snprintf(text, sizeof(text), "%s%s (x%.2f across, x%.2f down)", res, (res[0] >= '0' && res[0] <= '9') ? "% of native" : "", g_sx, g_sy);
+	if (res && *res) snprintf(text, sizeof(text), "%s%s (x%.2f across, x%.2f down: %ux%u)", res, (res[0] >= '0' && res[0] <= '9' && res[strlen(res) - 1] != 'p') ? "% of native" : "", g_sx, g_sy,
+		scaled(g_width ? g_width : 640, g_sx), scaled(g_height ? g_height : 480, g_sy));
 	else snprintf(text, sizeof(text), "x%.2f", g_sx);
 	return text;
 }
@@ -4621,6 +4632,55 @@ static void fps_overlay(void)
  *   Render Scale: the surfaces are let go and made again at the new multiple; the device stays.
  *   Aspect Ratio: xapi.c has given the game its widescreen setting and the factor; here the picture's place in the window. */
 void __cdecl gx_fps_live(void) { g_fps_wanted = h2n_env_int("H2N_FPS", 0) ? 1 : 0; }
+/* (s11a) Frame Limit (H2N_FPSLIMIT: 30, 60, 90, 120; 0 or unset = uncapped): before each Present, the frame waits until
+   1/limit of a second has passed since the last one was due - a high-resolution waitable timer for most of the wait,
+   a spin for the last part. The game's time is the vblanks a frame took (timing.c), so a held frame is a longer frame to
+   it and nothing runs slow. Above 30 it needs Unlock Performance; with VSync on the display's rate is the ceiling. */
+static int g_limit = -1;
+static LONGLONG g_limit_due, g_limit_freq;
+static HANDLE g_limit_timer;
+void __cdecl gx_fpslimit_live(void) { g_limit = -1; }
+static void frame_limit_wait(void)
+{
+	LARGE_INTEGER now;
+	LONGLONG period;
+	if (g_limit < 0)
+	{
+		g_limit = h2n_env_int("H2N_FPSLIMIT", 0);
+		if (g_limit < 0 || (g_limit > 0 && g_limit < 10) || g_limit > 1000) g_limit = 0;
+		g_limit_due = 0;
+		if (!g_limit_freq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_limit_freq = f.QuadPart; }
+		if (g_limit && !g_limit_timer)
+		{
+			g_limit_timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+			if (!g_limit_timer) g_limit_timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+		}
+		if (g_limit) h2n_log("       picture: Frame Limit %d a second\n", g_limit);
+		else h2n_log("       picture: Frame Limit off (uncapped)\n");
+	}
+	if (!g_limit) return;
+	period = g_limit_freq / g_limit;
+	QueryPerformanceCounter(&now);
+	if (!g_limit_due || now.QuadPart - g_limit_due > period * 4) { g_limit_due = now.QuadPart + period; return; }   /* (first frame, or far behind: start again) */
+	for (;;)
+	{
+		LONGLONG left;
+		QueryPerformanceCounter(&now);
+		left = g_limit_due - now.QuadPart;
+		if (left <= 0) break;
+		if (left > g_limit_freq / 500 && g_limit_timer)     /* more than 2 ms left: sleep all but 1.5 ms of it */
+		{
+			LARGE_INTEGER when;
+			when.QuadPart = -(LONGLONG)((double)(left - g_limit_freq * 3 / 2000) * 10000000.0 / (double)g_limit_freq);
+			if (when.QuadPart < 0 && SetWaitableTimer(g_limit_timer, &when, 0, NULL, NULL, FALSE)) WaitForSingleObject(g_limit_timer, 50);
+			else Sleep(0);
+		}
+		else if (left > g_limit_freq / 500) Sleep(1);
+		else YieldProcessor();
+	}
+	g_limit_due += period;
+	if (now.QuadPart - g_limit_due > period) g_limit_due = now.QuadPart;   /* (a late frame does not earn a burst after it) */
+}
 void __cdecl gx_aa_live(void) { if (g_device && !g_lost) { aa_live(); ss_forget(); } }
 /* (s11a) Hi-Res HUD changed while the game runs (PC Options, settings.ini hud_hires). Turned on: a sheet is enlarged the
  * next time it is bound while a HUD element or menu picture draws (texture_for already checks on every bind), and the
@@ -4890,6 +4950,7 @@ void gx_present(const gx_surface *back)
 		IDirect3DSurface9_Release(window_surface);
 	}
 	IDirect3DDevice9_EndScene(g_device);
+	if (drawn) frame_limit_wait();               /* (s11a) Frame Limit */
 	h2n_perf(8);                                 /* (s9q: Direct3D 9's Present, timed) */
 	if (g_new_window && drawn)
 	{	/* (s10w) the picture is the window's size: shown pixel for pixel. Only while it is not - the frame in which the
