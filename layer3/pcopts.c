@@ -139,29 +139,38 @@ static float fov_default_degrees(void) { return 2.0f * atanf(tanf(FOV_HIGH * 0.5
 /* ---- the options ---- */
 enum
 {
-	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_FOV, OPT_BARS, OPT_ZOOM, OPT_UNLOCK, OPT_VSYNC, OPT_AA, OPT_AAQ, OPT_HUD, OPT_FPS, OPT_INTRO, OPT_ATTRACT, OPT_VERSION,
-	OPT_COUNT                               /* sixteen: the variant category screen's list shows twelve rows and scrolls */
+	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_FOV, OPT_BARS, OPT_ZOOM, OPT_UNLOCK, OPT_VSYNC, OPT_AA, OPT_ANISO, OPT_SHADOW, OPT_DRAW, OPT_LODS, OPT_STREAM, OPT_HUD, OPT_ICONS, OPT_FPS, OPT_INTRO,
+	OPT_ATTRACT, OPT_VERSION,
+	OPT_COUNT                               /* twenty-one: the variant category screen's list shows twelve rows and scrolls */
 };
 #define SCALE_MOST 20
 static const char *const k_names[OPT_COUNT] = {
-	"Display Mode", "Window Size", "Render Scale", "Aspect Ratio", "Field of View", "Cinematic Bars", "Cutscene Zoom", "Unlock Performance", "VSync", "Anti-Aliasing", "AA Quality",
-	"Hi-Res HUD", "FPS Counter", "Skip Intro", "Skip Attract", "Game Version" };
+	"Display Mode", "Window Size", "Render Scale", "Aspect Ratio", "Field of View", "Cinematic Bars", "Cutscene Zoom", "Unlock Performance", "VSync", "Anti-Aliasing",
+	"Anisotropic Filtering", "Shadow Map Size", "Draw Distance", "Increased LODs", "Texture Streaming", "Hi-Res HUD", "Button Icons", "FPS Counter", "Skip Intro", "Skip Attract", "Game Version" };
+static const char *const k_icons[3] = { "auto", "xbox", "playstation" }, *const k_icons_names[3] = { "Automatic", "Xbox", "PlayStation" };
 static const char *const k_display[3] = { "fullscreen", "borderless", "windowed" }, *const k_display_names[3] = { "Full Screen", "Borderless", "Windowed" };
 static const char *const k_aspect[4] = { "4:3", "16:9", "21:9", "32:9" };
-static const char *const k_aa[5] = { "off", "fxaa", "smaa", "taa", "dlss" }, *const k_aa_names[5] = { "Off", "FXAA", "SMAA", "TAA", "DLSS (DLAA)" };
-static const char *const k_smaa[4] = { "low", "medium", "high", "ultra" }, *const k_smaa_names[4] = { "Low", "Medium", "High", "Ultra" };
-static const char *const k_dlss[3] = { "default", "k", "j" }, *const k_dlss_names[3] = { "NVIDIA Default", "Preset K", "Preset J" };
+/* (s11a) Anti-Aliasing: DLSS and the quality levels are not offered here (settings.ini keeps what H2Classic Settings wrote) */
+static const char *const k_aa[4] = { "off", "fxaa", "smaa", "taa" }, *const k_aa_names[4] = { "Off", "FXAA", "SMAA", "TAA" };
+/* (s11a) Render Scale: render_resolution= (gfx9.c wanted_scale) */
+static const char *const k_res[5] = { "native", "75", "50", "25", "xbox" }, *const k_res_names[5] = { "Native", "75% of Native", "50% of Native", "25% of Native", "Xbox (640x480)" };
+/* (s11a) Shadow Map Size: shadow_map_size= (the size a light's 512x512 shadow map is made at; 2048 when not set) */
+static const int k_shadow[4] = { 512, 1024, 2048, 4096 };
 static const char *const k_off_on[2] = { "Off", "On" };
 static const char *const k_version[2] = { "1.0", "1.5" };
 static const char *const k_zoom_names[4] = { "Off", "A Little", "More", "Fill the Bars" };
-static int g_started_dlss = -1;             /* whether this run started with DLSS: a change to or from it waits for a start */
+static const char *const k_stream_names[2] = { "Console", "Instant" };   /* (s11a) Texture Streaming: texture_streaming= */
+static const int k_aniso[5] = { 0, 2, 4, 8, 16 };          /* (s11a) Anisotropic Filtering: anisotropic_filtering= */
+static const int k_draw[4] = { 100, 150, 200, 300 };       /* (s11a) Draw Distance: draw_distance= (percent) */
+/* Draw Distance and Increased LODs not yet chosen: as Unlock Performance had them (300% and on with it, the game's without) */
+static int unlock_now(void) { return atoi(ini_get("unlock_performance", "1")) ? 1 : 0; }
 
 static int pick_of(const char *value, const char *const *list, int count, int otherwise)
 {
 	for (int i = 0; i < count; i++) if (!_stricmp(value, list[i])) return i;
 	return otherwise;
 }
-static int aa_now(void) { return pick_of(ini_get("anti_aliasing", "off"), k_aa, 5, 0); }
+static int aa_now(void) { return pick_of(ini_get("anti_aliasing", "off"), k_aa, 4, 0); }   /* (dlss reads as Off) */
 
 static int h2n_pc_count(void) { return OPT_COUNT; }
 
@@ -172,14 +181,17 @@ static int h2n_pc_value_count(int option)
 	{
 	case OPT_DISPLAY: return 3;
 	case OPT_SIZE: make_sizes(); return g_size_count;
-	case OPT_SCALE: return SCALE_MOST;
+	case OPT_SCALE: return 5;
+	case OPT_SHADOW: return 4;
 	case OPT_ASPECT: return 4;
-	case OPT_AA: return 5;
-	case OPT_AAQ: { int aa = (ini_load(), aa_now()); return aa == 2 ? 4 : aa == 4 ? 3 : 1; }
+	case OPT_AA: return 4;
 	case OPT_VERSION: return 2;
 	case OPT_ZOOM: return 4;
+	case OPT_ICONS: return 3;
 	case OPT_FOV: return 1 + FOV_STEPS;
-	case OPT_BARS: case OPT_UNLOCK: case OPT_VSYNC: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: return 2;
+	case OPT_ANISO: return 5;
+	case OPT_DRAW: return 4;
+	case OPT_BARS: case OPT_UNLOCK: case OPT_VSYNC: case OPT_LODS: case OPT_STREAM: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: return 2;
 	}
 	return 0;
 }
@@ -188,7 +200,6 @@ static int h2n_pc_value_count(int option)
 static int h2n_pc_current(int option)
 {
 	ini_load();
-	if (g_started_dlss < 0) g_started_dlss = aa_now() == 4;
 	switch (option)
 	{
 	case OPT_DISPLAY: return pick_of(ini_get("display_mode", "borderless"), k_display, 3, 1);
@@ -201,10 +212,11 @@ static int h2n_pc_current(int option)
 	}
 	case OPT_SCALE:
 	{
-		int n = atoi(ini_get("render_multiplier", "0"));
-		if (n < 1) n = 1;
-		return (n > SCALE_MOST ? SCALE_MOST : n) - 1;
+		const char *r = ini_get("render_resolution", "");
+		if (*r) return pick_of(r, k_res, 5, 0);
+		return atoi(ini_get("render_multiplier", "0")) == 1 ? 4 : 0;   /* (not chosen here yet: the Xbox's size, or else Native) */
 	}
+	case OPT_SHADOW: { int z = atoi(ini_get("shadow_map_size", "2048")), i = 0; while (i < 3 && z >= k_shadow[i + 1]) i++; return i; }
 	case OPT_ASPECT: { const char *w = ini_get("widescreen", "16:9"); return !strcmp(w, "0") ? 0 : pick_of(w, k_aspect, 4, 1); }
 	case OPT_FOV: { int d = atoi(ini_get("field_of_view", "0")); return d < FOV_LEAST ? 0 : d > FOV_MOST ? FOV_STEPS : (d - FOV_LEAST + FOV_STEP / 2) / FOV_STEP + 1; }
 	case OPT_BARS: return atoi(ini_get("cinematic_bars", "0")) ? 1 : 0;
@@ -212,14 +224,18 @@ static int h2n_pc_current(int option)
 	case OPT_UNLOCK: return atoi(ini_get("unlock_performance", "1")) ? 1 : 0;
 	case OPT_VSYNC: return atoi(ini_get("vsync", "1")) ? 1 : 0;
 	case OPT_AA: return aa_now();
-	case OPT_AAQ:
+	case OPT_ANISO: { int a = atoi(ini_get("anisotropic_filtering", "0")), i = 0; while (i < 4 && a >= k_aniso[i + 1]) i++; return i; }
+	case OPT_DRAW:
 	{
-		int aa = aa_now();
-		if (aa == 2) return pick_of(ini_get("smaa_quality", "high"), k_smaa, 4, 2);
-		if (aa == 4) return pick_of(ini_get("dlss_preset", "default"), k_dlss, 3, 0);
-		return 0;
+		const char *d = ini_get("draw_distance", "");
+		int p = *d ? atoi(d) : unlock_now() ? 300 : 100, i = 0;
+		while (i < 3 && p >= (k_draw[i] + k_draw[i + 1]) / 2) i++;
+		return i;
 	}
+	case OPT_LODS: { const char *l = ini_get("increased_lods", ""); return *l ? (atoi(l) ? 1 : 0) : unlock_now(); }
+	case OPT_STREAM: return atoi(ini_get("texture_streaming", "0")) ? 1 : 0;
 	case OPT_HUD: return atoi(ini_get("hud_hires", "0")) ? 1 : 0;
+	case OPT_ICONS: return pick_of(ini_get("button_icons", "auto"), k_icons, 3, 0);
 	case OPT_FPS: return atoi(ini_get("fps_counter", "0")) ? 1 : 0;
 	case OPT_INTRO: return atoi(ini_get("skip_intro", "0")) ? 1 : 0;
 	case OPT_ATTRACT: return atoi(ini_get("skip_attract", "0")) ? 1 : 0;
@@ -250,22 +266,21 @@ static void h2n_pc_value_name(int option, int value, wchar16 *out)
 	{
 	case OPT_DISPLAY: if (value < 3) s = k_display_names[value]; break;
 	case OPT_SIZE: make_sizes(); if (value < g_size_count) { snprintf(text, sizeof(text), "%dx%d", g_sizes[value][0], g_sizes[value][1]); s = text; } break;
-	case OPT_SCALE: snprintf(text, sizeof(text), "x%d (%dp)", value + 1, 480 * (value + 1)); s = text; break;
+	case OPT_SCALE: if (value < 5) s = k_res_names[value]; break;
+	case OPT_SHADOW: if (value < 4) { snprintf(text, sizeof(text), value ? "%dx%d" : "%dx%d (Xbox)", k_shadow[value], k_shadow[value]); s = text; } break;
 	case OPT_ASPECT: if (value < 4) s = k_aspect[value]; break;
-	case OPT_AA: if (value < 5) s = k_aa_names[value]; break;
-	case OPT_AAQ:
-	{
-		int aa = (ini_load(), aa_now());
-		s = aa == 2 ? (value < 4 ? k_smaa_names[value] : "") : aa == 4 ? (value < 3 ? k_dlss_names[value] : "") : aa == 0 ? "-" : "Standard";
-		break;
-	}
+	case OPT_AA: if (value < 4) s = k_aa_names[value]; break;
 	case OPT_VERSION: if (value < 2) s = k_version[value]; break;
 	case OPT_ZOOM: if (value < 4) s = k_zoom_names[value]; break;
+	case OPT_ICONS: if (value < 3) s = k_icons_names[value]; break;
+	case OPT_STREAM: s = k_stream_names[value ? 1 : 0]; break;
+	case OPT_ANISO: if (value < 5) { if (value) snprintf(text, sizeof(text), "%dx", k_aniso[value]); s = value ? text : "Off"; } break;
+	case OPT_DRAW: if (value < 4) { snprintf(text, sizeof(text), value ? "%d%%" : "%d%% (Game's)", k_draw[value]); s = text; } break;
 	case OPT_FOV:
 		if (value == 0) snprintf(text, sizeof(text), "Default (%d)", (int)(fov_default_degrees() + 0.5f));
 		else snprintf(text, sizeof(text), "%d", FOV_LEAST + (value - 1) * FOV_STEP);
 		s = text; break;
-	case OPT_BARS: case OPT_UNLOCK: case OPT_VSYNC: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: s = k_off_on[value ? 1 : 0]; break;
+	case OPT_BARS: case OPT_UNLOCK: case OPT_VSYNC: case OPT_LODS: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: s = k_off_on[value ? 1 : 0]; break;
 	}
 	to_wide(s, out);
 }
@@ -278,16 +293,21 @@ static void h2n_pc_description(int option, wchar16 *out)
 	{
 	case OPT_DISPLAY: s = "How the game's window covers the screen. Borderless is a window the size of the screen."; break;
 	case OPT_SIZE: s = "The window's size. Used when the Display Mode is Windowed."; break;
-	case OPT_SCALE: s = "How many times the Xbox's 640x480 the picture is drawn at. Higher is sharper and costs more."; break;
+	case OPT_SCALE: s = "The resolution the game is drawn at. Native matches your screen; lower is faster and softer."; break;
+	case OPT_SHADOW: s = "The size of the shadow maps lights cast. Larger is sharper and costs more."; break;
 	case OPT_ASPECT: s = "The shape of the picture. 4:3 is the Xbox's own."; break;
 	case OPT_FOV: s = "How wide the view is, side to side, in degrees. A scope's zoom stays as strong. Cutscenes keep their own (see Cutscene Zoom)."; break;
 	case OPT_BARS: s = "Black bars above and below cutscenes, as the game draws them at 4:3."; break;
 	case OPT_ZOOM: s = "Widens the camera during cutscenes. Fill the Bars shows what the Cinematic Bars cover, the picture as tall as without them."; break;
 	case OPT_UNLOCK: s = "Frames drawn between the game's 30 ticks a second, for a smoother picture."; break;
 	case OPT_VSYNC: s = "Waits for the display before showing a frame: no tearing."; break;
-	case OPT_AA: s = "Smooths edges. A change to or from DLSS is taken the next time the game starts."; break;
-	case OPT_AAQ: s = "SMAA's quality, or DLSS's preset. The other methods have no levels."; break;
+	case OPT_AA: s = "Smooths jagged edges."; break;
+	case OPT_ANISO: s = "Keeps floors, walls and ground sharp when seen at an angle. Bump maps keep the game's own filtering."; break;
+	case OPT_DRAW: s = "How far away objects, their detail and effects are still drawn. 100% is the game's own."; break;
+	case OPT_LODS: s = "Objects and scenery always at their most detailed, and never faded out with distance."; break;
+	case OPT_STREAM: s = "Instant reads each texture before it is drawn: no blurry textures sharpening a moment later. Console streams them as the Xbox does."; break;
 	case OPT_HUD: s = "Draws the HUD, the motion tracker and menu pictures from sharper, enlarged art."; break;
+	case OPT_ICONS: s = "The buttons shown in the game's text. Automatic shows PlayStation buttons while a PlayStation controller is connected."; break;
 	case OPT_FPS: s = "The frames a second, in the top left corner."; break;
 	case OPT_INTRO: s = "Starts at the menu without the intro video. Taken the next time the game starts."; break;
 	case OPT_ATTRACT: s = "No attract video at the menu. Taken the next time the game starts."; break;
@@ -302,7 +322,6 @@ static void h2n_pc_choose(int option, int value)
 	char text[32];
 	if (option < 0 || option >= OPT_COUNT || value < 0 || value >= h2n_pc_value_count(option)) return;
 	ini_load();
-	if (g_started_dlss < 0) g_started_dlss = aa_now() == 4;
 	switch (option)
 	{
 	case OPT_DISPLAY: ini_set("display_mode", k_display[value]); break;
@@ -311,7 +330,8 @@ static void h2n_pc_choose(int option, int value)
 		snprintf(text, sizeof(text), "%d", g_sizes[value][0]); ini_set("window_width", text);
 		snprintf(text, sizeof(text), "%d", g_sizes[value][1]); ini_set("window_height", text);
 		break;
-	case OPT_SCALE: snprintf(text, sizeof(text), "%d", value + 1); ini_set("render_multiplier", text); ini_remove("render_scale"); break;
+	case OPT_SCALE: ini_set("render_resolution", k_res[value]); break;
+	case OPT_SHADOW: snprintf(text, sizeof(text), "%d", k_shadow[value]); ini_set("shadow_map_size", text); break;
 	case OPT_ASPECT: ini_set("widescreen", k_aspect[value]); break;
 	case OPT_FOV: snprintf(text, sizeof(text), "%d", value ? FOV_LEAST + (value - 1) * FOV_STEP : 0); ini_set("field_of_view", text); break;
 	case OPT_BARS: ini_set("cinematic_bars", value ? "1" : "0"); break;
@@ -319,11 +339,12 @@ static void h2n_pc_choose(int option, int value)
 	case OPT_UNLOCK: ini_set("unlock_performance", value ? "1" : "0"); break;
 	case OPT_VSYNC: ini_set("vsync", value ? "1" : "0"); break;
 	case OPT_AA: ini_set("anti_aliasing", k_aa[value]); break;
-	case OPT_AAQ:
-		if (aa_now() == 2) ini_set("smaa_quality", k_smaa[value]);
-		else if (aa_now() == 4) ini_set("dlss_preset", k_dlss[value]);
-		break;
+	case OPT_ANISO: snprintf(text, sizeof(text), "%d", k_aniso[value]); ini_set("anisotropic_filtering", text); break;
+	case OPT_DRAW: snprintf(text, sizeof(text), "%d", k_draw[value]); ini_set("draw_distance", text); break;
+	case OPT_LODS: ini_set("increased_lods", value ? "1" : "0"); break;
+	case OPT_STREAM: ini_set("texture_streaming", value ? "1" : "0"); break;
 	case OPT_HUD: ini_set("hud_hires", value ? "1" : "0"); break;
+	case OPT_ICONS: ini_set("button_icons", k_icons[value]); break;
 	case OPT_FPS: ini_set("fps_counter", value ? "1" : "0"); break;
 	case OPT_INTRO: ini_set("skip_intro", value ? "1" : "0"); break;
 	case OPT_ATTRACT: ini_set("skip_attract", value ? "1" : "0"); break;
@@ -856,6 +877,150 @@ static unsigned zoom_install(void)
 	return found;
 }
 
+/* (s11a) Texture Streaming: Instant (settings.ini texture_streaming=1, H2N_TEXSTREAM). Halo 2 streams textures from the
+ * disk into a cache the console's memory holds. A texture drawn before its own level is in the cache is drawn from the
+ * cache's small shared copy, or a smaller level, or not at all: it sharpens a moment later - the game's texture pop-in.
+ * The background predictor (function_12c450) loads at most 5 a frame and only while 25 reads wait; some draws never
+ * ask for a load at all (flags 0), and a draw that asks to wait is not made to wait when the shared copy is there
+ * (function_12ce00: "result && !(flags & 0x80)" - bitmap flag 0x80 is "always wait for this one").
+ * Instant sends the draws' texture fetches through pc_texture_fetch: each asks for the load and waits for it (flags
+ * 1 and 2), and the bitmap counts as an always-wait one for that call, so its level is read before it is drawn. A
+ * PC's disk reads a level in well under a millisecond; a new area's many textures at once can still be a short
+ * stutter. The predictor's own requests (and the cutscene precache) are left as they are. */
+typedef struct D3DTexture D3DTexture;
+extern D3DTexture *PC_FASTCALL g_texture_fetch(void *bitmap, DWORD flags, float bias) __asm__("?function_12ce00@@YIPAUD3DTexture@@PAUs_bitmap_data@@KM@Z");
+extern char g_fetch_view[] __asm__("?fetch_bitmap_texture@@YIPAUD3DTexture@@PAUs_bitmap_view@@KM@Z");
+extern char g_fetch_12310[] __asm__("?function_12310@@YIPAUD3DTexture@@PAUs_bitmap_view@@M@Z");
+extern char g_fetch_12360[] __asm__("?function_12360@@YIPAUD3DTexture@@PAUs_bitmap_view@@M@Z");
+extern char g_fetch_1cfb0[] __asm__("?function_1cfb0@@YIPAUD3DTexture@@PAUs_bitmap_view@@@Z");
+extern char g_fetch_surface[] __asm__("?surface_bitmap_texture@@YIPAUD3DTexture@@PAUs_bitmap_data@@KM@Z");
+extern char g_fetch_d15e0[] __asm__("?function_d15e0@@YIPAUD3DTexture@@PAUs_bitmap_data@@M@Z");
+extern char g_fetch_d1630[] __asm__("?function_d1630@@YIPAUD3DTexture@@PAUs_bitmap_data@@@Z");
+extern char g_fetch_d1680[] __asm__("?function_d1680@@YIPAUD3DTexture@@PAUs_bitmap_data@@@Z");
+/* A wait lasts as long as the one read (function_12c990 raises its priority to 7 and spins until the block is
+ * resident; when the cache has no room, function_13d370 finds no block and nothing is waited for). Many new textures
+ * in one frame add up, so the waiting has a budget: 6 ms a frame (the cache's own frame count, g_4e6488). Past it,
+ * the rest of that frame's fetches still ask for their load, without waiting - drawn a moment later, but asked for. */
+extern long g_texture_frame __asm__("?g_4e6488@@3JA");
+#define STREAMING_BUDGET_MS 6.0
+static int g_streaming = -1;
+static long g_streaming_frame;
+static double g_streaming_spent, g_streaming_tick_ms;
+static unsigned g_streaming_over, g_streaming_fetches, g_streaming_over_frames;
+void h2n_pc_streaming_live(void) { g_streaming = -1; }
+static D3DTexture *PC_FASTCALL pc_texture_fetch(void *bitmap, DWORD flags, float bias)
+{
+	unsigned short *bitmap_flags, kept;
+	D3DTexture *texture;
+	LARGE_INTEGER t0, t1;
+	if (g_streaming < 0)
+	{
+		LARGE_INTEGER f;
+		QueryPerformanceFrequency(&f);
+		g_streaming_tick_ms = 1000.0 / (double)f.QuadPart;
+		g_streaming = h2n_env_int("H2N_TEXSTREAM", 0) ? 1 : 0;
+		h2n_log("Texture Streaming: %s\n", g_streaming ? "Instant - each texture is read before it is drawn (up to 6 ms of waiting a frame)" : "Console - as the game streams them");
+	}
+	if (!g_streaming || !bitmap) return g_texture_fetch(bitmap, flags, bias);
+	if (g_texture_frame != g_streaming_frame)
+	{
+		if (g_streaming_spent >= STREAMING_BUDGET_MS && g_streaming_over <= 3) h2n_log("Texture Streaming: a frame's waiting reached its budget (%.1f ms); the rest were asked for without waiting\n", g_streaming_spent);
+		g_streaming_frame = g_texture_frame; g_streaming_spent = 0.0;
+	}
+	if (g_streaming_spent >= STREAMING_BUDGET_MS) return g_texture_fetch(bitmap, flags | 2, bias);
+	bitmap_flags = (unsigned short *)((unsigned char *)bitmap + 0xe);
+	kept = *bitmap_flags & 0x80;
+	*bitmap_flags |= 0x80;
+	QueryPerformanceCounter(&t0);
+	texture = g_texture_fetch(bitmap, flags | 3, bias);
+	QueryPerformanceCounter(&t1);
+	if (!kept) *bitmap_flags &= (unsigned short)~0x80;
+	g_streaming_spent += (double)(t1.QuadPart - t0.QuadPart) * g_streaming_tick_ms;
+	g_streaming_fetches++;
+	if (g_streaming_spent >= STREAMING_BUDGET_MS) { g_streaming_over++; g_streaming_over_frames++; }
+	return texture;
+}
+
+/* (s11a) the texture cache's log: how full it is and the scale it set. Every 200 ms texture_cache_update_scale (called
+ * by the cache's per-frame update, function_12c600) raises the cache's scale (g_4e647c, 0 to 2) while the cache is
+ * 85% full or more, or a load found no room (g_4e647a), and lowers it below 70%; the scale is added to every
+ * texture's level, so above 0 every texture is drawn from a smaller copy. The call is sent through here: the usage is
+ * read as the game reads it (the pages used in the last 5 ticks), and once a second a line is written while the scale
+ * is above 0, the cache is 70% full or more, or a load found no room; every 30 seconds a summary. */
+extern void PC_FASTCALL g_cache_scale(void) __asm__("?texture_cache_update_scale@@YIXXZ");
+extern char g_cache_update[] __asm__("?function_12c600@@YIXXZ");
+extern unsigned char *g_texture_memory __asm__("?g_4e6464@@3PAUs_physical_object@@A");
+extern float g_texture_scale __asm__("?g_4e647c@@3MA");
+extern unsigned char g_texture_no_room __asm__("?g_4e647a@@3_NA");
+extern long PC_FASTCALL g_used_pages(void *physical, long age) __asm__("?physical_memory_used_pages@@YIJPAUs_physical_object@@J@Z");
+static void PC_FASTCALL pc_cache_scale(void)
+{
+	static unsigned calls, no_room, no_room_total;
+	static float most_scale;
+	static double most_usage;
+	static DWORD summary_at;
+	int failed = g_texture_no_room != 0;
+	long pages = 0, used = 0, shift = 12;
+	double usage = 0.0;
+	if (g_texture_memory)
+	{
+		pages = *(long *)(g_texture_memory + 0x30); shift = *(long *)(g_texture_memory + 0x34);
+		if (pages > 0) { used = g_used_pages(g_texture_memory, 5); usage = (double)used / (double)pages; }
+	}
+	g_cache_scale();
+	if (failed) { no_room++; no_room_total++; }
+	if (usage > most_usage) most_usage = usage;
+	if (g_texture_scale > most_scale) most_scale = g_texture_scale;
+	if (!summary_at) summary_at = GetTickCount();
+	if (++calls % 5) return;
+	if (g_texture_scale > 0.0f || usage >= 0.70 || no_room)
+		h2n_log("Texture cache: %.0f%% full (%.1f of %.1f MB), scale %.2f%s; no room for a load in %u of the last 5 checks; Instant: %u fetches waited, %u frames at the 6 ms budget\n",
+			usage * 100.0, used * (double)(1 << shift) / 1048576.0, pages * (double)(1 << shift) / 1048576.0, g_texture_scale,
+			g_texture_scale >= 2.0f ? " (the smallest copies)" : g_texture_scale >= 1.0f ? " (one level smaller)" : g_texture_scale > 0.0f ? " (rising toward one level smaller)" : "",
+			no_room, g_streaming_fetches, g_streaming_over_frames);
+	no_room = 0; g_streaming_fetches = 0; g_streaming_over_frames = 0;
+	if (GetTickCount() - summary_at >= 30000)
+	{
+		h2n_log("Texture cache (30 s): at most %.0f%% full of %.1f MB, scale at most %.2f, %u checks found no room for a load\n",
+			most_usage * 100.0, pages * (double)(1 << shift) / 1048576.0, most_scale, no_room_total);
+		most_usage = 0.0; most_scale = 0.0f; no_room_total = 0; summary_at = GetTickCount();
+	}
+}
+static int cache_log_install(void)
+{
+	for (unsigned i = 0; i < 0x40; i++)
+	{
+		unsigned char *call = (unsigned char *)g_cache_update + i;
+		DWORD was;
+		if (call[0] != 0xe8 || call + 5 + *(long *)(call + 1) != (unsigned char *)g_cache_scale) continue;
+		if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &was)) return 0;
+		*(long *)(call + 1) = (long)((unsigned char *)pc_cache_scale - (call + 5));
+		VirtualProtect(call + 1, 4, was, &was);
+		FlushInstructionCache(GetCurrentProcess(), call, 5);
+		return 1;
+	}
+	return 0;
+}
+static unsigned streaming_install(void)
+{
+	char *const functions[] = { g_fetch_view, g_fetch_12310, g_fetch_12360, g_fetch_1cfb0, g_fetch_surface, g_fetch_d15e0, g_fetch_d1630, g_fetch_d1680 };
+	unsigned found = 0;
+	for (unsigned f = 0; f < sizeof(functions) / sizeof(functions[0]); f++)
+		for (unsigned i = 0; i < 0xa0; i++)
+		{
+			unsigned char *call = (unsigned char *)functions[f] + i;
+			DWORD was;
+			if (call[0] != 0xe8 || call + 5 + *(long *)(call + 1) != (unsigned char *)g_texture_fetch) continue;
+			if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &was)) continue;
+			*(long *)(call + 1) = (long)((unsigned char *)pc_texture_fetch - (call + 5));
+			VirtualProtect(call + 1, 4, was, &was);
+			FlushInstructionCache(GetCurrentProcess(), call, 5);
+			found++;
+			break;                              /* one call in each (identical bodies may be one function: found once) */
+		}
+	return found;
+}
+
 static void bars_install(void)
 {
 	int a = bars_redirect((unsigned char *)g_cutscene_bars), b = bars_redirect((unsigned char *)g_cutscene_subtitles);
@@ -864,6 +1029,11 @@ static void bars_install(void)
 	{
 		unsigned calls = zoom_install();
 		h2n_log("Cutscene Zoom: %u of 2 calls to the camera's view sent through it (cutscene_zoom / H2N_CUTSCENE_ZOOM: %d)\n", calls, h2n_env_int("H2N_CUTSCENE_ZOOM", 0));
+	}
+	{
+		unsigned calls = streaming_install();
+		h2n_log("Texture Streaming: %u of the draws' texture fetches sent through it (texture_streaming / H2N_TEXSTREAM: %s)\n", calls, h2n_env_int("H2N_TEXSTREAM", 0) ? "Instant" : "Console");
+		h2n_log("Texture cache log: %s\n", cache_log_install() ? "on (a line a second while the cache is busy, a summary every 30 s)" : "not available - the call to the cache's scale was not found");
 	}
 }
 
@@ -927,6 +1097,7 @@ void h2n_pc_first_settings(void)
 	ph = w <= 0 || h <= 0 ? 480.0 : (double)w / h > 16.0 / 9.0 ? (double)h : w / (16.0 / 9.0);
 	n = (int)(ph / 480.0 + 0.5);
 	snprintf(text, sizeof(text), "%d", n < 1 ? 1 : n > SCALE_MOST ? SCALE_MOST : n); ini_set("render_multiplier", text);
+	ini_set("render_resolution", "native");       /* (s11a) PC Options' Render Scale: the screen's own resolution */
 	snprintf(text, sizeof(text), "%d", w); ini_set("window_width", text);
 	snprintf(text, sizeof(text), "%d", h); ini_set("window_height", text);
 	ini_set("widescreen", "16:9");

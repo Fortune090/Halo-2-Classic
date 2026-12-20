@@ -31,6 +31,8 @@ extern int h2n_v15;                     /* main.c: 0 = game version 1.0 (the dis
 void h2n_log(const char *format, ...);
 int h2n_env_int(const char *name, int otherwise);
 int h2n_hud_drawing(void);              /* xd3d.cpp: a HUD element, the motion tracker, or a menu picture is being drawn */
+int __cdecl h2n_pad_icon_set(void);     /* padicons.c: 0 the game's button glyphs, 1 PlayStation icons */
+int h2n_pad_icon_draw(unsigned ch, unsigned char *dst, unsigned stride, int gw, int gh, int scale);
 FILE *h2n_real_fopen(const char *name, const char *mode);
 void h2n_window_open(void);
 void h2n_display_rate(HWND window);
@@ -41,7 +43,7 @@ static IDirect3D9 *g_d3d;
 static int g_ex;                 /* the device is a Direct3D 9Ex one (H2N_AA=dlss: its textures can be shared with the DLSS helper) */
 static IDirect3DDevice9 *g_device;
 static D3DPRESENT_PARAMETERS g_pp;
-static unsigned g_frame, g_width, g_height;
+static unsigned g_frame;
 static int g_closed, g_lost, g_shot_request, g_trace;
 float __cdecl h2n_ws_factor(void);                /* (xapi.c) */
 static int g_new_window, g_display_mode;           /* (s9w: the window from the settings; 0 windowed, 1 borderless, 2 full screen) */
@@ -51,16 +53,24 @@ static unsigned g_trace_left;      /* (key file "trace"; H2N_GFXFRAME) describe 
 static int g_trace_now;            /* the frame being drawn is one of those */
 #define FRAME_TRACE (g_trace_now)
 #define SCALE_LIMIT 20             /* (s10z) Render Scale goes to x20: 12800x9600 (Direct3D 9's largest surface is 16384 a side on today's cards) */
-static unsigned g_scale_most = SCALE_LIMIT; /* (s10u) the largest g_scale this device allows: by its largest texture, and (s10z) by what it had memory for */
+static float g_scale_most = SCALE_LIMIT;   /* (s10u) the largest scale this device allows: by its largest texture, and (s10z) by what it had memory for */
+static unsigned g_width, g_height;
 static int g_scale_lower;          /* (s10z) a surface could not be made at this scale: one lower from the next frame on (picture_follow) */
-#define SCALED_FAILED(hr) do { if (g_scale > 1) g_scale_lower = 1; (void)(hr); } while (0)
+#define SCALED_FAILED(hr) do { if (g_sx > 1.0f || g_sy > 1.0f) g_scale_lower = 1; (void)(hr); } while (0)
 #define NO_MEMORY(hr) ((hr) == (HRESULT)0x8876017CL || (hr) == (HRESULT)0x8007000EL)   /* D3DERR_OUTOFVIDEOMEMORY, E_OUTOFMEMORY */
 #ifdef H2N_SCALE_TEST              /* (test builds here only, never sent) as if the card had no room for surfaces above this scale */
-#define SCALE_REFUSED (g_scale > (H2N_SCALE_TEST))
+#define SCALE_REFUSED (g_sx > (H2N_SCALE_TEST))
 #else
 #define SCALE_REFUSED 0
 #endif
-static unsigned g_scale = 1;       /* every surface the game draws into is this many times its size in each direction (H2N_RENDER) */
+static unsigned g_scale = 1;       /* the test window (no window settings): a whole number of times (H2N_RENDER, H2N_SSAA) - g_sx and g_sy follow it */
+/* (s11a) Render Scale: every surface the game draws into is g_sx times its width and g_sy times its height - Native, the
+ * picture's own pixels on the screen (the game's 640x480 drawn anamorphically for 16:9 or 21:9: each axis its own
+ * factor), 75%, 50% or 25% of that, or the Xbox's own size (1). Each surface keeps the factors it was made with (a
+ * light's shadow map has its own: Shadow Quality), and what is drawn into it uses those (g_cur_sx, g_cur_sy). */
+static float g_sx = 1.0f, g_sy = 1.0f;
+static float g_cur_sx = 1.0f, g_cur_sy = 1.0f;
+static unsigned scaled(unsigned v, float k) { unsigned r = (unsigned)(v * k + 0.5f); return r ? r : 1; }
 static IDirect3DSurface9 *g_half_surface[4]; static unsigned g_half_size[4];   /* the steps of halving a picture drawn larger than the window */
 static unsigned g_ssaa;            /* H2N_SSAA: the picture drawn this many times the window in each direction, then averaged down */
 static unsigned g_window_width, g_window_height;  /* the window's picture: the game's, times H2N_SCALE; 16:9 when the console is set to widescreen (H2N_WIDE) */
@@ -154,7 +164,7 @@ static void frame_rect(RECT *r, DWORD style)
 	if (!for_dpi || dpi < 96 || !for_dpi(r, style, FALSE, 0, dpi)) AdjustWindowRect(r, style, FALSE);
 }
 /* the window's picture w x h, and the game's picture inside it: as large as fits with its shape kept, in the middle */
-static void picture_fit(int w, int h)
+static void picture_size(int w, int h, int *pw_out, int *ph_out)
 {
 	double aspect = h2n_env_int("H2N_WIDE", 0) ? 4.0 / 3.0 * h2n_ws_factor() : 4.0 / 3.0;   /* 16:9, or 64:27 for 21:9 (s9y) */
 	int pw, ph;
@@ -162,6 +172,45 @@ static void picture_fit(int w, int h)
 	else { pw = w; ph = (int)(w / aspect + 0.5); }
 	if (pw > w) pw = w;
 	if (ph > h) ph = h;
+	*pw_out = pw; *ph_out = ph;
+}
+/* (s11a) Render Scale's factors for a picture of pw x ph on the screen. H2N_RESOLUTION (settings.ini render_resolution):
+ * native, xbox, or a percentage of native (75, 50, 25). Without it, as before: H2N_RENDER, a whole number of times the
+ * game's 640x480 (render_multiplier), or H2N_RENDERSCALE, a percentage of the picture's height (a settings.ini from
+ * before s10t). Each factor at least a quarter of the Xbox's, and at most what the device allows. */
+static void wanted_scale(int pw, int ph, float *sx, float *sy)
+{
+	const char *res = getenv("H2N_RESOLUTION");
+	float w = (float)(g_width ? g_width : 640), h = (float)(g_height ? g_height : 480);
+	if (res && *res)
+	{
+		float k = !_stricmp(res, "xbox") ? 0.0f : !_stricmp(res, "native") ? 1.0f : (float)atoi(res) / 100.0f;
+		if (k <= 0.0f || pw <= 0 || ph <= 0) *sx = *sy = 1.0f;
+		else { *sx = pw * k / w; *sy = ph * k / h; }
+	}
+	else if (getenv("H2N_RENDER")) { int n = h2n_env_int("H2N_RENDER", 1); *sx = *sy = (float)(n < 1 || n > SCALE_LIMIT ? 1 : n); }
+	else
+	{
+		int pct = h2n_env_int("H2N_RENDERSCALE", 100), n = (int)(ph * (pct < 25 ? 25 : pct > 400 ? 400 : pct) / 100.0 / h + 0.5);
+		*sx = *sy = (float)(n < 1 ? 1 : n > 8 ? 8 : n);
+	}
+	if (*sx < 0.25f) *sx = 0.25f;
+	if (*sy < 0.25f) *sy = 0.25f;
+	if (g_scale_most > 0.0f && *sx > g_scale_most) *sx = g_scale_most;
+	if (g_scale_most > 0.0f && *sy > g_scale_most) *sy = g_scale_most;
+}
+static const char *scale_name(void)
+{
+	static char text[64];
+	const char *res = getenv("H2N_RESOLUTION");
+	if (res && *res) snprintf(text, sizeof(text), "%s%s (x%.2f across, x%.2f down)", res, (res[0] >= '0' && res[0] <= '9') ? "% of native" : "", g_sx, g_sy);
+	else snprintf(text, sizeof(text), "x%.2f", g_sx);
+	return text;
+}
+static void picture_fit(int w, int h)
+{
+	int pw, ph;
+	picture_size(w, h, &pw, &ph);
 	g_window_width = (unsigned)w; g_window_height = (unsigned)h;
 	g_picture_rect.left = (w - pw) / 2; g_picture_rect.top = (h - ph) / 2;
 	g_picture_rect.right = g_picture_rect.left + pw; g_picture_rect.bottom = g_picture_rect.top + ph;
@@ -427,6 +476,7 @@ int gx_open(unsigned width, unsigned height)
 	g_trace_frame = (unsigned)h2n_env_int("H2N_GFXFRAME", 0);
 	g_scale = (unsigned)h2n_env_int("H2N_RENDER", 1);
 	if (g_scale < 1 || g_scale > SCALE_LIMIT) g_scale = 1;   /* (s10t) up to 10: 6400x4800; (s10z) up to 20: 12800x9600 */
+	g_sx = g_sy = (float)g_scale;
 	g_lazy = h2n_env_int("H2N_GFXLAZY", 0); g_lazy_draw = !g_lazy;
 	g_half = h2n_env_int("H2N_GFXHALF", -50) / 100.0f;
 	g_depth_mode = h2n_env_int("H2N_GFXDEPTH", 1);
@@ -484,21 +534,11 @@ int gx_open(unsigned width, unsigned height)
 			if (!client_size(&cw, &ch)) { cw = g_display_mode ? screen_w : want_w; ch = g_display_mode ? screen_h : want_h; }
 			picture_fit(cw, ch);
 			pw = g_picture_rect.right - g_picture_rect.left; ph = g_picture_rect.bottom - g_picture_rect.top;
-			if (!getenv("H2N_RENDER"))
-			{	/* render scale: the game's picture (640x480 times a whole number) against the picture's height on the screen */
-				int n = (int)(ph * (pct < 25 ? 25 : pct > 400 ? 400 : pct) / 100.0 / height + 0.5);
-				g_scale = (unsigned)(n < 1 ? 1 : n > 8 ? 8 : n);
-			}
-			/* (s10t) render scale is the launcher's multiplier of the game's 640x480 (render_multiplier -> H2N_RENDER); the
-			   percentage of the picture's height is only what a settings.ini from before s10t still gives */
-			if (getenv("H2N_RENDER"))
-				h2n_log("       picture: %s, the picture %ux%u - the window's own size (%dx%d of it the game's), render scale x%u: drawn at %ux%u\n",
-					g_display_mode == 2 ? "full screen" : g_display_mode ? "borderless window over the screen" : "a window that can be resized",
-					g_window_width, g_window_height, pw, ph, g_scale, width * g_scale, height * g_scale);
-			else
-			h2n_log("       picture: %s, the picture %ux%u - the window's own size (%dx%d of it the game's, at %d%% render scale: drawn at %ux%u)\n",
+			(void)pct;
+			wanted_scale(pw, ph, &g_sx, &g_sy);
+			h2n_log("       picture: %s, the picture %ux%u - the window's own size (%dx%d of it the game's), render scale %s: drawn at %ux%u\n",
 				g_display_mode == 2 ? "full screen" : g_display_mode ? "borderless window over the screen" : "a window that can be resized",
-				g_window_width, g_window_height, pw, ph, pct, width * g_scale, height * g_scale);
+				g_window_width, g_window_height, pw, ph, scale_name(), scaled(width, g_sx), scaled(height, g_sy));
 			if (!g_display_mode && (cw != want_w || ch != want_h))
 				h2n_log("       picture: Window Size asked for %dx%d; the window Windows gave is %dx%d inside (the screen is %dx%d)\n", want_w, want_h, cw, ch, screen_w, screen_h);
 			else if (g_display_mode && size_text && (cw != want_w || ch != want_h))
@@ -521,6 +561,7 @@ int gx_open(unsigned width, unsigned height)
 		if (most < 2) { h2n_log("       picture: H2N_SSAA: the window is already %u times the picture, so it cannot be drawn larger; no supersampling\n", scale); g_ssaa = 0; }
 		else { if (g_ssaa > most) { h2n_log("       picture: H2N_SSAA=%u: at most %u with this window\n", g_ssaa, most); g_ssaa = most; } g_scale = scale * g_ssaa; }
 	}
+	g_sx = g_sy = (float)g_scale;
 	/* a console set to widescreen still draws 640x480; the television stretches that picture to 16:9, and so does this window */
 	g_window_height = height * scale; g_window_width = h2n_env_int("H2N_WIDE", 0) ? (g_window_height * 16 + 4) / 9 : width * scale;
 	r.left = 0; r.top = 0; r.right = (LONG)g_window_width; r.bottom = (LONG)g_window_height;
@@ -568,10 +609,18 @@ int gx_open(unsigned width, unsigned height)
 		memset(&id, 0, sizeof(id)); memset(&caps, 0, sizeof(caps));
 		IDirect3D9_GetAdapterIdentifier(g_d3d, D3DADAPTER_DEFAULT, 0, &id);
 		IDirect3DDevice9_GetDeviceCaps(g_device, &caps);
+		{ extern DWORD h2n_aniso_most; h2n_aniso_most = caps.MaxAnisotropy > 1 ? caps.MaxAnisotropy : 1; }    /* (s11a) Anisotropic Filtering's most */
 		while (g_scale > 1 && (caps.MaxTextureWidth < width * g_scale || caps.MaxTextureHeight < height * g_scale)) g_scale--;
-		while (g_scale_most > 1 && (caps.MaxTextureWidth < width * g_scale_most || caps.MaxTextureHeight < height * g_scale_most)) g_scale_most--;
-		h2n_log("       picture: window %ux%u, the game's %ux%u picture drawn at %ux%u (H2N_RENDER=%u), Direct3D 9%s on \"%s\", vertex shaders %lu.%lu, pixel shaders %lu.%lu, vertex processing %s\n",
-			g_new_window ? g_window_width : width * scale, g_new_window ? g_window_height : height * scale, width, height, width * g_scale, height * g_scale, g_scale, g_ex ? "Ex" : "", id.Description, (caps.VertexShaderVersion >> 8) & 255, caps.VertexShaderVersion & 255,
+		if (caps.MaxTextureWidth && caps.MaxTextureHeight)
+		{
+			float most_w = (float)caps.MaxTextureWidth / width, most_h = (float)caps.MaxTextureHeight / height;
+			g_scale_most = most_w < most_h ? most_w : most_h;
+			if (g_scale_most > SCALE_LIMIT) g_scale_most = SCALE_LIMIT;
+			if (g_sx > g_scale_most) g_sx = g_scale_most;
+			if (g_sy > g_scale_most) g_sy = g_scale_most;
+		}
+		h2n_log("       picture: window %ux%u, the game's %ux%u picture drawn at %ux%u (render scale %s), Direct3D 9%s on \"%s\", vertex shaders %lu.%lu, pixel shaders %lu.%lu, vertex processing %s\n",
+			g_new_window ? g_window_width : width * scale, g_new_window ? g_window_height : height * scale, width, height, scaled(width, g_sx), scaled(height, g_sy), scale_name(), g_ex ? "Ex" : "", id.Description, (caps.VertexShaderVersion >> 8) & 255, caps.VertexShaderVersion & 255,
 			(caps.PixelShaderVersion >> 8) & 255, caps.PixelShaderVersion & 255, i == 1 ? "hardware" : i == 2 ? "mixed" : "software");
 		if (g_ex) dlss_start(g_d3d);
 		if (!g_depth_mode || g_half != -0.5f || g_lazy)
@@ -1801,6 +1850,8 @@ typedef struct target_entry
 {
 	const unsigned char *memory;
 	unsigned width, height, depth, real_width, real_height;      /* width, height: the game's; real: ours (times the render scale) */
+	float sx, sy;                                          /* (s11a) the factors it was made with: the render scale's, or a shadow map's */
+	unsigned char shadow;                                  /* (s11a) made as a light's shadow map (Shadow Quality) */
 	IDirect3DTexture9 *texture; IDirect3DSurface9 *surface;
 	/* a depth buffer the game also reads as a picture (see "reading the depth buffer"): the copy it reads, whether the copy is behind, the stencil values that can be in the buffer */
 	IDirect3DTexture9 *copy; IDirect3DSurface9 *copy_surface;
@@ -2438,7 +2489,10 @@ typedef struct ttf_face { unsigned char *data; stbtt_fontinfo info; int ok; } tt
 static ttf_face g_face[2];          /* 0 = Conduit (HUD/menus/body), 1 = Handel Gothic (titles) */
 static int g_faces_tried;
 static const unsigned char *g_tp_memory;    /* the page we manage (its console memory) */
-static unsigned g_tp_built_content;         /* e->content at the last 4x build */
+static unsigned g_tp_built_content;         /* e->content at the last build (4x, or 1x with icons) */
+static int g_tp_set;                        /* the button icons the build draws (h2n_pad_icon_set) */
+static int g_tp_built_set;                  /* ... and the ones the page holds now */
+static unsigned g_tp_failed_content = 1;    /* e->content at the last 4x build that could not be made */
 /* one cached glyph as text_page_build sees it */
 typedef struct text_cell { short gx, gy, gw, gh; unsigned ch; int font, face, glyph, by0, by1, ink_bot, has_ink; float cx; } text_cell;
 static text_cell g_tp_cells[512];
@@ -2953,6 +3007,8 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 	{
 		text_cell *c = &cells[i];
 		int drawn = 0;
+		/* a controller button with a PlayStation icon (padicons.c), drawn at 4x in its glyph's cell */
+		if (g_tp_set && h2n_pad_icon_draw(c->ch, big + ((size_t)c->gy * 4 * w4 + (size_t)c->gx * 4) * 4, w4 * 4, c->gw, c->gh, 4)) continue;
 		if (c->face >= 0 && c->glyph && c->font >= 0 && c->font < 16 && g_font_nscale[c->font] > 0)
 		{
 			float base = g_font_nbase[c->font] > 0 ? (float)g_font_base[c->font] : (float)(c->by1 >= c->by0 ? c->by1 + 1 : c->gh);
@@ -3016,11 +3072,66 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 	}
 	free(big);
 }
-/* called from texture_for for the font-cache page: build/refresh the 4x copy, return it in place of the page */
+/* The page at the game's size: its own pixels, with the PlayStation icons (padicons.c) drawn over the button glyphs'
+ * cells when g_tp_set asks for them. Used while Hi-Res HUD's 4x page is off (or cannot be made). The 1x texture
+ * texture_for keeps for the page is written in place; a 4x one is first made 1x again. */
+static void text_page_flat(texture_entry *e, const gx_texture *t)
+{
+	const unsigned char *gs, *entries, *pool, *data;
+	unsigned recsize, maxrec, i, n = 0;
+	unsigned *page;
+	if (e->hires || !e->texture)
+	{
+		texture_drop(&e->texture, &e->staging);
+		e->hires = 0;
+		if (!texture_create(e, t, e->levels ? e->levels : 1, 1)) return;
+	}
+	if (!g_tp_set) { upload(e, t); g_tp_built_content = e->content; return; }   /* the game's own pixels */
+	page = (unsigned *)malloc((size_t)t->width * t->height * 4);
+	if (!page) return;
+	if (!hud_rgba(t, page)) { free(page); return; }
+	gs = (const unsigned char *)H2N_VA(0x4b62a0u, 0x4c2ac0u);
+	pool = *(const unsigned char * const *)H2N_VA(0x54d574u, 0x55c404u);
+	if (gs && pool && *(const unsigned *)(pool + 0x24) == 0x38 && (data = *(const unsigned char * const *)(pool + 0x44)) != NULL)
+	{
+		recsize = 0x38;
+		maxrec = *(const unsigned *)(pool + 0x20);
+		entries = gs + 0x10;
+		for (i = 0; i < 512; i++)          /* every cached glyph: its character and its cell (see text_page_build) */
+		{
+			const unsigned char *ent = entries + i * 8, *rec;
+			unsigned ci = *(const unsigned *)ent, ri = ci & 0xffff;
+			int gx, gy, gw, gh;
+			if (ci == 0xffffffffu || ri >= maxrec) continue;
+			rec = data + (size_t)ri * recsize;
+			if (*(const unsigned *)(rec + 0x34) != i) continue;
+			gx = *(const short *)(ent + 4); gy = *(const short *)(ent + 6);
+			gw = *(const short *)(rec + 0x20); gh = *(const short *)(rec + 0x22);
+			if (gw <= 0 || gh <= 0 || gx < 0 || gy < 0 || (unsigned)(gx + gw) > t->width || (unsigned)(gy + gh) > t->height) continue;
+			n += (unsigned)h2n_pad_icon_draw(*(const unsigned *)(rec + 0x08), (unsigned char *)(page + (size_t)gy * t->width + gx), t->width * 4, gw, gh, 1);
+		}
+	}
+	if (hud_store(e, (const unsigned char *)page, t->width, t->height)) g_tp_built_content = e->content;
+	free(page);
+	{ static unsigned told; if (n && told++ < 2) note("controller icons: %u button glyphs on the letters' page drawn as PlayStation buttons", n); }
+}
+/* called from texture_for for the font-cache page: build/refresh it (the 4x copy while Hi-Res HUD's text is on, else the
+   game's size with the controller icons) and return it in place of the page */
 static IDirect3DBaseTexture9 *text_page_texture(texture_entry *e, const gx_texture *t, int *enlarged)
 {
-	if (e->memory != g_tp_memory) { g_tp_memory = e->memory; g_tp_built_content = ~e->content; }
-	if (!e->hires || e->content != g_tp_built_content) text_page_build(e, t);
+	int want4 = hudhires_on() && h2n_env_int("H2N_HUDTEXT", 1);
+	g_tp_set = h2n_pad_icon_set();
+	if (e->memory != g_tp_memory) { g_tp_memory = e->memory; g_tp_built_content = ~e->content; g_tp_failed_content = ~e->content; }
+	if (e->content != g_tp_built_content || g_tp_set != g_tp_built_set || (want4 ? !e->hires && e->content != g_tp_failed_content : e->hires))
+	{
+		if (want4 && e->content != g_tp_failed_content)
+		{
+			text_page_build(e, t);
+			if (!e->hires || g_tp_built_content != e->content) g_tp_failed_content = e->content;   /* not again for these pixels */
+		}
+		if (!want4 || !e->hires || g_tp_built_content != e->content) text_page_flat(e, t);
+		g_tp_built_set = g_tp_set;
+	}
 	e->used_frame = g_frame;
 	*enlarged = e->hires ? 1 : 0;
 	return e->texture;
@@ -3070,7 +3181,8 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 	if (e->texture && (e->format != t->format || e->width != t->width || e->height != t->height || e->depth != t->depth || e->levels != levels || e->cube != t->cube || e->volume != t->volume))
 		texture_drop(&e->texture, &e->staging);
 	e->memory = t->memory;
-	tp = hudhires_on() && h2n_env_int("H2N_HUDTEXT", 1) && text_is_font_page(t);
+	/* the letters' page is ours: redrawn at 4x (Hi-Res HUD), or with the PlayStation icons, or put back after them */
+	tp = text_is_font_page(t) && ((hudhires_on() && h2n_env_int("H2N_HUDTEXT", 1)) || g_tp_built_set || (e->memory == g_tp_memory && e->hires) || h2n_pad_icon_set());
 	if (!e->texture)
 	{
 		e->format = t->format; e->width = t->width; e->height = t->height; e->depth = t->depth; e->levels = levels; e->cube = t->cube; e->volume = t->volume;
@@ -3352,17 +3464,44 @@ static IDirect3DTexture9 *depth_copy_inner(target_entry *e)
 }
 
 /* ================================================================ what the game draws into ==== */
-static target_entry *target_for(const gx_surface *s, int depth)
+/* (s11a) Shadow Quality (H2N_SHADOWRES: 512 the Xbox's, 1024, 2048, 4096 for its 512x512): a light's shadow map is made
+ * at that size whatever the render scale (2048 when not set); 0: as the render scale makes every surface. */
+static int g_shadow_res = -1;
+void __cdecl gx_shadow_live(void) { g_shadow_res = -1; }
+static float shadow_factor(const gx_surface *s)
+{
+	static int told;
+	int size;
+	if (g_shadow_res < 0) { g_shadow_res = h2n_env_int("H2N_SHADOWRES", 2048); h2n_log("       picture: Shadow Quality %d%s\n", g_shadow_res, g_shadow_res >= 256 ? " (a light's 512x512 shadow map is made at that size)" : " (shadow maps follow the render scale)"); }
+	size = g_shadow_res;
+	if (size < 256 || size > 8192 || s->width != s->height) return 0.0f;
+	if (!told) { told = 1; note("a light's shadow map %ux%u is made %dx%d (Shadow Quality)", s->width, s->height, size * (int)s->width / 512, size * (int)s->height / 512); }
+	return (float)size / 512.0f;
+}
+static target_entry *target_for(const gx_surface *s, int depth, int shadow)
 {
 	target_entry *e = NULL, *oldest = NULL;
 	unsigned i, others = 0;
 	HRESULT hr;
+	float sx = g_sx, sy = g_sy, k = shadow ? shadow_factor(s) : 0.0f;
+	if (k > 0.0f) { if (k > g_scale_most) k = g_scale_most; sx = sy = k; }
 	/* (s10g) the surface of this memory, size and kind, if there is one; four kinds or sizes of one memory at most are kept */
 	for (i = 0; i < TARGET_SLOTS; i++)
 	{
 		target_entry *c = &g_targets[i];
 		if (c->memory != s->memory) continue;
-		if (c->width == s->width && c->height == s->height && c->depth == (unsigned)depth) { e = c; break; }
+		if (c->width == s->width && c->height == s->height && c->depth == (unsigned)depth)
+		{
+			if (c->sx == sx && c->sy == sy) { e = c; break; }
+			/* a shadow map bound as an ordinary depth buffer: kept, when it is at least as large as what it goes with */
+			if (depth && !shadow && c->shadow && c->real_width >= scaled(s->width, sx) && c->real_height >= scaled(s->height, sy)) { e = c; break; }
+			/* made at other factors (a shadow map size or render scale changed, or this memory drawn as a shadow map and as
+			   an ordinary surface): made again at these */
+			if (c == g_scene_color) g_scene_color = NULL;
+			if (c == g_scene_depth) g_scene_depth = NULL;
+			target_release(c);
+			continue;
+		}
 		others++;
 		if (!oldest || c->stamp < oldest->stamp) oldest = c;
 	}
@@ -3382,7 +3521,8 @@ static target_entry *target_for(const gx_surface *s, int depth)
 	e->stamp = ++g_target_stamp;
 	g_targets_made++;
 	e->memory = s->memory; e->width = s->width; e->height = s->height; e->depth = (unsigned)depth;
-	e->real_width = s->width * g_scale; e->real_height = s->height * g_scale;
+	e->sx = sx; e->sy = sy; e->shadow = (unsigned char)(k > 0.0f);
+	e->real_width = scaled(s->width, sx); e->real_height = scaled(s->height, sy);
 	if (depth)
 	{
 		static int plain;
@@ -3391,7 +3531,7 @@ static target_entry *target_for(const gx_surface *s, int depth)
 		if (FAILED(hr))
 		{
 			if (e->texture) { IDirect3DTexture9_Release(e->texture); e->texture = NULL; }
-			if (g_scale > 1 && NO_MEMORY(hr)) SCALED_FAILED(hr);            /* (s10z) no memory for one this large is not "this device has none" */
+			if ((g_sx > 1.0f || g_sy > 1.0f) && NO_MEMORY(hr)) SCALED_FAILED(hr);   /* (s10z) no memory for one this large is not "this device has none" */
 			else if (!plain) { plain = 1; note("this graphics device has no depth buffer that can be read as a texture (INTZ, %08lx); what reads the depth buffer (fog) is not drawn right", (unsigned long)hr); }
 			hr = SCALE_REFUSED ? (HRESULT)0x8876017CL : IDirect3DDevice9_CreateDepthStencilSurface(g_device, e->real_width, e->real_height, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &e->surface, NULL);
 		}
@@ -3403,7 +3543,7 @@ static target_entry *target_for(const gx_surface *s, int depth)
 		if (SUCCEEDED(hr)) hr = IDirect3DTexture9_GetSurfaceLevel(e->texture, 0, &e->surface);
 		if (SUCCEEDED(hr)) IDirect3DDevice9_ColorFill(g_device, e->surface, NULL, 0);
 	}
-	if (FAILED(hr)) { SCALED_FAILED(hr); note("a %ux%u %s surface could not be created at %ux%u (%08lx)", s->width, s->height, depth ? "depth" : "colour", s->width * g_scale, s->height * g_scale, (unsigned long)hr); memset(e, 0, sizeof(*e)); return NULL; }
+	if (FAILED(hr)) { SCALED_FAILED(hr); note("a %ux%u %s surface could not be created at %ux%u (%08lx)", s->width, s->height, depth ? "depth" : "colour", e->real_width, e->real_height, (unsigned long)hr); memset(e, 0, sizeof(*e)); return NULL; }
 	if (g_trace) h2n_log("       picture: new %s surface %ux%u for the game's memory %p\n", depth ? "depth" : "colour", s->width, s->height, s->memory);
 	return e;
 }
@@ -3437,23 +3577,25 @@ static int set_targets(const gx_state *s)
 		gx_surface d = s->depth;
 		if (d.width < s->target.width) d.width = s->target.width;
 		if (d.height < s->target.height) d.height = s->target.height;
-		depth = target_for(&d, 1);
+		depth = target_for(&d, 1, 1);
 		color = depth && depth->surface ? scratch_color(depth->real_width, depth->real_height) : NULL;
 		g_color_target = color; g_depth_target = depth;
 		if (!color || !depth) return 0;
+		g_cur_sx = depth->sx; g_cur_sy = depth->sy;
 		ss_target(color->surface);
 		ss_depth(depth->surface);
 		return 1;
 	}
-	color = s->target.memory ? target_for(&s->target, 0) : NULL;
+	color = s->target.memory ? target_for(&s->target, 0, 0) : NULL;
 	g_color_target = color; g_depth_target = NULL;
 	if (!color || !color->surface) return 0;
+	g_cur_sx = color->sx; g_cur_sy = color->sy;
 	if (s->depth.memory)
 	{
 		gx_surface d = s->depth;
 		if (d.width < s->target.width) d.width = s->target.width;
 		if (d.height < s->target.height) d.height = s->target.height;
-		depth = target_for(&d, 1);
+		depth = target_for(&d, 1, 0);
 	}
 	g_depth_target = depth;
 	ss_target(color->surface);
@@ -3488,6 +3630,60 @@ static DWORD stencil_operation(unsigned v)
 }
 static DWORD address_mode(unsigned v) { return v == 1 ? D3DTADDRESS_WRAP : v == 2 ? D3DTADDRESS_MIRROR : v == 4 ? D3DTADDRESS_BORDER : D3DTADDRESS_CLAMP; }
 static DWORD filter_mode(unsigned v, int mip) { return v == 0 ? (mip ? D3DTEXF_NONE : D3DTEXF_POINT) : v == 1 ? D3DTEXF_POINT : mip ? D3DTEXF_LINEAR : v == 3 ? D3DTEXF_ANISOTROPIC : D3DTEXF_LINEAR; }
+/* ---- (s11a) Anisotropic Filtering (PC Options, settings.ini anisotropic_filtering, H2N_ANISO: 0/1 off, 2 to 16) ----
+ * The Xbox game asks for none, so floors, walls and terrain seen at a grazing angle blur toward their smaller mip
+ * levels. Given, at most the graphics card's most, to a stage's 2D texture with mip levels that the game filters
+ * linearly at its own coordinates. Left as the game has them (as OpenCE does): pictures the game drew (one level), the
+ * screen copies (texel-addressed), palettized and signed textures, and every bump or normal map - a texture a later
+ * stage reads as a vector (bump environment and dot product modes), or one the combiners take into a dot product
+ * expanded to -1..1. A normal map's finer levels at a grazing angle turn each texel's normal, and the light and the
+ * reflections it bends speckle the floors with single bright pixels that anti-aliasing cannot smooth. */
+DWORD h2n_aniso_most = 16;                      /* the device's MaxAnisotropy (gx_open) */
+#define g_aniso_most h2n_aniso_most
+static int g_aniso = -1;
+static unsigned g_aniso_draws;
+static int aniso_wanted(void)
+{
+	if (g_aniso < 0)
+	{
+		int want = h2n_env_int("H2N_ANISO", 0);
+		g_aniso = want < 2 ? 1 : want > (int)g_aniso_most ? (int)g_aniso_most : want;
+		h2n_log("       picture: anisotropic filtering %s (H2N_ANISO=%d; the graphics card's most %lux)\n", g_aniso > 1 ? "on" : "off", want, (unsigned long)g_aniso_most);
+		if (g_aniso > 1) h2n_log("       picture: anisotropic filtering %dx on the surfaces' textures (not bump or normal maps, nor what the game draws)\n", g_aniso);
+	}
+	return g_aniso;
+}
+void __cdecl gx_aniso_live(void) { g_aniso = -1; g_aniso_draws = 0; }
+/* a stage that reads its 2D texture at its own coordinates */
+static int aniso_stage_plain(const pixel_key *k, unsigned i)
+{
+	return k->kind[i] == 1 && !k->shadow[i] && (!k->combiners || ((k->texture_modes >> (5 * i)) & 31) == 1);
+}
+/* the stages whose texture is read as a vector: a bump or a normal map */
+static unsigned aniso_vectors(const pixel_key *k)
+{
+	unsigned skip = 0, j, b, n;
+	if (!k->combiners) return 0;
+	for (j = 1; j < 4; j++)
+	{
+		unsigned mode = (k->texture_modes >> (5 * j)) & 31, input = j == 2 ? (k->input_texture >> 16) & 15 : j == 3 ? (k->input_texture >> 20) & 15 : 0;
+		if (input >= j) input = 0;
+		if (mode >= 6 && mode <= 0x12) skip |= 1u << input;          /* bump environment map, BRDF, dot products, dependent reads */
+	}
+	n = k->combiner_count & 15;
+	if (n > 8) n = 8;
+	for (j = 0; j < n; j++)
+	{
+		unsigned flags = k->rgb_outputs[j] >> 12, in = k->rgb_inputs[j];
+		for (b = 0; b < 4; b++)
+		{
+			unsigned input = (in >> (24 - 8 * b)) & 255, reg = input & 15, mapping = (input >> 5) & 7;
+			if (!(b < 2 ? flags & 2 : flags & 1)) continue;             /* AB or CD is a dot product */
+			if (reg >= 8 && reg <= 11 && !(input & 0x10) && mapping >= 2) skip |= 1u << (reg - 8);   /* a texture's colour, expanded or signed */
+		}
+	}
+	return skip;
+}
 static void color_vector(unsigned color, float *v)
 {
 	v[0] = ((color >> 16) & 255) / 255.0f; v[1] = ((color >> 8) & 255) / 255.0f; v[2] = (color & 255) / 255.0f; v[3] = (color >> 24) / 255.0f;
@@ -3502,7 +3698,11 @@ static void apply_state(const gx_state *s)
 	viewport.X = s->viewport_x; viewport.Y = s->viewport_y; viewport.Width = s->viewport_width; viewport.Height = s->viewport_height; viewport.MinZ = 0.0f; viewport.MaxZ = 1.0f;
 	if (viewport.X + viewport.Width > s->target.width) viewport.Width = s->target.width > viewport.X ? s->target.width - viewport.X : 1;
 	if (viewport.Y + viewport.Height > s->target.height) viewport.Height = s->target.height > viewport.Y ? s->target.height - viewport.Y : 1;
-	viewport.X *= g_scale; viewport.Y *= g_scale; viewport.Width *= g_scale; viewport.Height *= g_scale;
+	{	/* (s11a) at the bound surface's factors, each edge rounded as the surface's size is */
+		unsigned x1 = scaled(viewport.X + viewport.Width, g_cur_sx), y1 = scaled(viewport.Y + viewport.Height, g_cur_sy);
+		viewport.X = viewport.X ? scaled(viewport.X, g_cur_sx) : 0; viewport.Y = viewport.Y ? scaled(viewport.Y, g_cur_sy) : 0;
+		viewport.Width = x1 > viewport.X ? x1 - viewport.X : 1; viewport.Height = y1 > viewport.Y ? y1 - viewport.Y : 1;
+	}
 	ss_viewport(&viewport);
 	ss_rs(D3DRS_ALPHATESTENABLE, s->alpha_test != 0);
 	ss_rs(D3DRS_ALPHAFUNC, compare(s->alpha_func));
@@ -3537,7 +3737,7 @@ static void apply_state(const gx_state *s)
 	if (s->scissor_on)
 	{
 		RECT r;
-		r.left = s->scissor[0] * (LONG)g_scale; r.top = s->scissor[1] * (LONG)g_scale; r.right = s->scissor[2] * (LONG)g_scale; r.bottom = s->scissor[3] * (LONG)g_scale;
+		r.left = (LONG)(s->scissor[0] * g_cur_sx + 0.5f); r.top = (LONG)(s->scissor[1] * g_cur_sy + 0.5f); r.right = (LONG)(s->scissor[2] * g_cur_sx + 0.5f); r.bottom = (LONG)(s->scissor[3] * g_cur_sy + 0.5f);
 		ss_scissor(&r);
 	}
 	ss_rs(D3DRS_SCISSORTESTENABLE, s->scissor_on != 0);
@@ -3668,7 +3868,8 @@ static int scene_view(aa_view *v)
 	v->color = c->texture; v->color_surface = c->surface;
 	v->full_width = c->real_width; v->full_height = c->real_height;
 	if (d && d->texture) { v->depth = d->texture; v->depth_width = d->real_width; v->depth_height = d->real_height; }
-	v->x = x0 * g_scale; v->y = y0 * g_scale; v->width = w * g_scale; v->height = h * g_scale;
+	v->x = x0 ? scaled(x0, c->sx) : 0; v->y = y0 ? scaled(y0, c->sy) : 0;
+	v->width = scaled(x0 + w, c->sx) - v->x; v->height = scaled(y0 + h, c->sy) - v->y;
 	v->half_width = w * 0.5f; v->half_height = h * 0.5f;
 	return 1;
 }
@@ -3919,8 +4120,8 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 		float half_width = s->viewport_width * 0.5f, half_height = s->viewport_height * 0.5f, p, q, r;
 		const float tolerance = 1.0f / 2097152.0f;      /* 2^-21: eight steps of a 24-bit depth, for the rounding of a few operations on 32-bit numbers */
 		helper[0][0] = 1.0f / half_width; helper[0][1] = -1.0f / half_height; helper[0][2] = 1.0f; helper[0][3] = 0.0f;
-		helper[1][0] = -(s->viewport_x + half_width) / half_width + g_half / (g_scale * half_width);
-		helper[1][1] = (s->viewport_y + half_height) / half_height - g_half / (g_scale * half_height);
+		helper[1][0] = -(s->viewport_x + half_width) / half_width + g_half / (g_cur_sx * half_width);
+		helper[1][1] = (s->viewport_y + half_height) / half_height - g_half / (g_cur_sy * half_height);
 		helper[1][2] = 0.0f; helper[1][3] = 0.0f;
 		if (g_sq_target && s->target.memory == g_sq_target && g_sq_k != 1.0f)
 		{
@@ -3933,8 +4134,8 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 		   the sample, which moves the picture the other way: x by -sample, y by -sample in texture coordinates, which run down) */
 		if (scene3d && aa_jitter(&jitter_x, &jitter_y))
 		{
-			helper[1][0] -= jitter_x / (g_scale * half_width);
-			helper[1][1] += jitter_y / (g_scale * half_height);
+			helper[1][0] -= jitter_x / (g_cur_sx * half_width);
+			helper[1][1] += jitter_y / (g_cur_sy * half_height);
 			g_scene_jittered++;
 		}
 		helper[2][0] = 0.0f; helper[2][1] = 1.0f; helper[2][2] = 0.5f; helper[2][3] = 2.0f;
@@ -3958,7 +4159,7 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 		ss_constants(0, VC_SCALE, &helper[0][0], VC_HELPERS);
 		pixel_constants[PC_DEPTH][0] = 1.0f / zmax; pixel_constants[PC_DEPTH][1] = low_depth / zmax; pixel_constants[PC_DEPTH][2] = high_depth / zmax;
 		pixel_constants[PC_DEPTH][3] = s->offset_units / zmax;
-		pixel_constants[PC_DEPTH + 1][0] = s->offset_slope * (float)g_scale;        /* the slope is per pixel of the console */
+		pixel_constants[PC_DEPTH + 1][0] = s->offset_slope * (g_cur_sx > g_cur_sy ? g_cur_sx : g_cur_sy);   /* the slope is per pixel of the console */
 		depth_bytes_constants(&pixel_constants[PC_DEPTH_BYTES]);
 	}
 	for (i = 0; i < 8; i++) { color_vector(s->constant0[i], pixel_constants[PC_CONSTANT0 + i]); color_vector(s->constant1[i], pixel_constants[PC_CONSTANT1 + i]); }
@@ -3966,6 +4167,8 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 	pixel_constants[PC_NUMBERS][0] = 0.0f; pixel_constants[PC_NUMBERS][1] = 1.0f; pixel_constants[PC_NUMBERS][2] = 0.5f; pixel_constants[PC_NUMBERS][3] = 2.0f;
 	pixel_constants[PC_MORE][0] = 127.5f; pixel_constants[PC_MORE][1] = 1.0f / 512.0f; pixel_constants[PC_MORE][2] = 65280.0f / 65535.0f; pixel_constants[PC_MORE][3] = 255.0f / 65535.0f;
 	pixel_constants[PC_SHADOW][0] = 16777215.0f; pixel_constants[PC_SHADOW][1] = 65535.0f; pixel_constants[PC_SHADOW][2] = 0.0f; pixel_constants[PC_SHADOW][3] = 0.0f;   /* (s10k) a depth buffer's largest value */
+	int aniso_level = aniso_wanted();
+	unsigned aniso_skip = aniso_level > 1 ? aniso_vectors(&key) : 0;
 	for (i = 0; i < 4; i++)
 	{
 		const gx_sampler *sampler = &s->sampler[i];
@@ -3991,12 +4194,20 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 		}
 		else
 		{
+		DWORD minf = filter_mode(sampler->min, 0), mipf = s->texture[i].levels > 1 ? filter_mode(sampler->mip, 1) : D3DTEXF_NONE;
+		/* (s11a) Anisotropic Filtering: a surface's own texture seen at an angle - a 2D texture with mip levels, read
+		   linearly at its own coordinates, not a picture the game drew (one level), not a bump or normal map */
+		int aniso = aniso_level > 1 && (minf == D3DTEXF_LINEAR || minf == D3DTEXF_ANISOTROPIC) && mipf != D3DTEXF_NONE && aniso_stage_plain(&key, i)
+			&& !(aniso_skip & (1u << i)) && !key.texel_addressed[i] && !s->texture[i].linear && !s->texture[i].palette
+			&& !(sampler->color_sign & 0xF0000000u) && IDirect3DBaseTexture9_GetLevelCount(textures[i]) > 1;
 		ss_sampler(i, D3DSAMP_MAGFILTER, filter_mode(sampler->mag, 0) == D3DTEXF_ANISOTROPIC ? D3DTEXF_LINEAR : filter_mode(sampler->mag, 0));
-		ss_sampler(i, D3DSAMP_MINFILTER, filter_mode(sampler->min, 0));
-		ss_sampler(i, D3DSAMP_MIPFILTER, s->texture[i].levels > 1 ? filter_mode(sampler->mip, 1) : D3DTEXF_NONE);
+		ss_sampler(i, D3DSAMP_MINFILTER, aniso ? D3DTEXF_ANISOTROPIC : minf);
+		ss_sampler(i, D3DSAMP_MIPFILTER, mipf);
+		ss_sampler(i, D3DSAMP_MAXANISOTROPY, aniso ? (DWORD)aniso_level : sampler->max_anisotropy ? sampler->max_anisotropy : 1);
+		if (aniso) g_aniso_draws++;
 		}
 		ss_sampler(i, D3DSAMP_BORDERCOLOR, sampler->border_color);
-		ss_sampler(i, D3DSAMP_MAXANISOTROPY, sampler->max_anisotropy ? sampler->max_anisotropy : 1);
+		if (key.shadow[i] || enlarged[i]) ss_sampler(i, D3DSAMP_MAXANISOTROPY, 1);
 	}
 	ss_constants(1, 0, &pixel_constants[0][0], PC_COUNT);
 
@@ -4150,11 +4361,13 @@ static void gx_clear_inner(const gx_state *s, unsigned flags, unsigned color, fl
 		if (rectangle) h2n_log(", rectangle %d %d %d %d", rectangle[0], rectangle[1], rectangle[2], rectangle[3]);
 		h2n_log("\n");
 	}
-	viewport.X = 0; viewport.Y = 0; viewport.Width = s->target.width * g_scale; viewport.Height = s->target.height * g_scale; viewport.MinZ = 0.0f; viewport.MaxZ = 1.0f;
+	viewport.X = 0; viewport.Y = 0; viewport.Width = scaled(s->target.width, g_cur_sx); viewport.Height = scaled(s->target.height, g_cur_sy); viewport.MinZ = 0.0f; viewport.MaxZ = 1.0f;
+	if (g_color_target && g_color_target->real_width && viewport.Width > g_color_target->real_width) viewport.Width = g_color_target->real_width;
+	if (g_color_target && g_color_target->real_height && viewport.Height > g_color_target->real_height) viewport.Height = g_color_target->real_height;
 	ss_viewport(&viewport);
 	ss_rs(D3DRS_SCISSORTESTENABLE, FALSE);
 	int use_rect = rectangle != NULL;
-	if (rectangle) { r.x1 = rectangle[0] * (LONG)g_scale; r.y1 = rectangle[1] * (LONG)g_scale; r.x2 = rectangle[2] * (LONG)g_scale; r.y2 = rectangle[3] * (LONG)g_scale; }
+	if (rectangle) { r.x1 = (LONG)(rectangle[0] * g_cur_sx + 0.5f); r.y1 = (LONG)(rectangle[1] * g_cur_sy + 0.5f); r.x2 = (LONG)(rectangle[2] * g_cur_sx + 0.5f); r.y2 = (LONG)(rectangle[3] * g_cur_sy + 0.5f); }
 	else
 	{
 		/* s9l: no rectangle - the console's Direct3D clears the viewport, not the whole surface (as Direct3D 8 and 9 do). With
@@ -4166,7 +4379,7 @@ static void gx_clear_inner(const gx_state *s, unsigned flags, unsigned color, fl
 		if (x0 < x1 && y0 < y1 && (x0 || y0 || x1 < s->target.width || y1 < s->target.height))
 		{
 			static int told;
-			r.x1 = (LONG)(x0 * g_scale); r.y1 = (LONG)(y0 * g_scale); r.x2 = (LONG)(x1 * g_scale); r.y2 = (LONG)(y1 * g_scale);
+			r.x1 = (LONG)(x0 * g_cur_sx + 0.5f); r.y1 = (LONG)(y0 * g_cur_sy + 0.5f); r.x2 = (LONG)(x1 * g_cur_sx + 0.5f); r.y2 = (LONG)(y1 * g_cur_sy + 0.5f);
 			use_rect = 1;
 			if (!told) { told = 1; note("a clear of part of a surface (the viewport %u %u %u %u): only that part is cleared, as on the console", x0, y0, x1 - x0, y1 - y0); }
 		}
@@ -4257,7 +4470,7 @@ static int gx_visibility_result_inner(unsigned index, unsigned *pixels)
 		if (hr == S_FALSE) return 0;                         /* the graphics card has not got that far */
 		if (FAILED(hr)) count = 0;
 		if (g_visibility[index].query) { query_put_back(g_visibility[index].query); g_visibility[index].query = NULL; }
-		g_visibility[index].pixels = (count + g_scale * g_scale / 2) / (g_scale * g_scale);
+		g_visibility[index].pixels = (unsigned)(count / (g_sx * g_sy) + 0.5f);      /* (in the game's pixels) */
 		g_visibility[index].state = 2;
 		g_visibility_known++; if (g_visibility[index].pixels) g_visibility_seen++;
 		if (FRAME_TRACE) h2n_log("       visibility test: number %u is known: %u pixels\n", index, g_visibility[index].pixels);
@@ -4437,12 +4650,17 @@ static HRESULT reset_device(void)
 /* (s10w) the picture made the window's size, and the surfaces made again for another render scale: the device is reset to
  * the window's inside when that is not the back buffer's size, as after a lost device. Returns what was done (1 the size,
  * 2 the scale). Between two frames only. */
-static int picture_refit(unsigned scale)
+static int picture_refit(void)
 {
-	int cw = 0, ch = 0, size_changed, scale_changed = scale != g_scale;
+	int cw = 0, ch = 0, size_changed, scale_changed, pw, ph;
+	float sx, sy;
 	unsigned i;
 	if (!client_size(&cw, &ch) || (cw == g_refused_w && ch == g_refused_h)) { cw = (int)g_window_width; ch = (int)g_window_height; }
 	size_changed = (unsigned)cw != g_window_width || (unsigned)ch != g_window_height;
+	/* (s11a) the render scale for the picture this window will have (Native follows the window's size) */
+	picture_size(cw, ch, &pw, &ph);
+	wanted_scale(pw, ph, &sx, &sy);
+	scale_changed = sx != g_sx || sy != g_sy;
 	if (size_changed || scale_changed)
 	{
 		/* nothing of the old sizes stays bound or kept, as when the device was lost */
@@ -4474,7 +4692,12 @@ static int picture_refit(unsigned scale)
 	}
 	if (size_changed || scale_changed) set_defaults();
 	picture_fit(cw, ch);
-	g_scale = scale;
+	if (!size_changed && (unsigned)cw == g_window_width)
+	{	/* (the device kept the old size: the scale for that picture) */
+		picture_size(cw, ch, &pw, &ph);
+		wanted_scale(pw, ph, &sx, &sy);
+	}
+	g_sx = sx; g_sy = sy;
 	if (!g_lost)
 	{	/* black over the whole picture once: the game's picture covers its own rectangle only */
 		IDirect3DSurface9 *back = NULL;
@@ -4493,20 +4716,12 @@ void __cdecl gx_live(void)
 	const char *size_text = getenv("H2N_WINDOW_SIZE"), *mode_text = getenv("H2N_DISPLAY");
 	int want_w = 0, want_h = 0, screen_w = GetSystemMetrics(SM_CXSCREEN), screen_h = GetSystemMetrics(SM_CYSCREEN), mode, done;
 	int want_changed, mode_changed;
-	unsigned scale;
 	if (!g_device || g_lost) return;
 	if (!g_new_window) { h2n_log("       picture: the settings changed, but this is the test window (no window size or display mode at the start): it stays as it is\n"); return; }
 	/* the same reading of the settings as when the window was opened (gx_open) */
 	if (size_text) sscanf(size_text, "%dx%d", &want_w, &want_h);
 	mode = !mode_text ? 0 : !_stricmp(mode_text, "fullscreen") ? 2 : !_stricmp(mode_text, "borderless") ? 1 : 0;
 	if (want_w < 320 || want_h < 240 || want_w > 16384 || want_h > 16384) { want_w = mode ? screen_w : 1280; want_h = mode ? screen_h : 960; }
-	if (getenv("H2N_RENDER")) { scale = (unsigned)h2n_env_int("H2N_RENDER", 1); if (scale < 1 || scale > SCALE_LIMIT) scale = 1; }
-	else
-	{	/* (a settings.ini from before s10t: a percentage of the picture's height as it is now) */
-		int pct = h2n_env_int("H2N_RENDERSCALE", 100), n = (int)((g_picture_rect.bottom - g_picture_rect.top) * (pct < 25 ? 25 : pct > 400 ? 400 : pct) / 100.0 / g_height + 0.5);
-		scale = (unsigned)(n < 1 ? 1 : n > 8 ? 8 : n);
-	}
-	if (scale > g_scale_most) scale = g_scale_most;
 	want_changed = want_w != g_want_w || want_h != g_want_h;
 	mode_changed = mode != g_display_mode;
 	g_want_w = want_w; g_want_h = want_h;
@@ -4532,10 +4747,10 @@ void __cdecl gx_live(void)
 		g_display_mode = mode;
 	}
 	/* the picture for the window as it is now (also: the game's picture for another shape - Aspect Ratio) */
-	done = picture_refit(scale);
-	h2n_log("       picture: settings changed while the game runs: %s, the picture %ux%u - the window's own size (%ldx%ld of it the game's), render scale x%u: drawn at %ux%u%s%s%s\n",
+	done = picture_refit();
+	h2n_log("       picture: settings changed while the game runs: %s, the picture %ux%u - the window's own size (%ldx%ld of it the game's), render scale %s: drawn at %ux%u%s%s%s\n",
 		g_display_mode == 2 ? "full screen" : g_display_mode ? "borderless window over the screen" : "a window that can be resized",
-		g_window_width, g_window_height, (long)(g_picture_rect.right - g_picture_rect.left), (long)(g_picture_rect.bottom - g_picture_rect.top), g_scale, g_width * g_scale, g_height * g_scale,
+		g_window_width, g_window_height, (long)(g_picture_rect.right - g_picture_rect.left), (long)(g_picture_rect.bottom - g_picture_rect.top), scale_name(), scaled(g_width, g_sx), scaled(g_height, g_sy),
 		done & 1 ? "; the device was reset to the window's size" : "", done & 2 ? "; the surfaces are made again at the new scale" : "", mode_changed ? "; the window was changed" : "");
 	if (g_display_mode && want_changed)
 		h2n_log("       picture: Window Size (%dx%d) is for a windowed window; this window is the screen\n", want_w, want_h);
@@ -4548,18 +4763,18 @@ static void picture_follow(void)
 	{	/* (s10z) the card had no room for the game's surfaces at this Render Scale: one step lower, and no higher again
 		   in this run (each step that does not fit costs a frame) */
 		g_scale_lower = 0;
-		if (g_new_window && g_device && !g_lost && g_scale > 1)
+		if (g_new_window && g_device && !g_lost && (g_sx > 1.0f || g_sy > 1.0f))
 		{
-			unsigned was = g_scale;
-			g_scale_most = g_scale - 1;
-			picture_refit(g_scale - 1);
-			h2n_log("*** picture: the graphics card could not make the game's surfaces at Render Scale x%u (%ux%u each; not enough graphics memory): x%u is used until the next start\n",
-				was, g_width * was, g_height * was, g_scale);
+			float was = g_sx > g_sy ? g_sx : g_sy;
+			g_scale_most = was * 0.75f < 1.0f ? 1.0f : was * 0.75f;
+			picture_refit();
+			h2n_log("*** picture: the graphics card could not make the game's surfaces at Render Scale x%.2f (%ux%u; not enough graphics memory): at most x%.2f is used until the next start\n",
+				was, scaled(g_width, was), scaled(g_height, was), g_scale_most);
 		}
 	}
 	if (!g_new_window || !g_device || g_lost || !client_size(&cw, &ch)) return;
 	if (((unsigned)cw == g_window_width && (unsigned)ch == g_window_height) || (cw == g_refused_w && ch == g_refused_h)) return;
-	if (picture_refit(g_scale) & 1)
+	if (picture_refit() & 1)
 		h2n_log("       picture: the window is now %ux%u inside: the picture is drawn for that size (%ldx%ld of it the game's); the device was reset\n",
 			g_window_width, g_window_height, (long)(g_picture_rect.right - g_picture_rect.left), (long)(g_picture_rect.bottom - g_picture_rect.top));
 }

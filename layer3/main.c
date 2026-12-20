@@ -707,7 +707,7 @@ static int g_settings_read;
 /* (s10u) The file is read again when H2Classic Settings changes it while the game runs (h2n_live_poll below). The rule
  * stays "a value already in the environment wins": the names that were in the environment at the start are kept, and a
  * later pass leaves them alone; of the others it notes which kind of setting changed. */
-enum { LIVE_PICTURE = 1, LIVE_ASPECT = 2, LIVE_PACING = 4, LIVE_FPS = 8, LIVE_AA = 16, LIVE_INPUT = 32, LIVE_HUD = 64 };
+enum { LIVE_PICTURE = 1, LIVE_ASPECT = 2, LIVE_PACING = 4, LIVE_FPS = 8, LIVE_AA = 16, LIVE_INPUT = 32, LIVE_HUD = 64, LIVE_ANISO = 128, LIVE_DETAIL = 256, LIVE_STREAM = 512, LIVE_SHADOW = 1024 };
 #define ENV_MOST 80                      /* (s10v: the keys and the mouse's settings are among them) */
 static char g_env_kept[ENV_MOST][24], g_env_ours[ENV_MOST][24];
 static unsigned g_env_kept_count, g_env_ours_count, g_live_changed;
@@ -731,9 +731,10 @@ static void setting(const char *name, const char *value)
 		if (named(g_env_kept, g_env_kept_count, name) || (now && !strcmp(now, value))) return;
 		g_live_changed |= !strcmp(name, "H2N_WIDE") || !strcmp(name, "H2N_ASPECT") ? LIVE_ASPECT : !strcmp(name, "H2N_UNLOCK") || !strcmp(name, "H2N_VSYNC") ? LIVE_PACING
 			: !strcmp(name, "H2N_FPS") ? LIVE_FPS : !strcmp(name, "H2N_AA") || !strcmp(name, "H2N_SMAA") ? LIVE_AA
-			: !strcmp(name, "H2N_RENDER") || !strcmp(name, "H2N_RENDERSCALE") || !strcmp(name, "H2N_WINDOW_SIZE") || !strcmp(name, "H2N_DISPLAY") ? LIVE_PICTURE
+			: !strcmp(name, "H2N_RENDER") || !strcmp(name, "H2N_RENDERSCALE") || !strcmp(name, "H2N_RESOLUTION") || !strcmp(name, "H2N_WINDOW_SIZE") || !strcmp(name, "H2N_DISPLAY") ? LIVE_PICTURE
 			: !strncmp(name, "H2N_KEY_", 8) || !strncmp(name, "H2N_MOUSE_", 10) || !strcmp(name, "H2N_KBM") ? LIVE_INPUT
-			: !strcmp(name, "H2N_HUDHIRES") ? LIVE_HUD : 0;
+			: !strcmp(name, "H2N_HUDHIRES") ? LIVE_HUD : !strcmp(name, "H2N_ANISO") ? LIVE_ANISO
+			: !strcmp(name, "H2N_DRAWDIST") || !strcmp(name, "H2N_LODS") ? LIVE_DETAIL : !strcmp(name, "H2N_TEXSTREAM") ? LIVE_STREAM : !strcmp(name, "H2N_SHADOWRES") ? LIVE_SHADOW : 0;
 	}
 	snprintf(text, sizeof(text), "%s=%s", name, value); _putenv(text);
 }
@@ -760,7 +761,9 @@ static void h2n_settings_apply(void)
 		while (*value == ' ' || *value == '\t') value++;
 		any = 1;
 		if (!_stricmp(key, "render_multiplier")) setting("H2N_RENDER", value);      /* (s10t) 1 to 10 times the game's 640x480; (s10z) to 20 */
-		else if (!_stricmp(key, "render_scale")) setting("H2N_RENDERSCALE", value);  /* (a settings.ini from before s10t: a percentage) */
+		else if (!_stricmp(key, "render_scale")) setting("H2N_RENDERSCALE", value);
+		else if (!_stricmp(key, "render_resolution")) setting("H2N_RESOLUTION", value);  /* (s11a) native, 75, 50, 25 (% of native), xbox: wins over render_multiplier */
+		else if (!_stricmp(key, "shadow_map_size")) setting("H2N_SHADOWRES", value);     /* (s11a) 512, 1024, 2048, 4096 (PC Options; live: gx_shadow_live) */  /* (a settings.ini from before s10t: a percentage) */
 		else if (!_stricmp(key, "window_width")) snprintf(width, sizeof(width), "%s", value);
 		else if (!_stricmp(key, "window_height")) snprintf(height, sizeof(height), "%s", value);
 		else if (!_stricmp(key, "widescreen")) { setting("H2N_WIDE", !_stricmp(value, "4:3") || !strcmp(value, "0") ? "0" : "1"); setting("H2N_ASPECT", value); }
@@ -786,8 +789,19 @@ static void h2n_settings_apply(void)
 		else if (!_stricmp(key, "cutscene_zoom")) setting("H2N_CUTSCENE_ZOOM", value);   /* (s11a) Cutscene Zoom 0-3 (read at each use) */
 		else if (!_stricmp(key, "cinematic_bars")) setting("H2N_CINEBARS", value);      /* (s11a) Cinematic Bars (PC Options; read at each use) */
 		else if (!_stricmp(key, "hud_hires")) setting("H2N_HUDHIRES", value);           /* (s11a) Hi-Res HUD (PC Options; live: gx_hud_live) */
+		else if (!_stricmp(key, "button_icons")) setting("H2N_ICONS", value);           /* Button Icons: auto, xbox, playstation (PC Options; padicons.c reads it at each use) */
+		else if (!_stricmp(key, "anisotropic_filtering")) setting("H2N_ANISO", value);  /* (s11a) Anisotropic Filtering 0, 2, 4, 8, 16 (PC Options; live: gx_aniso_live) */
+		else if (!_stricmp(key, "draw_distance"))                                     /* (s11a) Draw Distance, a percentage 100-300 (PC Options; live: h2n_detail_live) */
+		{
+			char tenths[16]; int percent = atoi(value);
+			snprintf(tenths, sizeof(tenths), "%d", percent >= 50 && percent <= 300 ? percent / 10 : 10);
+			setting("H2N_DRAWDIST", tenths);
+		}
+		else if (!_stricmp(key, "texture_streaming")) setting("H2N_TEXSTREAM", atoi(value) ? "1" : "0");   /* (s11a) Texture Streaming: 0 Console, 1 Instant (PC Options; live) */
+		else if (!_stricmp(key, "increased_lods")) setting("H2N_LODS", atoi(value) ? "1" : "0");   /* (s11a) Increased LODs (PC Options; live: h2n_detail_live) */
 		else if (g_live_pass) continue;                 /* (s10u) the rest is read when the game starts only */
 		else if (!_stricmp(key, "dlss_preset")) setting("H2N_DLSS_PRESET", value);    /* (s10g) k, j (or default) */
+		else if (!_stricmp(key, "ps_direct")) setting("H2N_PSDIRECT", value);         /* PlayStation controllers read directly (hidpad.c): 1 (the default) or 0 */
 		else if (!_stricmp(key, "skip_intro")) setting("H2N_SKIPINTRO", value);
 		else if (!_stricmp(key, "skip_attract")) setting("H2N_SKIPATTRACT", value);
 		else if (!_stricmp(key, "network")) setting("H2N_XNET", value);
@@ -816,6 +830,10 @@ void __cdecl gx_live(void);            /* gfx9.c */
 void __cdecl gx_fps_live(void);
 void __cdecl gx_aa_live(void);
 void __cdecl gx_hud_live(void);
+void __cdecl gx_aniso_live(void);
+void __cdecl h2n_detail_live(void);    /* interp.c */
+void h2n_pc_streaming_live(void);      /* pcopts.c */
+void __cdecl gx_shadow_live(void);     /* gfx9.c */
 void __cdecl h2n_input_live(void);     /* input.c */
 static void h2n_live_start(void)
 {
@@ -833,10 +851,11 @@ void __cdecl h2n_live_poll(void)
 	g_live_changed = 0;
 	g_live_pass = 1; h2n_settings_apply(); g_live_pass = 0;
 	if (!g_live_changed) return;
-	h2n_log("settings: h2classic\\settings.ini changed while the game runs:%s%s%s%s%s%s%s\n", g_live_changed & LIVE_PICTURE ? " the window or the render scale;" : "",
+	h2n_log("settings: h2classic\\settings.ini changed while the game runs:%s%s%s%s%s%s%s%s%s%s%s\n", g_live_changed & LIVE_PICTURE ? " the window or the render scale;" : "",
 		g_live_changed & LIVE_ASPECT ? " the aspect ratio;" : "", g_live_changed & LIVE_PACING ? " Unlock Performance or VSync;" : "",
 		g_live_changed & LIVE_FPS ? " the FPS counter;" : "", g_live_changed & LIVE_AA ? " anti-aliasing;" : "",
-		g_live_changed & LIVE_INPUT ? " the keys or the mouse;" : "", g_live_changed & LIVE_HUD ? " Hi-Res HUD;" : "");
+		g_live_changed & LIVE_INPUT ? " the keys or the mouse;" : "", g_live_changed & LIVE_HUD ? " Hi-Res HUD;" : "",
+		g_live_changed & LIVE_ANISO ? " Anisotropic Filtering;" : "", g_live_changed & LIVE_DETAIL ? " Draw Distance or Increased LODs;" : "", g_live_changed & LIVE_STREAM ? " Texture Streaming;" : "", g_live_changed & LIVE_SHADOW ? " Shadow Map Size;" : "");
 	if (g_live_changed & LIVE_PACING) h2n_pacing_live();
 	if (g_live_changed & LIVE_ASPECT) h2n_aspect_live();
 	if (g_live_changed & (LIVE_PICTURE | LIVE_ASPECT)) gx_live();
@@ -844,6 +863,10 @@ void __cdecl h2n_live_poll(void)
 	if (g_live_changed & LIVE_AA) gx_aa_live();
 	if (g_live_changed & LIVE_INPUT) h2n_input_live();
 	if (g_live_changed & LIVE_HUD) gx_hud_live();
+	if (g_live_changed & LIVE_ANISO) gx_aniso_live();
+	if (g_live_changed & LIVE_DETAIL) h2n_detail_live();
+	if (g_live_changed & LIVE_STREAM) h2n_pc_streaming_live();
+	if (g_live_changed & LIVE_SHADOW) gx_shadow_live();
 }
 
 /* (s10b) a first start with no h2classic\settings.ini (not started from the launcher, which always writes the file before

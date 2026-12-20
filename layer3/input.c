@@ -242,8 +242,19 @@ int __cdecl h2n_mouse_player(void) { return g_km_last && g_mouse_used; }
 int __cdecl h2n_km_player(void) { return h2n_kbm_on() && g_km_last; }
 
 void h2n_pad_read(h2n_pad *pad);
-/* one of the PC's controllers (XInput user index 0..3) into a pad; 1 if it is connected */
+/* hidpad.c: a PlayStation controller read directly, in its port (added to the XInput controller's state) */
+int h2n_hidpad_read(unsigned port, h2n_pad *pad, int *lx, int *ly, int *rx, int *ry);
+void h2n_hidpad_rumble(unsigned port, unsigned left, unsigned right);
+void h2n_hidpad_rumble_stop(void);
+static int xinput_read(unsigned index, h2n_pad *pad, int *lx, int *ly, int *rx, int *ry);
+/* one of the PC's controllers into a pad: the XInput controller of that user index (0..3) and the PlayStation controller
+   read directly in that port, together; 1 if either is connected */
 static int pc_read(unsigned index, h2n_pad *pad, int *lx, int *ly, int *rx, int *ry)
+{
+	int x = xinput_read(index, pad, lx, ly, rx, ry);
+	return h2n_hidpad_read(index, pad, lx, ly, rx, ry) | x;
+}
+static int xinput_read(unsigned index, h2n_pad *pad, int *lx, int *ly, int *rx, int *ry)
 {
 	pc_state s;
 	if (!g_pc_get_state) return 0;
@@ -297,7 +308,6 @@ int h2n_pad_connected(unsigned port)
 	if (port > 3) return 0;
 	if (test_pad(port)) return 1;
 	pc_library();
-	if (!g_pc_get_state) return 0;
 	now = h2n_seconds();
 	if (!g_port_there[port] && now - g_port_looked[port] < 0.5 && g_port_looked[port] > 0.0) return 0;
 	g_port_looked[port] = now;
@@ -417,8 +427,9 @@ void h2n_pad_rumble(unsigned port, unsigned left, unsigned right)
 	}
 	if (!g_rumble_on) return;
 	pc_library();
-	if (!g_pc_set_state || !g_port_there[port]) { g_rumble_known[port] = 0; return; }
 	if (!window_focused()) left = right = 0;
+	h2n_hidpad_rumble(port, left, right);             /* a PlayStation controller read directly (sent only when it changes) */
+	if (!g_pc_set_state || !g_port_there[port]) { g_rumble_known[port] = 0; return; }
 	if (g_rumble_known[port] && g_rumble_left[port] == left && g_rumble_right[port] == right) return;
 	v.left = (WORD)left; v.right = (WORD)right;
 	result = g_pc_set_state(port, &v);
@@ -436,6 +447,7 @@ void h2n_pad_rumble(unsigned port, unsigned left, unsigned right)
 void h2n_pad_rumble_stop(void)
 {
 	unsigned port;
+	h2n_hidpad_rumble_stop();
 	for (port = 0; port < 4; port++)
 		if (g_pc_set_state && g_rumble_known[port] && (g_rumble_left[port] || g_rumble_right[port]))
 		{

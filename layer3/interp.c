@@ -1640,8 +1640,9 @@ int __cdecl h2n_lods(void)
 {
 	if (on < 0)
 	{
-		on = h2n_unlock_wanted() && h2n_env_int("H2N_LODS", 1) ? 1 : 0;
-		if (on) h2n_log("       Increased LODs (H2N_UNLOCK): objects at their most detailed model, shaders at their most detailed level, instances never faded by distance\n");
+		/* (s11a) PC Options' Increased LODs (settings.ini increased_lods, H2N_LODS) on its own; not set, with Unlock Performance */
+		on = getenv("H2N_LODS") ? (h2n_env_int("H2N_LODS", 0) ? 1 : 0) : h2n_unlock_wanted() ? 1 : 0;
+		if (on) h2n_log("       Increased LODs: objects at their most detailed model, shaders at their most detailed level, instances never faded by distance\n");
 	}
 	return on;
 }
@@ -1707,9 +1708,11 @@ void __cdecl h2n_draw_distance(void *view)
 #endif
 	if (tenths < 0)
 	{
-		tenths = h2n_unlock_wanted() ? h2n_env_int("H2N_DRAWDIST", 30) : 10;
+		/* (s11a) PC Options' Draw Distance (settings.ini draw_distance, H2N_DRAWDIST in tenths) on its own; not set, 300% with
+		   Unlock Performance and the game's own without */
+		tenths = getenv("H2N_DRAWDIST") ? h2n_env_int("H2N_DRAWDIST", 10) : h2n_unlock_wanted() ? 30 : 10;
 		if (tenths < 5 || tenths > 30) tenths = 10;
-		if (tenths != 10) h2n_log("       Draw Distance (H2N_UNLOCK): %d%% - the views' distance scale divided by %.1f\n", tenths * 10, tenths / 10.0);
+		if (tenths != 10) h2n_log("       Draw Distance: %d%% - the views' distance scale divided by %.1f\n", tenths * 10, tenths / 10.0);
 	}
 	if (tenths == 10 || !view) return;
 	sc = *(float *)((BYTE *)view + 0x2c);
@@ -2074,6 +2077,13 @@ void __cdecl h2n_ip_particle(void *system)       /* before a particle system's u
 	if (s[0xd] & 2) { s[0xd] |= 1; g_ptc_kept++; }   /* spawned at the tick (bit 1): counts as having spawned again (bit 0) */
 }
 
+/* (s11a) PC Options' Draw Distance or Increased LODs changed while the game runs: both decided again, and Increased LODs'
+ * two places in retail's code taken or put back */
+void __cdecl h2n_detail_live(void)
+{
+	g_lods_on = -1; g_dd_tenths = -1;
+	h2n_lods_retail();
+}
 /* (s10u) Unlock Performance went on or off while the game runs (timing.c h2n_pacing_live): what this file decides once
  * from it is decided again - Increased LODs (with its two places in retail's code, taken or put back), Draw Distance,
  * the rocket launcher's animation fix (its place in retail's code stays once taken: the hook asks g_rk_on itself; data
