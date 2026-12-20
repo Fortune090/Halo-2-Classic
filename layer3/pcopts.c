@@ -1063,6 +1063,78 @@ static int cache_log_install(void)
 	}
 	return 0;
 }
+/* (s11a) Texture Memory: the console's texture cache is what of its 64 MB a map leaves - 18 MB on a big map - and its
+ * allocator holds at most 512 textures. A cutscene's close-ups fill it; a load then finds no room, and the cache's
+ * scale rises (above), so every texture is drawn from a smaller copy until it empties: the pop-in that stays. Here,
+ * when a map starts (texture_cache_initialize_for_new_map sizes the cache, method_13d8b0), the cache is given its own
+ * block of the memory above the console's 64 MB (physmem.c: ours, mapped as the console's own) - H2N_TEXCACHE_MB,
+ * 48 MB when not set, 0 for the game's own - and an allocator with room for 4096 textures in place of the game's 512.
+ * Both are taken before the map's first texture is loaded; the console's block the game took is left unused. */
+extern char g_cache_new_map[] __asm__("?texture_cache_initialize_for_new_map@@YIXXZ");
+extern void PC_THISCALL g_cache_pages(void *physical, long pages) __asm__("?method_13d8b0@s_physical_object@@QAEXJ@Z");
+extern void PC_FASTCALL g_physical_build(void *physical, const char *name, long a3, long page_shift, long maximum_count, void *delete_proc, void *busy_proc, void *state_proc, void *allocator)
+	__asm__("?function_13d170@@YIXPAUs_physical_object@@PBDJJJP6GXJ@ZP6G_NJ@ZP6GEJ@ZPAVc_data_allocator@@@Z");
+extern unsigned long g_texture_base __asm__("?g_4e6460@@3KA");
+void *__cdecl h2n_contig_alloc(unsigned size);
+void *__cdecl h2n_calloc(unsigned size);
+#define TEXCACHE_BLOCKS 4096
+static void *g_texcache_memory, *g_texcache_physical;
+static long g_texcache_pages;
+static void PC_THISCALL pc_cache_pages(void *physical, long pages)
+{
+	static int wanted_mb = -1;
+	if (wanted_mb < 0)
+	{
+		wanted_mb = h2n_env_int("H2N_TEXCACHE_MB", 48);
+		if (wanted_mb < 0) wanted_mb = 0;
+		if (wanted_mb > 56) wanted_mb = 56;
+	}
+	if (physical == (void *)g_texture_memory && pages > 0 && wanted_mb)
+	{
+		unsigned char *old = (unsigned char *)physical;
+		if (!g_texcache_memory)
+		{	/* the block, once: the largest of 48, 40, 32 ... MB there is room for */
+			for (int mb = wanted_mb; mb >= 16 && !g_texcache_memory; mb -= 8)
+				if ((g_texcache_memory = h2n_contig_alloc((unsigned)mb << 20)) != NULL) g_texcache_pages = ((long)mb << 20) >> 12;
+			if (!g_texcache_memory) { wanted_mb = 0; h2n_log("Texture Memory: no room above the console's memory; the game's own cache (%.1f MB)\n", pages / 256.0); }
+		}
+		if (g_texcache_memory && g_texcache_pages > pages)
+		{
+			if (!g_texcache_physical && *(long *)(old + 0x34) == 12)
+			{	/* an allocator like the game's, for more textures (the game's own is empty now: a map starts) */
+				unsigned size = 0x70 + 0x4c + TEXCACHE_BLOCKS * 0x18 + ((TEXCACHE_BLOCKS + 31) >> 5) * 4;
+				void *mine = h2n_calloc(size);
+				if (mine)
+				{
+					g_physical_build(mine, "xbox texture cache", 0, 12, TEXCACHE_BLOCKS, *(void **)(old + 0x20), *(void **)(old + 0x24), *(void **)(old + 0x28), *(void **)(old + 0x6c));
+					*(long *)((unsigned char *)mine + 0x2c) = *(long *)(old + 0x2c);      /* its state, as the game set it */
+					g_texcache_physical = mine;
+				}
+			}
+			if (g_texcache_physical) { g_texture_memory = (unsigned char *)g_texcache_physical; physical = g_texcache_physical; }
+			g_texture_base = (unsigned long)(ULONG_PTR)g_texcache_memory;
+			h2n_log("Texture Memory: the map's texture cache is %.1f MB with room for %d textures (the game's would be %.1f MB, 512)\n",
+				g_texcache_pages / 256.0, g_texcache_physical ? TEXCACHE_BLOCKS : 512, pages / 256.0);
+			pages = g_texcache_pages;
+		}
+	}
+	g_cache_pages(physical, pages);
+}
+static int texcache_install(void)
+{
+	for (unsigned i = 0; i < 0x120; i++)
+	{
+		unsigned char *call = (unsigned char *)g_cache_new_map + i;
+		DWORD was;
+		if (call[0] != 0xe8 || call + 5 + *(long *)(call + 1) != (unsigned char *)g_cache_pages) continue;
+		if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &was)) return 0;
+		*(long *)(call + 1) = (long)((unsigned char *)pc_cache_pages - (call + 5));
+		VirtualProtect(call + 1, 4, was, &was);
+		FlushInstructionCache(GetCurrentProcess(), call, 5);
+		return 1;
+	}
+	return 0;
+}
 static unsigned streaming_install(void)
 {
 	char *const functions[] = { g_fetch_view, g_fetch_12310, g_fetch_12360, g_fetch_1cfb0, g_fetch_surface, g_fetch_d15e0, g_fetch_d1630, g_fetch_d1680 };
@@ -1095,6 +1167,7 @@ static void bars_install(void)
 	{
 		unsigned calls = streaming_install();
 		h2n_log("Texture Streaming: %u of the draws' texture fetches sent through it (texture_streaming / H2N_TEXSTREAM: %s)\n", calls, h2n_env_int("H2N_TEXSTREAM", 0) ? "Instant" : "Console");
+		h2n_log("Texture Memory: %s (H2N_TEXCACHE_MB: %d)\n", texcache_install() ? "ready - set when a map starts" : "not available - the cache's sizing call was not found", h2n_env_int("H2N_TEXCACHE_MB", 48));
 		h2n_log("Texture cache log: %s\n", cache_log_install() ? "on (a line a second while the cache is busy, a summary every 30 s)" : "not available - the call to the cache's scale was not found");
 	}
 }
