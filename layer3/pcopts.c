@@ -164,13 +164,13 @@ static float fov_default_degrees(void) { return 2.0f * atanf(tanf(FOV_HIGH * 0.5
 /* ---- the options ---- */
 enum
 {
-	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_FOV, OPT_BARS, OPT_ZOOM, OPT_VSYNC, OPT_LIMIT, OPT_AA, OPT_ANISO, OPT_SHADOW, OPT_DRAW, OPT_LODS, OPT_STREAM, OPT_HUD, OPT_ICONS, OPT_FPS, OPT_INTRO,
+	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_FOV, OPT_BARS, OPT_ZOOM, OPT_SUBS, OPT_VSYNC, OPT_LIMIT, OPT_AA, OPT_ANISO, OPT_SHADOW, OPT_DRAW, OPT_LODS, OPT_STREAM, OPT_HUD, OPT_ICONS, OPT_FPS, OPT_INTRO,
 	OPT_VERSION,
-	OPT_COUNT                               /* twenty: the variant category screen's list shows twelve rows and scrolls */
+	OPT_COUNT                               /* twenty-one: the variant category screen's list shows twelve rows and scrolls */
 };
 #define SCALE_MOST 20
 static const char *const k_names[OPT_COUNT] = {
-	"Display Mode", "Resolution", "Render Resolution", "Aspect Ratio", "Field of View", "Cinematic Bars", "Cutscene Zoom", "VSync", "Frame Limit", "Anti-Aliasing",
+	"Display Mode", "Resolution", "Render Resolution", "Aspect Ratio", "Field of View", "Cinematic Bars", "Cutscene Zoom", "Subtitle Size", "VSync", "Frame Limit", "Anti-Aliasing",
 	"Anisotropic Filtering", "Shadow Map Size", "Draw Distance", "Increased LODs", "Texture Streaming", "Hi-Res HUD", "Button Icons", "FPS Counter", "Skip Intro", "Game Version" };
 static const char *const k_icons[3] = { "auto", "xbox", "playstation" }, *const k_icons_names[3] = { "Automatic", "Xbox", "PlayStation" };
 static const char *const k_display[3] = { "fullscreen", "borderless", "windowed" }, *const k_display_names[3] = { "Full Screen", "Borderless", "Windowed" };
@@ -198,6 +198,7 @@ static const int k_shadow[4] = { 512, 1024, 2048, 4096 };
 static const int k_limit[5] = { 30, 60, 90, 120, 0 };
 static const char *const k_off_on[2] = { "Off", "On" };
 static const char *const k_version[2] = { "1.0", "1.5" };
+static const int k_subs[6] = { 75, 100, 125, 150, 175, 200 };   /* (s11a) Subtitle Size: subtitle_size= (percent) */
 static const char *const k_zoom_names[4] = { "Off", "A Little", "More", "Fill the Bars" };
 static const char *const k_stream_names[2] = { "Console", "Instant" };   /* (s11a) Texture Streaming: texture_streaming= */
 static const int k_aniso[5] = { 0, 2, 4, 8, 16 };          /* (s11a) Anisotropic Filtering: anisotropic_filtering= */
@@ -241,6 +242,7 @@ static int h2n_pc_value_count(int option)
 	case OPT_AA: return 4;
 	case OPT_VERSION: return 2;
 	case OPT_ZOOM: return 4;
+	case OPT_SUBS: return 6;
 	case OPT_ICONS: return 3;
 	case OPT_FOV: return 1 + FOV_STEPS;
 	case OPT_ANISO: return 5;
@@ -279,6 +281,7 @@ static int h2n_pc_current(int option)
 	case OPT_ASPECT: { const char *w = ini_get("widescreen", "16:9"); return !strcmp(w, "0") ? 0 : pick_of(w, k_aspect, 4, 1); }
 	case OPT_FOV: { int d = atoi(ini_get("field_of_view", "0")); return d < FOV_LEAST ? 0 : d > FOV_MOST ? FOV_STEPS : (d - FOV_LEAST + FOV_STEP / 2) / FOV_STEP + 1; }
 	case OPT_BARS: return atoi(ini_get("cinematic_bars", "0")) ? 1 : 0;
+	case OPT_SUBS: { int z = atoi(ini_get("subtitle_size", "100")), i = 0; while (i < 5 && z >= (k_subs[i] + k_subs[i + 1]) / 2) i++; return i; }
 	case OPT_ZOOM: { int z = atoi(ini_get("cutscene_zoom", "0")); return z < 0 ? 0 : z > 3 ? 3 : z; }
 	case OPT_VSYNC: return atoi(ini_get("vsync", "1")) ? 1 : 0;
 	case OPT_AA: return aa_now();
@@ -330,6 +333,7 @@ static void h2n_pc_value_name(int option, int value, wchar16 *out)
 	case OPT_AA: if (value < 4) s = k_aa_names[value]; break;
 	case OPT_VERSION: if (value < 2) s = k_version[value]; break;
 	case OPT_ZOOM: if (value < 4) s = k_zoom_names[value]; break;
+	case OPT_SUBS: if (value < 6) { snprintf(text, sizeof(text), value == 1 ? "%d%% (Game's)" : "%d%%", k_subs[value]); s = text; } break;
 	case OPT_ICONS: if (value < 3) s = k_icons_names[value]; break;
 	case OPT_STREAM: s = k_stream_names[value ? 1 : 0]; break;
 	case OPT_ANISO: if (value < 5) { if (value) snprintf(text, sizeof(text), "%dx", k_aniso[value]); s = value ? text : "Off"; } break;
@@ -357,6 +361,7 @@ static void h2n_pc_description(int option, wchar16 *out)
 	case OPT_ASPECT: s = "The shape of the picture. 4:3 is the Xbox's own."; break;
 	case OPT_FOV: s = "How wide the view is, side to side, in degrees. A scope's zoom stays as strong. Cutscenes keep their own (see Cutscene Zoom)."; break;
 	case OPT_BARS: s = "Black bars above and below cutscenes, as the game draws them at 4:3."; break;
+	case OPT_SUBS: s = "The size of the subtitles in cutscenes. 100% is the game's own."; break;
 	case OPT_ZOOM: s = "Widens the camera during cutscenes. Fill the Bars shows what the Cinematic Bars cover, the picture as tall as without them."; break;
 	case OPT_VSYNC: s = "Waits for the display before showing a frame: no tearing."; break;
 	case OPT_AA: s = "Smooths jagged edges."; break;
@@ -400,6 +405,7 @@ static void h2n_pc_choose(int option, int value)
 	case OPT_FOV: snprintf(text, sizeof(text), "%d", value ? FOV_LEAST + (value - 1) * FOV_STEP : 0); ini_set("field_of_view", text); break;
 	case OPT_BARS: ini_set("cinematic_bars", value ? "1" : "0"); break;
 	case OPT_ZOOM: snprintf(text, sizeof(text), "%d", value); ini_set("cutscene_zoom", text); break;
+	case OPT_SUBS: snprintf(text, sizeof(text), "%d", k_subs[value]); ini_set("subtitle_size", text); break;
 	case OPT_VSYNC: ini_set("vsync", value ? "1" : "0"); break;
 	case OPT_AA: ini_set("anti_aliasing", k_aa[value]); break;
 	case OPT_ANISO: snprintf(text, sizeof(text), "%d", k_aniso[value]); ini_set("anisotropic_filtering", text); break;
@@ -1068,17 +1074,16 @@ static int cache_log_install(void)
  * scale rises (above), so every texture is drawn from a smaller copy until it empties: the pop-in that stays. Here,
  * when a map starts (texture_cache_initialize_for_new_map sizes the cache, method_13d8b0), the cache is given its own
  * block of the memory above the console's 64 MB (physmem.c: ours, mapped as the console's own) - H2N_TEXCACHE_MB,
- * 48 MB when not set, 0 for the game's own - and an allocator with room for 4096 textures in place of the game's 512.
- * Both are taken before the map's first texture is loaded; the console's block the game took is left unused. */
+ * 48 MB when not set, 0 for the game's own - taken before the map's first texture is loaded; the console's block the
+ * game took is left unused. The 512 textures stay: the cache's entries (g_4e6454, 0x200 of them) are indexed by the
+ * allocator's block index (function_12d2f0, texture_cache_entry_get), so more blocks wrote past that table (s11a: an
+ * allocator of 4096 crashed in function_12d2f0 on 04a_gasgiant). */
 extern char g_cache_new_map[] __asm__("?texture_cache_initialize_for_new_map@@YIXXZ");
 extern void PC_THISCALL g_cache_pages(void *physical, long pages) __asm__("?method_13d8b0@s_physical_object@@QAEXJ@Z");
-extern void PC_FASTCALL g_physical_build(void *physical, const char *name, long a3, long page_shift, long maximum_count, void *delete_proc, void *busy_proc, void *state_proc, void *allocator)
-	__asm__("?function_13d170@@YIXPAUs_physical_object@@PBDJJJP6GXJ@ZP6G_NJ@ZP6GEJ@ZPAVc_data_allocator@@@Z");
 extern unsigned long g_texture_base __asm__("?g_4e6460@@3KA");
 void *__cdecl h2n_contig_alloc(unsigned size);
 void *__cdecl h2n_calloc(unsigned size);
-#define TEXCACHE_BLOCKS 4096
-static void *g_texcache_memory, *g_texcache_physical;
+static void *g_texcache_memory;
 static long g_texcache_pages;
 static void PC_THISCALL pc_cache_pages(void *physical, long pages)
 {
@@ -1091,7 +1096,6 @@ static void PC_THISCALL pc_cache_pages(void *physical, long pages)
 	}
 	if (physical == (void *)g_texture_memory && pages > 0 && wanted_mb)
 	{
-		unsigned char *old = (unsigned char *)physical;
 		if (!g_texcache_memory)
 		{	/* the block, once: the largest of 48, 40, 32 ... MB there is room for */
 			for (int mb = wanted_mb; mb >= 16 && !g_texcache_memory; mb -= 8)
@@ -1100,21 +1104,8 @@ static void PC_THISCALL pc_cache_pages(void *physical, long pages)
 		}
 		if (g_texcache_memory && g_texcache_pages > pages)
 		{
-			if (!g_texcache_physical && *(long *)(old + 0x34) == 12)
-			{	/* an allocator like the game's, for more textures (the game's own is empty now: a map starts) */
-				unsigned size = 0x70 + 0x4c + TEXCACHE_BLOCKS * 0x18 + ((TEXCACHE_BLOCKS + 31) >> 5) * 4;
-				void *mine = h2n_calloc(size);
-				if (mine)
-				{
-					g_physical_build(mine, "xbox texture cache", 0, 12, TEXCACHE_BLOCKS, *(void **)(old + 0x20), *(void **)(old + 0x24), *(void **)(old + 0x28), *(void **)(old + 0x6c));
-					*(long *)((unsigned char *)mine + 0x2c) = *(long *)(old + 0x2c);      /* its state, as the game set it */
-					g_texcache_physical = mine;
-				}
-			}
-			if (g_texcache_physical) { g_texture_memory = (unsigned char *)g_texcache_physical; physical = g_texcache_physical; }
 			g_texture_base = (unsigned long)(ULONG_PTR)g_texcache_memory;
-			h2n_log("Texture Memory: the map's texture cache is %.1f MB with room for %d textures (the game's would be %.1f MB, 512)\n",
-				g_texcache_pages / 256.0, g_texcache_physical ? TEXCACHE_BLOCKS : 512, pages / 256.0);
+			h2n_log("Texture Memory: the map's texture cache is %.1f MB (the game's would be %.1f MB)\n", g_texcache_pages / 256.0, pages / 256.0);
 			pages = g_texcache_pages;
 		}
 	}
@@ -1155,6 +1146,63 @@ static unsigned streaming_install(void)
 	return found;
 }
 
+/* (s11a) Subtitle Size (settings.ini subtitle_size, H2N_SUBSIZE: a percentage, 100 the game's). The cutscene subtitles
+ * (function_13cf00) are measured (function_13e9c0) and drawn twice, shadow and text (function_1fa50), each with a scale
+ * of 1.0 the font draw honours: those three calls are sent through here with the scale times the size. The lines are
+ * counted from the measured height over the font's unscaled line height (rounded up here), so the block still ends at
+ * the same bottom and grows upward. */
+extern char g_subtitles_fn[] __asm__("?function_13cf00@@YIXXZ");
+extern void PC_FASTCALL g_text_measure(const unsigned short *text, const void *bounds, void *a, void *b, float scale) __asm__("?function_13e9c0@@YIXPBGPBUshort_rectangle2d@@PAU1@2M@Z");
+extern void PC_FASTCALL g_text_draw(const void *bounds, const unsigned short *text, const void *clip, const void *position, long line_gap, float scale, long color, const void *shadow)
+	__asm__("?function_1fa50@@YIXPBUshort_rectangle2d@@PBGPBX2JMJ2@Z");
+static float subtitle_scale(void)
+{
+	int p = h2n_env_int("H2N_SUBSIZE", 100);
+	if (p < 50) p = 50;
+	if (p > 300) p = 300;
+	return p / 100.0f;
+}
+void __cdecl h2n_title_text(const short *rect);     /* xd3d.cpp */
+extern long PC_FASTCALL g_font_height(long font) __asm__("?function_122540@@YIJJ@Z");
+static void PC_FASTCALL pc_subtitle_measure(const unsigned short *text, const void *bounds, void *a, void *b, float scale)
+{
+	float k = subtitle_scale();
+	g_text_measure(text, bounds, a, b, scale * k);
+	if (k != 1.0f && b && bounds)
+	{	/* the caller counts whole lines of the font's own height, rounding down (0 lines for one line at 75%, too few
+		   above 100%: the text then has no room and is not drawn): the measured bottom is taken to the next whole line */
+		short *got = (short *)b, top = ((const short *)bounds)[0];
+		long line = g_font_height(9), h = got[2] - top;      /* (font 9: the subtitles') */
+		if (line > 0 && h > 0) got[2] = (short)(top + (h + line - 1) / line * line);
+	}
+}
+static void PC_FASTCALL pc_subtitle_draw(const void *bounds, const unsigned short *text, const void *clip, const void *position, long line_gap, float scale, long color, const void *shadow)
+{
+	/* (s11a) at 16:9 and wider the letters are narrowed to their 4:3 width about the subtitle's middle, as the chapter
+	   titles are (xd3d.cpp h2n_title_text: the same text scope, the rectangle viewport-relative, centred) */
+	h2n_title_text((const short *)bounds);
+	g_text_draw(bounds, text, clip, position, line_gap, scale * subtitle_scale(), color, shadow);
+	h2n_title_text(NULL);
+}
+static unsigned subtitles_install(void)
+{
+	unsigned found = 0;
+	for (unsigned i = 0; i < 0x260; i++)
+	{
+		unsigned char *call = (unsigned char *)g_subtitles_fn + i, *to;
+		DWORD was;
+		if (call[0] != 0xe8) continue;
+		to = call + 5 + *(long *)(call + 1);
+		if (to != (unsigned char *)g_text_measure && to != (unsigned char *)g_text_draw) continue;
+		if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &was)) continue;
+		*(long *)(call + 1) = (long)((to == (unsigned char *)g_text_measure ? (unsigned char *)pc_subtitle_measure : (unsigned char *)pc_subtitle_draw) - (call + 5));
+		VirtualProtect(call + 1, 4, was, &was);
+		FlushInstructionCache(GetCurrentProcess(), call, 5);
+		found++;
+		i += 4;
+	}
+	return found;
+}
 static void bars_install(void)
 {
 	int a = bars_redirect((unsigned char *)g_cutscene_bars), b = bars_redirect((unsigned char *)g_cutscene_subtitles);
@@ -1162,6 +1210,7 @@ static void bars_install(void)
 		h2n_env_int("H2N_CINEBARS", 0) ? "on" : "off");
 	{
 		unsigned calls = zoom_install();
+		h2n_log("Subtitle Size: %u of 3 calls sent through it (subtitle_size / H2N_SUBSIZE: %d%%)\n", subtitles_install(), h2n_env_int("H2N_SUBSIZE", 100));
 		h2n_log("Cutscene Zoom: %u of 2 calls to the camera's view sent through it (cutscene_zoom / H2N_CUTSCENE_ZOOM: %d)\n", calls, h2n_env_int("H2N_CUTSCENE_ZOOM", 0));
 	}
 	{
