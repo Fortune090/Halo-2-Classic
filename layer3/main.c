@@ -804,7 +804,6 @@ static void h2n_settings_apply(void)
 		else if (!_stricmp(key, "dlss_preset")) setting("H2N_DLSS_PRESET", value);    /* (s10g) k, j (or default) */
 		else if (!_stricmp(key, "ps_direct")) setting("H2N_PSDIRECT", value);         /* PlayStation controllers read directly (hidpad.c): 1 (the default) or 0 */
 		else if (!_stricmp(key, "skip_intro")) setting("H2N_SKIPINTRO", value);
-		else if (!_stricmp(key, "skip_attract")) setting("H2N_SKIPATTRACT", value);
 		else if (!_stricmp(key, "network")) setting("H2N_XNET", value);
 		else if (!_stricmp(key, "network_peer")) setting("H2N_XNET_PEER", value);
 		else if (!_stricmp(key, "network_port")) setting("H2N_XNET_PORT", value);

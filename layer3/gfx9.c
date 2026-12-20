@@ -218,10 +218,16 @@ static const char *scale_name(void)
 	else snprintf(text, sizeof(text), "x%.2f", g_sx);
 	return text;
 }
+static int g_mode_w, g_mode_h;                      /* full screen's Resolution (0: the screen's) - picture_client */
+static int g_picture_stretched;                     /* (s11a) the picture fills the back buffer whatever its shape; shown at its shape on the screen */
 static void picture_fit(int w, int h)
 {
-	int pw, ph;
+	int pw, ph, cw, ch;
 	picture_size(w, h, &pw, &ph);
+	/* (s11a) full screen at a Resolution other than the screen's: the game's picture fills all of it (a 16:9 picture at
+	   1024x768 is drawn squeezed) and gx_present shows it at the Aspect Ratio's shape on the screen - stretched back */
+	g_picture_stretched = g_display_mode == 2 && g_mode_w && w == g_mode_w && h == g_mode_h && client_size(&cw, &ch) && (cw != w || ch != h);
+	if (g_picture_stretched) { pw = w; ph = h; }
 	g_window_width = (unsigned)w; g_window_height = (unsigned)h;
 	g_picture_rect.left = (w - pw) / 2; g_picture_rect.top = (h - ph) / 2;
 	g_picture_rect.right = g_picture_rect.left + pw; g_picture_rect.bottom = g_picture_rect.top + ph;
@@ -235,6 +241,16 @@ int gx_pointer_over(void)
 	if (g_mouse_held) return 1;
 	if (!GetCursorPos(&p) || !ScreenToClient(g_window, &p) || !GetClientRect(g_window, &r)) return 0;
 	return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+}
+/* (s11a) Full screen at a Resolution (PC Options): the display keeps the desktop's own mode, and the picture is drawn at
+   that Resolution and shown fitted to the screen with its shape kept (black at the sides or above and below) - as a
+   window that does not fit is shown (gx_present). A display mode of that size would be stretched to the panel by most
+   displays, a 4:3 one too. Windowed and borderless: the window's own size. */
+static int picture_client(int *w, int *h)
+{
+	if (!client_size(w, h)) return 0;
+	if (g_display_mode == 2 && g_mode_w >= 320 && g_mode_h >= 240 && g_mode_w <= *w && g_mode_h <= *h) { *w = g_mode_w; *h = g_mode_h; }
+	return 1;
 }
 static LRESULT CALLBACK window_proc(HWND w, UINT message, WPARAM wp, LPARAM lp)
 {
@@ -518,9 +534,11 @@ int gx_open(unsigned width, unsigned height)
 	   resized freely: the picture is fitted to it, never stretched. Without either setting, the window is as before. */
 	{
 		const char *size_text = getenv("H2N_WINDOW_SIZE"), *mode_text = getenv("H2N_DISPLAY");
-		int want_w = 0, want_h = 0, screen_w = GetSystemMetrics(SM_CXSCREEN), screen_h = GetSystemMetrics(SM_CYSCREEN);
+		int want_w = 0, want_h = 0, screen_w, screen_h;
 		if (size_text) sscanf(size_text, "%dx%d", &want_w, &want_h);
 		g_display_mode = !mode_text ? 0 : !_stricmp(mode_text, "fullscreen") ? 2 : !_stricmp(mode_text, "borderless") ? 1 : 0;
+		if (g_display_mode == 2 && size_text && want_w >= 320 && want_h >= 240 && want_w <= 16384 && want_h <= 16384) { g_mode_w = want_w; g_mode_h = want_h; }   /* (s11a) */
+		screen_w = GetSystemMetrics(SM_CXSCREEN); screen_h = GetSystemMetrics(SM_CYSCREEN);
 		g_new_window = size_text || mode_text;
 		if (g_new_window)
 		{
@@ -542,7 +560,7 @@ int gx_open(unsigned width, unsigned height)
 			/* (s10w) the picture is the window's own size: the screen's for borderless and full screen, and for a window what
 			   Windows gave it (a window that does not fit the screen is made smaller) */
 			if (g_window) { ShowWindow(g_window, SW_SHOWNORMAL); pump(); }
-			if (!client_size(&cw, &ch)) { cw = g_display_mode ? screen_w : want_w; ch = g_display_mode ? screen_h : want_h; }
+			if (!picture_client(&cw, &ch)) { cw = g_display_mode ? screen_w : want_w; ch = g_display_mode ? screen_h : want_h; }
 			picture_fit(cw, ch);
 			pw = g_picture_rect.right - g_picture_rect.left; ph = g_picture_rect.bottom - g_picture_rect.top;
 			(void)pct;
@@ -552,8 +570,8 @@ int gx_open(unsigned width, unsigned height)
 				g_window_width, g_window_height, pw, ph, scale_name(), scaled(width, g_sx), scaled(height, g_sy));
 			if (!g_display_mode && (cw != want_w || ch != want_h))
 				h2n_log("       picture: Window Size asked for %dx%d; the window Windows gave is %dx%d inside (the screen is %dx%d)\n", want_w, want_h, cw, ch, screen_w, screen_h);
-			else if (g_display_mode && size_text && (cw != want_w || ch != want_h))
-				h2n_log("       picture: Window Size (%dx%d) is for a windowed window; this window is the screen, %dx%d\n", want_w, want_h, cw, ch);
+			else if (g_display_mode == 1 && size_text && (cw != want_w || ch != want_h))
+				h2n_log("       picture: Resolution (%dx%d) is for windowed and full screen; a borderless window is the desktop, %dx%d\n", want_w, want_h, cw, ch);
 		}
 	}
 	if (!g_new_window)
@@ -4715,7 +4733,7 @@ static int picture_refit(void)
 	int cw = 0, ch = 0, size_changed, scale_changed, pw, ph;
 	float sx, sy;
 	unsigned i;
-	if (!client_size(&cw, &ch) || (cw == g_refused_w && ch == g_refused_h)) { cw = (int)g_window_width; ch = (int)g_window_height; }
+	if (!picture_client(&cw, &ch) || (cw == g_refused_w && ch == g_refused_h)) { cw = (int)g_window_width; ch = (int)g_window_height; }
 	size_changed = (unsigned)cw != g_window_width || (unsigned)ch != g_window_height;
 	/* (s11a) the render scale for the picture this window will have (Native follows the window's size) */
 	picture_size(cw, ch, &pw, &ph);
@@ -4740,6 +4758,7 @@ static int picture_refit(void)
 		HRESULT hr;
 		g_pp.BackBufferWidth = (UINT)cw; g_pp.BackBufferHeight = (UINT)ch;
 		hr = reset_device();
+		if (g_window) InvalidateRect(g_window, NULL, TRUE);     /* (s11a) black again where the last picture was and this one is not */
 		if (FAILED(hr))
 		{
 			h2n_log("*** picture: the device did not take the window's size %dx%d (%08lx); the picture stays %ux%u and is fitted to the window\n", cw, ch, (unsigned long)hr, g_window_width, g_window_height);
@@ -4785,7 +4804,11 @@ void __cdecl gx_live(void)
 	want_changed = want_w != g_want_w || want_h != g_want_h;
 	mode_changed = mode != g_display_mode;
 	g_want_w = want_w; g_want_h = want_h;
-	if (mode_changed || (want_changed && !mode))
+	if (mode_changed || want_changed)
+	{	/* (s11a) full screen's picture at the Resolution; the window's own size for the others */
+		g_mode_w = mode == 2 && size_text ? want_w : 0; g_mode_h = mode == 2 && size_text ? want_h : 0;
+	}
+	if (mode_changed || (want_changed && mode != 1))
 	{
 		/* the same window with the other frame and place: over the screen without a frame (borderless, full screen - that
 		   one on top of every window, as at the start), or a framed window whose inside is Window Size (or what of it
@@ -4812,8 +4835,8 @@ void __cdecl gx_live(void)
 		g_display_mode == 2 ? "full screen" : g_display_mode ? "borderless window over the screen" : "a window that can be resized",
 		g_window_width, g_window_height, (long)(g_picture_rect.right - g_picture_rect.left), (long)(g_picture_rect.bottom - g_picture_rect.top), scale_name(), scaled(g_width, g_sx), scaled(g_height, g_sy),
 		done & 1 ? "; the device was reset to the window's size" : "", done & 2 ? "; the surfaces are made again at the new scale" : "", mode_changed ? "; the window was changed" : "");
-	if (g_display_mode && want_changed)
-		h2n_log("       picture: Window Size (%dx%d) is for a windowed window; this window is the screen\n", want_w, want_h);
+	if (g_display_mode == 1 && want_changed)
+		h2n_log("       picture: Resolution (%dx%d) is for windowed and full screen; a borderless window is the desktop\n", want_w, want_h);
 }
 /* (s10w) once a frame, between two frames: has the window another size than the picture (maximized, dragged, restored)? */
 static void picture_follow(void)
@@ -4832,7 +4855,7 @@ static void picture_follow(void)
 				was, scaled(g_width, was), scaled(g_height, was), g_scale_most);
 		}
 	}
-	if (!g_new_window || !g_device || g_lost || !client_size(&cw, &ch)) return;
+	if (!g_new_window || !g_device || g_lost || !picture_client(&cw, &ch)) return;
 	if (((unsigned)cw == g_window_width && (unsigned)ch == g_window_height) || (cw == g_refused_w && ch == g_refused_h)) return;
 	if (picture_refit() & 1)
 		h2n_log("       picture: the window is now %ux%u inside: the picture is drawn for that size (%ldx%ld of it the game's); the device was reset\n",
@@ -4963,6 +4986,7 @@ void gx_present(const gx_surface *back)
 		if (cw < 1 || ch < 1) cw = pw, ch = ph;
 		if ((unsigned)cw == g_window_width && (unsigned)ch == g_window_height) hr = IDirect3DDevice9_Present(g_device, NULL, NULL, NULL, NULL);
 		else {
+		if (g_picture_stretched) picture_size(cw, ch, (int *)&pw, (int *)&ph);   /* (s11a) at the Aspect Ratio's shape, whatever the Resolution's */
 		if ((LONGLONG)cw * ph > (LONGLONG)ch * pw) { to.top = 0; to.bottom = ch; to.left = (cw - (LONG)((LONGLONG)ch * pw / ph)) / 2; to.right = to.left + (LONG)((LONGLONG)ch * pw / ph); }
 		else { to.left = 0; to.right = cw; to.top = (ch - (LONG)((LONGLONG)cw * ph / pw)) / 2; to.bottom = to.top + (LONG)((LONGLONG)cw * ph / pw); }
 		hr = IDirect3DDevice9_Present(g_device, &g_picture_rect, &to, NULL, NULL);

@@ -105,20 +105,45 @@ static void ini_signal(void)
 	CloseHandle(e);
 }
 
-/* ---- the window sizes (as H2Classic Settings lists them: the common ones that fit the screen, and the screen's own) ---- */
-static int g_sizes[16][2], g_size_count;
+/* ---- (s11a) Resolution: every size the monitor has a mode for (32-bit colour, 640x480 and up), smallest first. In a
+   window it is the window's inside; in full screen the display is switched to it (gfx9.c display_set); borderless is
+   always the desktop. The desktop's own size is always in the list. ---- */
+#define SIZES_MOST 96
+static int g_sizes[SIZES_MOST][2], g_size_count;
+static void size_add(int w, int h)
+{
+	int i, k;
+	if (w < 640 || h < 480) return;
+	for (i = 0; i < g_size_count; i++) if (g_sizes[i][0] == w && g_sizes[i][1] == h) return;
+	if (g_size_count >= SIZES_MOST) return;
+	for (i = 0; i < g_size_count && (g_sizes[i][0] < w || (g_sizes[i][0] == w && g_sizes[i][1] < h)); i++) ;
+	for (k = g_size_count; k > i; k--) { g_sizes[k][0] = g_sizes[k - 1][0]; g_sizes[k][1] = g_sizes[k - 1][1]; }
+	g_sizes[i][0] = w; g_sizes[i][1] = h; g_size_count++;
+}
 static void make_sizes(void)
 {
-	static const int common[][2] = { { 1280, 720 }, { 1280, 960 }, { 1600, 900 }, { 1920, 1080 }, { 2560, 1080 }, { 2560, 1440 }, { 3440, 1440 }, { 3840, 1080 }, { 3840, 2160 }, { 5120, 1440 } };
-	int dw = GetSystemMetrics(SM_CXSCREEN), dh = GetSystemMetrics(SM_CYSCREEN), have = 0;
+	DEVMODEA dm;
+	int n;
 	g_size_count = 0;
-	for (unsigned i = 0; i < sizeof(common) / sizeof(common[0]); i++)
+	for (n = 0; ; n++)
 	{
-		if (common[i][0] > dw || common[i][1] > dh) continue;
-		g_sizes[g_size_count][0] = common[i][0]; g_sizes[g_size_count][1] = common[i][1]; g_size_count++;
-		if (common[i][0] == dw && common[i][1] == dh) have = 1;
+		memset(&dm, 0, sizeof(dm)); dm.dmSize = sizeof(dm);
+		if (!EnumDisplaySettingsA(NULL, n, &dm)) break;
+		if (dm.dmBitsPerPel >= 32) size_add((int)dm.dmPelsWidth, (int)dm.dmPelsHeight);
 	}
-	if (!have && g_size_count < 15) { g_sizes[g_size_count][0] = dw; g_sizes[g_size_count][1] = dh; g_size_count++; }
+	memset(&dm, 0, sizeof(dm)); dm.dmSize = sizeof(dm);
+	if (EnumDisplaySettingsA(NULL, ENUM_REGISTRY_SETTINGS, &dm)) size_add((int)dm.dmPelsWidth, (int)dm.dmPelsHeight);   /* (the desktop's) */
+	if (!g_size_count) size_add(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+	if (!g_size_count) { g_sizes[0][0] = 1280; g_sizes[0][1] = 720; g_size_count = 1; }
+}
+static int desktop_size(void)                       /* the list's entry for the desktop's own size */
+{
+	DEVMODEA dm;
+	int i;
+	memset(&dm, 0, sizeof(dm)); dm.dmSize = sizeof(dm);
+	if (EnumDisplaySettingsA(NULL, ENUM_REGISTRY_SETTINGS, &dm))
+		for (i = 0; i < g_size_count; i++) if (g_sizes[i][0] == (int)dm.dmPelsWidth && g_sizes[i][1] == (int)dm.dmPelsHeight) return i;
+	return g_size_count - 1;
 }
 
 /* ---- the field of view (s11a) ----
@@ -140,13 +165,13 @@ static float fov_default_degrees(void) { return 2.0f * atanf(tanf(FOV_HIGH * 0.5
 enum
 {
 	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_FOV, OPT_BARS, OPT_ZOOM, OPT_VSYNC, OPT_LIMIT, OPT_AA, OPT_ANISO, OPT_SHADOW, OPT_DRAW, OPT_LODS, OPT_STREAM, OPT_HUD, OPT_ICONS, OPT_FPS, OPT_INTRO,
-	OPT_ATTRACT, OPT_VERSION,
-	OPT_COUNT                               /* twenty-one: the variant category screen's list shows twelve rows and scrolls */
+	OPT_VERSION,
+	OPT_COUNT                               /* twenty: the variant category screen's list shows twelve rows and scrolls */
 };
 #define SCALE_MOST 20
 static const char *const k_names[OPT_COUNT] = {
-	"Display Mode", "Window Size", "Render Resolution", "Aspect Ratio", "Field of View", "Cinematic Bars", "Cutscene Zoom", "VSync", "Frame Limit", "Anti-Aliasing",
-	"Anisotropic Filtering", "Shadow Map Size", "Draw Distance", "Increased LODs", "Texture Streaming", "Hi-Res HUD", "Button Icons", "FPS Counter", "Skip Intro", "Skip Attract", "Game Version" };
+	"Display Mode", "Resolution", "Render Resolution", "Aspect Ratio", "Field of View", "Cinematic Bars", "Cutscene Zoom", "VSync", "Frame Limit", "Anti-Aliasing",
+	"Anisotropic Filtering", "Shadow Map Size", "Draw Distance", "Increased LODs", "Texture Streaming", "Hi-Res HUD", "Button Icons", "FPS Counter", "Skip Intro", "Game Version" };
 static const char *const k_icons[3] = { "auto", "xbox", "playstation" }, *const k_icons_names[3] = { "Automatic", "Xbox", "PlayStation" };
 static const char *const k_display[3] = { "fullscreen", "borderless", "windowed" }, *const k_display_names[3] = { "Full Screen", "Borderless", "Windowed" };
 static const char *const k_aspect[4] = { "4:3", "16:9", "21:9", "32:9" };
@@ -187,7 +212,20 @@ static int pick_of(const char *value, const char *const *list, int count, int ot
 }
 static int aa_now(void) { return pick_of(ini_get("anti_aliasing", "off"), k_aa, 4, 0); }   /* (dlss reads as Off) */
 
-static int h2n_pc_count(void) { return OPT_COUNT; }
+/* (s11a) the rows the lists show: every option but Resolution while the Display Mode is Borderless (that is always the
+   desktop's). A list's records hold option + 1 (g_record_map, when it is built), so a list keeps its rows as they were
+   when it was made */
+static int g_rows[OPT_COUNT], g_row_count;
+static const int *g_record_map;
+static int h2n_pc_count(void)
+{
+	int borderless;
+	ini_load();
+	borderless = pick_of(ini_get("display_mode", "borderless"), k_display, 3, 1) == 1;
+	g_row_count = 0;
+	for (int o = 0; o < OPT_COUNT; o++) if (!(o == OPT_SIZE && borderless)) g_rows[g_row_count++] = o;
+	return g_row_count;
+}
 
 /* how many values the option has */
 static int h2n_pc_value_count(int option)
@@ -207,7 +245,7 @@ static int h2n_pc_value_count(int option)
 	case OPT_FOV: return 1 + FOV_STEPS;
 	case OPT_ANISO: return 5;
 	case OPT_DRAW: return 4;
-	case OPT_BARS: case OPT_VSYNC: case OPT_LODS: case OPT_STREAM: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: return 2;
+	case OPT_BARS: case OPT_VSYNC: case OPT_LODS: case OPT_STREAM: case OPT_HUD: case OPT_FPS: case OPT_INTRO: return 2;
 	}
 	return 0;
 }
@@ -224,7 +262,7 @@ static int h2n_pc_current(int option)
 		int w = atoi(ini_get("window_width", "0")), h = atoi(ini_get("window_height", "0"));
 		make_sizes();
 		for (int i = 0; i < g_size_count; i++) if (g_sizes[i][0] == w && g_sizes[i][1] == h) return i;
-		return g_size_count - 1;
+		return desktop_size();
 	}
 	case OPT_SCALE:
 	{
@@ -258,7 +296,6 @@ static int h2n_pc_current(int option)
 	case OPT_ICONS: return pick_of(ini_get("button_icons", "auto"), k_icons, 3, 0);
 	case OPT_FPS: return atoi(ini_get("fps_counter", "0")) ? 1 : 0;
 	case OPT_INTRO: return atoi(ini_get("skip_intro", "0")) ? 1 : 0;
-	case OPT_ATTRACT: return atoi(ini_get("skip_attract", "0")) ? 1 : 0;
 	case OPT_VERSION: return !strcmp(ini_get("game_version", "1.0"), "1.5") ? 1 : 0;
 	}
 	return 0;
@@ -301,7 +338,7 @@ static void h2n_pc_value_name(int option, int value, wchar16 *out)
 		if (value == 0) snprintf(text, sizeof(text), "Default (%d)", (int)(fov_default_degrees() + 0.5f));
 		else snprintf(text, sizeof(text), "%d", FOV_LEAST + (value - 1) * FOV_STEP);
 		s = text; break;
-	case OPT_BARS: case OPT_VSYNC: case OPT_LODS: case OPT_HUD: case OPT_FPS: case OPT_INTRO: case OPT_ATTRACT: s = k_off_on[value ? 1 : 0]; break;
+	case OPT_BARS: case OPT_VSYNC: case OPT_LODS: case OPT_HUD: case OPT_FPS: case OPT_INTRO: s = k_off_on[value ? 1 : 0]; break;
 	}
 	to_wide(s, out);
 }
@@ -313,7 +350,7 @@ static void h2n_pc_description(int option, wchar16 *out)
 	switch (option)
 	{
 	case OPT_DISPLAY: s = "How the game's window covers the screen. Borderless is a window the size of the screen."; break;
-	case OPT_SIZE: s = "The window's size. Used when the Display Mode is Windowed."; break;
+	case OPT_SIZE: s = "The window's size when Windowed. In Full Screen the picture is drawn at this size and fitted to the screen with black bars."; break;
 	case OPT_SCALE: s = "The resolution the game is drawn at, then fitted to the screen. Higher is sharper and costs more."; break;
 	case OPT_LIMIT: s = "The most frames a second. 30 is the game's own pacing; above it, frames are drawn between the game's ticks. VSync caps at the display's rate."; break;
 	case OPT_SHADOW: s = "The size of the shadow maps lights cast. Larger is sharper and costs more."; break;
@@ -331,7 +368,6 @@ static void h2n_pc_description(int option, wchar16 *out)
 	case OPT_ICONS: s = "The buttons shown in the game's text. Automatic shows PlayStation buttons while a PlayStation controller is connected."; break;
 	case OPT_FPS: s = "The frames a second, in the top left corner."; break;
 	case OPT_INTRO: s = "Starts at the menu without the intro video. Taken the next time the game starts."; break;
-	case OPT_ATTRACT: s = "No attract video at the menu. Taken the next time the game starts."; break;
 	case OPT_VERSION: s = "The game's version: 1.0 or the 1.5 title update. Taken the next time the game starts."; break;
 	}
 	to_wide(s, out);
@@ -374,7 +410,6 @@ static void h2n_pc_choose(int option, int value)
 	case OPT_ICONS: ini_set("button_icons", k_icons[value]); break;
 	case OPT_FPS: ini_set("fps_counter", value ? "1" : "0"); break;
 	case OPT_INTRO: ini_set("skip_intro", value ? "1" : "0"); break;
-	case OPT_ATTRACT: ini_set("skip_attract", value ? "1" : "0"); break;
 	case OPT_VERSION: ini_set("game_version", k_version[value]); break;
 	}
 	h2n_log("PC Options: %s set to value %d\n", k_names[option], value);
@@ -474,7 +509,7 @@ static void build_records(void *list, const char *name, long count, long handler
 	for (long i = 0; i < AT(pool, POOL_COUNT, long); i++)
 	{
 		long datum = g_pool_allocate(pool);
-		AT(AT(pool, POOL_RECORDS, char *), (datum & 0xffff) * 8 + 4, long) = i + 1;
+		AT(AT(pool, POOL_RECORDS, char *), (datum & 0xffff) * 8 + 4, long) = g_record_map ? g_record_map[i] + 1 : i + 1;
 	}
 	AT(list, handler + HANDLER_METHOD, void *) = method;
 	g_delegate_register((char *)list + LIST_HANDLERS, (char *)list + handler);
@@ -581,7 +616,7 @@ static void ingame_records(void *list, const char *name, long count, long handle
 	{
 		long datum = g_pool_allocate(pool);
 		if (i == 0) first = datum;
-		AT(AT(pool, POOL_RECORDS, char *), (datum & 0xffff) * 8 + 4, long) = i + 1;
+		AT(AT(pool, POOL_RECORDS, char *), (datum & 0xffff) * 8 + 4, long) = g_record_map ? g_record_map[i] + 1 : i + 1;
 	}
 	AT(list, LIST_POOL, void *) = pool;
 	AT(list, handler + HANDLER_METHOD, void *) = method;
@@ -591,7 +626,7 @@ static void ingame_values_records(void *list);
 static void *PC_STDCALL pc_load_ingame_list(void *parameters)
 {
 	void *screen = g_load_mpcs(parameters);
-	if (screen) ingame_records((char *)screen + SCREEN_LIST, INGAME_LIST_POOL, h2n_pc_count(), MPCS_HANDLER, (void *)pc_ingame_list_handle_item_fwd);
+	if (screen) { int n = h2n_pc_count(); g_record_map = g_rows; ingame_records((char *)screen + SCREEN_LIST, INGAME_LIST_POOL, n, MPCS_HANDLER, (void *)pc_ingame_list_handle_item_fwd); g_record_map = NULL; }
 	return screen;
 }
 static void PC_THISCALL pc_ingame_settings_handle_item(void *list, void **controller, long *item);
@@ -748,7 +783,7 @@ static void PC_THISCALL pc_category_handle_item(void *list, void **controller, l
 static void PC_THISCALL pc_category_v17(void *list)
 {
 	if (AT(list, CATEGORY_ID, long) != PC_CATEGORY) { g_old_category_v17(list); return; }
-	build_records(list, "pc options list", h2n_pc_count(), CATEGORY_HANDLER, (void *)pc_category_handle_item);
+	{ int n = h2n_pc_count(); g_record_map = g_rows; build_records(list, "pc options list", n, CATEGORY_HANDLER, (void *)pc_category_handle_item); g_record_map = NULL; }
 }
 static void PC_THISCALL pc_category_v20(void *list, void *item, long index)
 {
@@ -1134,7 +1169,6 @@ void h2n_pc_first_settings(void)
 	ini_set("fps_counter", "0");
 	ini_set("anti_aliasing", "off");
 	ini_set("skip_intro", "0");
-	ini_set("skip_attract", "0");
 	ini_set("game_version", "1.0");
 	ini_set("network", "retail");
 	ini_set("network_peer", "127.0.0.1:9368");
