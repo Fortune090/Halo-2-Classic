@@ -1005,9 +1005,14 @@ static int menu_sq(float *cx, float *x0, float *x1)
 	if (!widefix_on() || !*(BYTE *)H2N_VA(0x485AC2, 0x4922e2)) return 0;
 	int l = *(short *)H2N_VA(0x48564A, 0x491e6a), r = *(short *)H2N_VA(0x48564E, 0x491e6e);
 	if (r - l < 64) return 0;
-	*x0 = (float)l; *x1 = (float)r; *cx = 0.5f * (float)(l + r);
+	/* the windows draw in the view's own pixels (0x35b90 maps 0 .. r - l onto the view, the viewport at l places it), so
+	   the edges and the middle are given in those; only the renderer's pivot (squeeze_now) is on the screen, l further
+	   right. Player 1 and a top/bottom split have l = 0; player 2 side by side has l = 320, and its pause menu's
+	   darkening (0 .. 320) did not reach x1 = 640, so it was narrowed with the window (the user's screenshot). */
+	*x0 = 0.0f; *x1 = (float)(r - l); *cx = 0.5f * (float)(r - l);
 	return 1;
 }
+static float menu_left() { return (float)*(short *)H2N_VA(0x48564A, 0x491e6a); }   /* the view's left on the screen */
 static void squeeze_now()
 {
 	float cx, x0, x1;
@@ -1017,6 +1022,7 @@ static void squeeze_now()
 	else if (g_trk_on) cx = (float)*(short *)H2N_VA(0x4B9DDA, 0x4c65fa);
 	else if (g_txt_on) cx = g_txt_cx;
 	else if (!(g_ui_depth > 0 && g_ui_scope > 0 && !g_ui_pause && menu_sq(&cx, &x0, &x1))) { gx_squeeze(NULL, 0.0f, 1.0f); return; }
+	else cx += menu_left();                          /* the view's middle, on the screen */
 	describe_surface(g_d3d.back[0], &back);
 	/* 1 / the widescreen factor the projection (0x2fb70) uses: 4/3, 16/9 at 21:9 (s9y), 8/3 at 32:9. A prompt's
 	   g_txt_k is that same factor, so its letters match the HUD. */
@@ -1048,7 +1054,16 @@ extern "C" void __cdecl h2n_hud_tracker(int on)   /* around the tracker's quad *
 }
 /* gfx9.c: H2N_HUDHIRES enlarges the sheets bound while one of these is drawing. g_hud_in covers an element's whole
  * drawer, including at 4:3, where g_hud_on stays off. */
-extern "C" int __cdecl h2n_hud_drawing(void) { return g_hud_in || g_trk_draw || g_pic_draw; }
+/* The loading screen (0x289e0) too: while its state's active byte (+1) is set and its settings tag is loaded, it is
+ * all the frame draws (0x2bcd0 skips the world), and every picture of it is a 2D sheet - the logo, the tickers, the
+ * spinners, the background. Named, not addressed: both game versions' links resolve them (as pcopts.c's). */
+extern "C++" {                                 /* (this part of the file is inside extern "C") */
+struct s_filter_storage;
+extern s_filter_storage g_filter_storage;      /* ?g_filter_storage@@3Us_filter_storage@@A = 0x4670cc in 1.0 */
+extern unsigned char *g_485a80;                /* ?g_485a80@@3PAEA: the loading screen's settings */
+}
+static int loading_screen_up() { return ((const unsigned char *)&g_filter_storage)[1] && g_485a80; }
+extern "C" int __cdecl h2n_hud_drawing(void) { return g_hud_in || g_trk_draw || g_pic_draw || loading_screen_up(); }
 /* (s10f) Text the HUD fix never reached, narrowed as Spooky Ghost does it (the mod's mod_text_sq: v2.0.5, v2.0.17 - the
  * pick-up prompt and the HUD's other messages, v2.0.38 - the chapter titles):
  * - the HUD's messages (function_24cf66, compiled from src/unknown_24c7c1.cpp): the pick-up and vehicle prompt, the
@@ -1169,6 +1184,7 @@ extern "C" int __cdecl h2n_ui_squeeze(float *cx, float *x0, float *x1) { return 
  * the game's vertices back. Here the narrowing itself is the renderer's (the vertices it is given are the game's, or cut,
  * or moved by whole repeats); the extensions are given in screen coordinates and drawn with the narrowing paused. */
 #define UI_EDGE 4.0f
+static int uidiag() { static int on = -1; if (on < 0) on = h2n_env_int("H2N_UIDIAG", 0); return on; }
 static float g_mps[16][4]; static int g_mps_n, g_mps_at;   /* left-edge pictures seen: top, bottom, width, left */
 static int mp_near(float a, float b) { return a - b < 0.01f && b - a < 0.01f; }
 static int mp_still(float lo, float hi, float ylo, float yhi)
@@ -1248,6 +1264,20 @@ extern "C" void __cdecl h2n_menu_pic_begin(float *v)
 	lo = hi = g_mp.x[0];
 	for (i = 1; i < 4; i++) { if (g_mp.x[i] < lo) lo = g_mp.x[i]; if (g_mp.x[i] > hi) hi = g_mp.x[i]; }
 	g_mp.v = v;
+	if (uidiag() && x1 < 600.0f)
+	{	/* (split-screen diagnosis: split views only) each menu picture once per view and row: its place, texture u, wrap */
+		static float seen[512][3]; static int nseen;
+		float ylo = v[1], yhi = v[1], l = menu_left();
+		for (i = 1; i < 4; i++) { if (v[i * 5 + 1] < ylo) ylo = v[i * 5 + 1]; if (v[i * 5 + 1] > yhi) yhi = v[i * 5 + 1]; }
+		float key = (float)(int)(lo / 64.0f);           /* a moving piece of a scrolling bar: once per 64 pixels */
+		for (i = 0; i < nseen; i++) if (seen[i][0] == l && seen[i][1] == ylo * 1024.0f + yhi && seen[i][2] == key) break;
+		if (i == nseen && nseen < 512)
+		{
+			seen[nseen][0] = l; seen[nseen][1] = ylo * 1024.0f + yhi; seen[nseen][2] = key; nseen++;
+			h2n_log("       uidiag pic: view left %.0f width %.0f | x %.1f..%.1f y %.1f..%.1f | u %.3f %.3f %.3f %.3f | wrap %d %.1f..%.1f\n",
+				l, x1, lo, hi, ylo, yhi, v[2], v[7], v[12], v[17], g_wrap_on, g_wrap_x0, g_wrap_x1);
+		}
+	}
 	if (g_wrap_on && (g_wrap_x0 <= x0 + UI_EDGE || g_wrap_x1 >= x1 - 0.5f))
 	{
 		float step = (g_wrap_x1 - g_wrap_x0) * k, a = cx + (lo - cx) * k, b = cx + (hi - cx) * k, f;
@@ -1263,6 +1293,16 @@ extern "C" void __cdecl h2n_menu_pic_begin(float *v)
 	else if (lo <= x0 + UI_EDGE)
 	{
 		int r = mp_edge_bar(lo, hi, cx, x0, x1, k);
+		/* a half of a side-by-side split (320 wide): the game places each player's windows in it differently (player 2's
+		   40 pixels further left, so the box's own 256-wide pieces start at or past its left edge) and nothing there is a
+		   bar across the screen - extended, those pieces showed as light streaks out to the edge (the user's screenshot).
+		   They are narrowed with the window, as player 1's are; the darkening (r = 0) stays whole. */
+		if (r == 1 && x1 < 600.0f) r = 2;
+		if (uidiag() && x1 < 600.0f)
+		{	static float eseen[256][3]; static int neseen; int e;
+			for (e = 0; e < neseen; e++) if (eseen[e][0] == menu_left() && eseen[e][1] == v[1] && eseen[e][2] == (float)r) break;
+			if (e == neseen && neseen < 256) { eseen[e][0] = menu_left(); eseen[e][1] = v[1]; eseen[e][2] = (float)r; neseen++; } else e = -1;
+			if (e >= 0) h2n_log("       uidiag edge bar %d: view left %.0f x %.1f..%.1f y %.1f -> extension %.1f..%.1f%s\n", r, menu_left(), lo, hi, v[1], g_mp.ex[0][0], g_mp.ex[0][1], g_mp.ext & 2 ? " +right" : ""); }
 		if (!r) { g_mp.v = NULL; squeeze_now(); g_pic_draw = 1; return; }                 /* the game's whole width: no scope */
 		g_mp.edge = r == 1;
 		if (!g_mp.edge) g_mp.ext = 0;
