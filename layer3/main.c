@@ -307,6 +307,42 @@ extern char g_main_menu_screen_shown[] __asm__("?v19@c_main_menu_screen@@UAEXXZ"
 extern char g_main_menu_list_delete[] __asm__("??_Gc_main_menu_list@@UAEPAXI@Z");
 extern char g_main_menu_screen_delete[] __asm__("??_Gc_main_menu_screen@@UAEPAXI@Z");
 static long __attribute__((fastcall)) main_menu_item_count(void *list) { (void)list; return 6; }
+/* (s11a) the six items inside the menu's borders: retail's layout is for five, so EXIT sat on the lower border. Each
+ * frame an item's widget asks the list for its text (c_class_14750b::v3 -> the list's v20); after it, the item and
+ * every widget in it (their bounds are the screen's own, set from the item's place, function_2bacbc) are moved to
+ * where they belong: the items 10% closer together and the first a little more than a quarter of a step higher. The
+ * list's own bounds (from the layout, function_24bc12: start and end) give the step; what was moved is remembered by
+ * the first child's top, so a fresh layout is moved again and a moved one is left as it is. */
+typedef void (__attribute__((thiscall)) *main_menu_text_proc)(void *list, void *item, long skin);
+static main_menu_text_proc g_main_menu_text_old;
+#define MENU_W(w, off) (*(unsigned char **)((w) + (off)))      /* +0x14 the first child, +0x18 the next sibling, +0x1c the previous */
+#define MENU_BOUNDS(w) ((short *)((w) + 0x20))                 /* top, left, bottom, right */
+static void main_menu_shift(unsigned char *w, short d)
+{
+	MENU_BOUNDS(w)[0] += d; MENU_BOUNDS(w)[2] += d;
+	for (unsigned char *c = MENU_W(w, 0x14); c; c = MENU_W(c, 0x18)) main_menu_shift(c, d);
+}
+static void __attribute__((thiscall)) main_menu_text(void *list_, void *item_, long skin)
+{
+	static struct { unsigned char *item; short expect, applied; } done[8];
+	unsigned char *list = (unsigned char *)list_, *item = (unsigned char *)item_, *first, *c;
+	int n = 0, i = 0, k;
+	double step;
+	short want;
+	g_main_menu_text_old(list_, item_, skin);
+	if (!list || !item || !(first = MENU_W(item, 0x14))) return;
+	for (c = MENU_W(list, 0x14); c; c = MENU_W(c, 0x18)) n++;
+	for (c = MENU_W(item, 0x1c); c; c = MENU_W(c, 0x1c)) i++;
+	if (n < 6 || i >= 8) return;
+	step = (double)(MENU_BOUNDS(list)[0] - MENU_BOUNDS(list)[2]) / n;      /* an item's step down the list (its sign: the screen's y) */
+	if (step > -4.0 && step < 4.0) return;
+	want = (short)(-(step > 0 ? 1 : -1) * (0.275 * (step < 0 ? -step : step) + i * (step < 0 ? -step : step) * 0.10) + (step > 0 ? -0.5 : 0.5));
+	for (k = 0; k < 8 && done[k].item != item && done[k].item; k++) {}
+	if (k == 8) k = i;
+	if (done[k].item != item || MENU_BOUNDS(first)[0] != done[k].expect) { done[k].item = item; done[k].applied = 0; }
+	if (want != done[k].applied) main_menu_shift(item, (short)(want - done[k].applied));
+	done[k].applied = want; done[k].expect = MENU_BOUNDS(first)[0];
+}
 static void main_menu_six(void)
 {
 	DWORD *list_table = (DWORD *)H2N_VA(0x458a70, 0x464c90), *screen_table = (DWORD *)H2N_VA(0x453828, 0x45f4f8);
@@ -316,6 +352,8 @@ static void main_menu_six(void)
 		return;
 	}
 	list_table[19] = (DWORD)(ULONG_PTR)main_menu_item_count;
+	g_main_menu_text_old = (main_menu_text_proc)(ULONG_PTR)list_table[20];
+	list_table[20] = (DWORD)(ULONG_PTR)main_menu_text;                     /* (s11a) the six items inside the borders */
 	list_table[0] = (DWORD)(ULONG_PTR)g_main_menu_list_delete;
 	screen_table[0] = (DWORD)(ULONG_PTR)g_main_menu_screen_delete;
 	h2n_log("main menu: six items, the sixth EXIT (closes the program)\n");
