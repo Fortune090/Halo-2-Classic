@@ -2162,7 +2162,9 @@ static int texture_create(texture_entry *e, const gx_texture *t, unsigned levels
 	gx_texture sized;
 	HRESULT hr;
 	static int staging_test = -1;
-	unsigned gpu_levels = scale > 1 ? 1u : levels;
+	/* an enlarged sheet: the levels its caller asks for (HUD_MIPS = a chain down to the game's size, filled by
+	   hud_store; 1 for meters) */
+	unsigned gpu_levels = scale > 1 ? (levels ? levels : 1u) : levels;
 
 	if (staging_test < 0) staging_test = h2n_env_int("H2N_GFXSTAGING", 0);
 	format = scale == 1 && format_compressed(t->format) != D3DFMT_UNKNOWN && !((t->width | t->height) & 3)
@@ -2267,15 +2269,62 @@ static int hud_rgba(const gx_texture *t, unsigned *dest)
 		return 0;
 	return 1;
 }
+/* one mip level from the one above (BGRA, 2x2 box). A sheet with data in its channels (real colour under zero
+   alpha, as hud_enlarge tests) averages every channel plainly; art averages colour weighted by alpha, so the black
+   stored under empty texels does not darken the edges. */
+static void hud_mip_down(const unsigned char *src, unsigned width, unsigned height, unsigned char *dst, int packed)
+{
+	unsigned x, y, w2 = width / 2, h2 = height / 2, c;
+	for (y = 0; y < h2; y++)
+		for (x = 0; x < w2; x++)
+		{
+			const unsigned char *p[4];
+			unsigned char *o = dst + ((size_t)y * w2 + x) * 4;
+			unsigned a = 0, k;
+			p[0] = src + ((size_t)(2 * y) * width + 2 * x) * 4; p[1] = p[0] + 4;
+			p[2] = p[0] + (size_t)width * 4;                 p[3] = p[2] + 4;
+			for (k = 0; k < 4; k++) a += p[k][3];
+			o[3] = (unsigned char)((a + 2) / 4);
+			for (c = 0; c < 3; c++)
+			{
+				unsigned v = 0;
+				if (packed || !a) { for (k = 0; k < 4; k++) v += p[k][c]; o[c] = packed ? (unsigned char)((v + 2) / 4) : 0; }
+				else { for (k = 0; k < 4; k++) v += p[k][c] * p[k][3]; o[c] = (unsigned char)((v + a / 2) / a); }
+			}
+		}
+}
 static int hud_store(texture_entry *e, const unsigned char *pixels, unsigned width, unsigned height)
 {
 	IDirect3DBaseTexture9 *into = e->staging ? e->staging : e->texture;
 	D3DLOCKED_RECT lock;
-	unsigned y, row_bytes = width * 4;
-	if (FAILED(IDirect3DTexture9_LockRect((IDirect3DTexture9 *)into, 0, &lock, NULL, 0))) return 0;
-	for (y = 0; y < height; y++)
-		memcpy((unsigned char *)lock.pBits + (size_t)y * (unsigned)lock.Pitch, pixels + (size_t)y * row_bytes, row_bytes);
-	IDirect3DTexture9_UnlockRect((IDirect3DTexture9 *)into, 0);
+	unsigned y, row_bytes = width * 4, level, levels = IDirect3DBaseTexture9_GetLevelCount(into), i, hidden = 0;
+	unsigned char *cur = NULL, *next;
+	const unsigned char *from = pixels;
+	int packed = 0;
+	for (level = 0; level < levels; level++)
+	{
+		if (level)
+		{
+			if ((width | height) & 1 || width < 2 || height < 2) break;
+			if (level == 1)            /* the test is made once, on the full-size sheet */
+			{
+				for (i = 0; i < width * height; i++)
+					if (!pixels[i * 4 + 3] && (pixels[i * 4] | pixels[i * 4 + 1] | pixels[i * 4 + 2])) hidden++;
+				packed = hidden * 50u >= width * height;
+			}
+			next = (unsigned char *)malloc((size_t)(width / 2) * (height / 2) * 4);
+			if (!next) break;
+			hud_mip_down(from, width, height, next, packed);
+			free(cur);
+			from = cur = next;
+			width /= 2; height /= 2; row_bytes = width * 4;
+		}
+		if (FAILED(IDirect3DTexture9_LockRect((IDirect3DTexture9 *)into, level, &lock, NULL, 0))) { free(cur); return level > 0; }
+		for (y = 0; y < height; y++)
+			memcpy((unsigned char *)lock.pBits + (size_t)y * (unsigned)lock.Pitch, from + (size_t)y * row_bytes, row_bytes);
+		IDirect3DTexture9_UnlockRect((IDirect3DTexture9 *)into, level);
+	}
+	free(cur);
 	if (e->staging) IDirect3DDevice9_UpdateTexture(g_device, e->staging, e->texture);
 	return 1;
 }
@@ -2425,7 +2474,7 @@ static IDirect3DBaseTexture9 *hires_cache_get(const gx_texture *t, unsigned cont
 }
 static void hires_cache_put(const texture_entry *e, const gx_texture *t)
 {
-	unsigned i, bytes = t->width * t->height * 16 * 4, slot = HIRES_CACHE;
+	unsigned i, bytes = t->width * t->height * 16 * 4 * 4 / 3, slot = HIRES_CACHE;   /* 4x level + its 2x, 1x mips */
 	if (!e->texture || !e->hires || bytes > HIRES_CACHE_BYTES / 4 || text_is_font_page(t)) return;
 	for (i = 0; i < HIRES_CACHE; i++)              /* the same pixels again: replace */
 		if (g_hc[i].texture && g_hc[i].content == e->content && g_hc[i].format == t->format && g_hc[i].width == t->width && g_hc[i].height == t->height)
@@ -2448,6 +2497,15 @@ static void hires_cache_put(const texture_entry *e, const gx_texture *t)
 	g_hc[slot].used_frame = g_frame; g_hc[slot].bytes = bytes; g_hc[slot].texture = e->texture;
 	IDirect3DBaseTexture9_AddRef(e->texture);
 	g_hc_bytes += bytes;
+}
+/* An enlarged (4x) sheet gets its own mip chain down to the game's size (4x, 2x, 1x): it is usually drawn smaller
+   than 4x, and one level read bilinearly would skip texels - thin edges stepping and shimmering (the motion sensor's
+   ring). Not a meter: its colour is a fill-order ramp the shader compares with the ammo / charge level, and averaging
+   it into smaller levels mixes neighbouring bullets' values, so the edges of empty bullets light up. */
+#define HUD_MIPS 3u
+static int hud_is_meter(const hud_override *o)
+{
+	return o && o->path && (strstr(o->path, "\\meters\\") || strstr(o->path, "score_meter"));
 }
 static int hud_upgrade(texture_entry *e, const gx_texture *t)
 {
@@ -2481,7 +2539,7 @@ static int hud_upgrade(texture_entry *e, const gx_texture *t)
 	}
 	e->texture = NULL;
 	e->staging = NULL;
-	if (!texture_create(e, t, levels, 4) || !hud_store(e, big, t->width * 4, t->height * 4))
+	if (!texture_create(e, t, redrawn && hud_is_meter(ov) ? 1u : HUD_MIPS, 4) || !hud_store(e, big, t->width * 4, t->height * 4))
 	{
 		texture_drop(&e->texture, &e->staging);
 		e->texture = kept;
@@ -3089,7 +3147,7 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 	free(page);
 	kept = e->texture; kept_staging = e->staging;
 	e->texture = NULL; e->staging = NULL;
-	if (!texture_create(e, t, levels, 4) || !hud_store(e, big, w4, h4))
+	if (!texture_create(e, t, HUD_MIPS, 4) || !hud_store(e, big, w4, h4))
 	{
 		texture_drop(&e->texture, &e->staging);
 		e->texture = kept; e->staging = kept_staging;      /* keep what was there (the 1x page) */
@@ -4219,7 +4277,8 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 		{
 			ss_sampler(i, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
 			ss_sampler(i, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-			ss_sampler(i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+			/* trilinear over its 4x/2x/1x chain (texture_create): drawn smaller than 4x it no longer skips texels */
+			ss_sampler(i, D3DSAMP_MIPFILTER, IDirect3DBaseTexture9_GetLevelCount(textures[i]) > 1 ? D3DTEXF_LINEAR : D3DTEXF_NONE);
 		}
 		else
 		{
