@@ -494,6 +494,23 @@ static void perf_frame_end(void)
 			}
 		total = (double)(g_pf_at[PF_END] - g_pf_at[PF_START]) * f;
 		g_pf_frame_sum += total; if (total > g_pf_frame_max) g_pf_frame_max = total;
+		{
+			/* (hitch) this frame's parts, for gfx9.c's line about a long frame (H2N_HITCH) */
+			extern void __cdecl h2n_gfx_hitch(double total, const char *parts);
+			static const char *names[] = { "before update", "ticks", "frame update", "cameras", "draw", "game's wait", "after it",
+				"our copy + limiter", "Present", "to refresh", "refresh wait" };
+			char parts[400];
+			int n = 0;
+			parts[0] = 0;
+			if (total >= 15.0)
+				for (i = 0; i < sizeof(seg) / sizeof(seg[0]) && n < (int)sizeof(parts) - 40; i++)
+					if ((g_pf_seen >> seg[i][0] & 1u) && (g_pf_seen >> seg[i][1] & 1u) && g_pf_at[seg[i][1]] >= g_pf_at[seg[i][0]])
+					{
+						double ms = (double)(g_pf_at[seg[i][1]] - g_pf_at[seg[i][0]]) * f;
+						if (ms >= 0.5) n += snprintf(parts + n, sizeof(parts) - n, "%s%s %.1f", n ? ", " : "", names[i], ms);
+					}
+			h2n_gfx_hitch(total, total >= 15.0 ? parts : NULL);
+		}
 		g_pf_frames++;
 		if (d >= 1) g_pf_refresh[d >= 5 ? 4 : d - 1]++;
 	}

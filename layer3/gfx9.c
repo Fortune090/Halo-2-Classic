@@ -1082,6 +1082,9 @@ enum { VR_POSITION = 12, VR_OUTPUT = 13, VR_MAC = 27, VR_ILU = 28, VR_SCRATCH = 
 	VC_HELPERS = 5 };
 typedef struct vertex_shader { unsigned hash, length, inputs, told; unsigned key[136][4]; IDirect3DVertexShader9 *shader; IDirect3DVertexDeclaration9 *declaration; unsigned slot[16], stride; struct vertex_shader *next; } vertex_shader;
 static vertex_shader *g_vertex_shaders[256];
+static void shader_record(char kind, const void *key, unsigned bytes);   /* (shader warm-up, below pixel_shader_for) */
+static double hx_now(void);
+static double g_shader_create_ms;          /* time in Direct3D 9's CreateVertexShader / CreatePixelShader */
 
 static unsigned field(const unsigned *w, int word, int shift, int bits) { return (w[word] >> shift) & ((1u << bits) - 1); }
 static unsigned d3d_mask(unsigned m) { return ((m & 8) >> 3) | ((m & 4) >> 1) | ((m & 2) << 1) | ((m & 1) << 3); }
@@ -1328,7 +1331,8 @@ static vertex_shader *vertex_shader_for(const unsigned (*program)[4], unsigned s
 	put(&c, 0x0000ffff);
 
 	g_shader_problems += check_shader(c.t, c.n, "the shader for vertex program", hash);
-	hr = IDirect3DDevice9_CreateVertexShader(g_device, (const DWORD *)c.t, &v->shader);
+	{ double t0 = hx_now(); hr = IDirect3DDevice9_CreateVertexShader(g_device, (const DWORD *)c.t, &v->shader); g_shader_create_ms += hx_now() - t0; }
+	if (SUCCEEDED(hr)) shader_record('V', program[start], length * 16);
 	g_shaders_made++; if (FAILED(hr)) g_shaders_refused++;
 	if (dump_wanted(hash)) { dump_words("the console's program", (const unsigned *)program[start], length * 4); dump_words("the shader made from it", c.t, c.n); }
 	if (FAILED(hr))
@@ -1785,7 +1789,8 @@ static pixel_shader *pixel_shader_for(const pixel_key *k)
 	}
 	put(&c, 0x0000ffff);
 	g_shader_problems += check_shader(c.t, c.n, "the shader for combiner setting", hash);
-	hr = IDirect3DDevice9_CreatePixelShader(g_device, (const DWORD *)c.t, &p->shader);
+	{ double t0 = hx_now(); hr = IDirect3DDevice9_CreatePixelShader(g_device, (const DWORD *)c.t, &p->shader); g_shader_create_ms += hx_now() - t0; }
+	if (SUCCEEDED(hr)) shader_record('P', k, sizeof(*k));
 	g_shaders_made++; if (FAILED(hr)) g_shaders_refused++;
 	if (dump_wanted(hash)) { dump_words("the console's combiner setting", (const unsigned *)k, sizeof(*k) / 4); dump_words("the shader made from it", c.t, c.n); }
 	if (FAILED(hr) && k->depth)
@@ -1812,6 +1817,156 @@ static pixel_shader *pixel_shader_for(const pixel_key *k)
 	else if (g_trace) h2n_log("       combiner setting %08x: %u stages, texture modes %05x, final %08x %08x -> %u words of shader\n", hash, count, k->texture_modes, k->final_abcd, k->final_efg, c.n);
 	free(c.t);
 	return p;
+}
+
+/* ================================================================ shader warm-up ==== */
+/* Making a shader costs a few milliseconds (our translation, then Direct3D 9 and the driver), and a map start or a new
+ * effect wants dozens at once: 20-150 ms hitches. Every shader's key (a vertex program's words, a combiner setting) is
+ * written to .\h2classic\shaders.bin as it is first made; at the next start the keys are read back and their shaders
+ * made ahead of need, a few milliseconds a frame from the first frames on (H2N_SHADERWARM_MS, default 4), so the game
+ * finds them made. A shader wanted before the warm-up reaches it is made then, as before. A shader is the same pure
+ * function of its key, so the file holds no shader code and stays valid across builds (it is started again when the
+ * key's layout changes). H2N_SHADERCACHE=0 = neither read nor written. */
+#define SHADER_FILE ".\\h2classic\\shaders.bin"
+typedef struct shader_file_head { char magic[8]; unsigned version, pixel_key_bytes, program_rows; } shader_file_head;
+static FILE *g_sc_file;                       /* appended to as shaders are made */
+static unsigned char *g_sc_data;              /* the records read at start, replayed by shader_warm_step */
+static unsigned g_sc_size, g_sc_at, g_sc_records, g_sc_made, g_sc_frames;
+static unsigned *g_sc_set, g_sc_set_mask, g_sc_set_count;   /* keys already in the file (hashes; 0 = empty) */
+static int g_sc_state;                        /* 0 not opened, 1 open, -1 off */
+static int g_sc_warming;
+static double g_sc_ms, g_sc_create0;
+static unsigned shader_key_hash(char kind, const void *key, unsigned bytes)
+{
+	unsigned h = hash_words(key, bytes, 2166136261u ^ (unsigned)(unsigned char)kind);
+	return h ? h : 1;
+}
+static int shader_set_add(unsigned h)          /* 1 = added, 0 = there already */
+{
+	unsigned i;
+	if (!g_sc_set || g_sc_set_count * 2 >= g_sc_set_mask)
+	{
+		unsigned old_mask = g_sc_set_mask, *old = g_sc_set, j, mask = old ? old_mask * 2 + 1 : 4095;
+		unsigned *set = (unsigned *)calloc((size_t)mask + 1, sizeof(unsigned));
+		if (!set) return 1;
+		g_sc_set = set; g_sc_set_mask = mask; g_sc_set_count = 0;
+		if (old) { for (j = 0; j <= old_mask; j++) if (old[j]) shader_set_add(old[j]); free(old); }
+	}
+	for (i = h & g_sc_set_mask; g_sc_set[i]; i = (i + 1) & g_sc_set_mask) if (g_sc_set[i] == h) return 0;
+	g_sc_set[i] = h; g_sc_set_count++;
+	return 1;
+}
+static void shader_cache_open(void)
+{
+	shader_file_head want, head;
+	FILE *f;
+	long n;
+	int fresh = 1;
+	if (g_sc_state) return;
+	g_sc_state = -1;
+	if (!h2n_env_int("H2N_SHADERCACHE", 1)) { note("shader warm-up: off (H2N_SHADERCACHE=0)"); return; }
+	memset(&want, 0, sizeof(want));
+	memcpy(want.magic, "H2SHADER", 8); want.version = 1; want.pixel_key_bytes = sizeof(pixel_key); want.program_rows = 136;
+	if ((f = h2n_real_fopen(SHADER_FILE, "rb")) != NULL)
+	{
+		fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+		if (n >= (long)sizeof(head) && n < 64L * 1024 * 1024 && fread(&head, sizeof(head), 1, f) == 1 && !memcmp(&head, &want, sizeof(want)))
+		{
+			unsigned size = (unsigned)(n - (long)sizeof(head)), at = 0;
+			g_sc_data = (unsigned char *)malloc(size ? size : 1);
+			if (g_sc_data && fread(g_sc_data, 1, size, f) == size)
+			{
+				/* the whole records (a run cut short may leave half of one at the end: dropped, and the file cut there) */
+				while (at + 8 <= size)
+				{
+					unsigned kind, bytes;
+					memcpy(&kind, g_sc_data + at, 4); memcpy(&bytes, g_sc_data + at + 4, 4);
+					if (!((kind == 'V' && bytes && bytes % 16 == 0 && bytes <= 136 * 16) || (kind == 'P' && bytes == sizeof(pixel_key))) || at + 8 + bytes > size) break;
+					shader_set_add(shader_key_hash((char)kind, g_sc_data + at + 8, bytes));
+					g_sc_records++;
+					at += 8 + bytes;
+				}
+				g_sc_size = at;
+				fresh = 0;
+			}
+			else { free(g_sc_data); g_sc_data = NULL; }
+		}
+		fclose(f);
+	}
+	if (fresh)
+	{
+		if ((f = h2n_real_fopen(SHADER_FILE, "wb")) != NULL) { fwrite(&want, sizeof(want), 1, f); fclose(f); }
+		note("shader warm-up: no usable %s - shaders are written to it as they are made, and made ahead at the next start", SHADER_FILE);
+	}
+	else
+	{
+		/* rewrite only if a half record was dropped; otherwise just append */
+		if ((f = h2n_real_fopen(SHADER_FILE, "rb+")) != NULL)
+		{
+			fseek(f, 0, SEEK_END);
+			if (ftell(f) != (long)(sizeof(want) + g_sc_size))
+			{
+				fclose(f);
+				if ((f = h2n_real_fopen(SHADER_FILE, "wb")) != NULL) { fwrite(&want, sizeof(want), 1, f); fwrite(g_sc_data, 1, g_sc_size, f); }
+			}
+			if (f) fclose(f);
+		}
+		note("shader warm-up: %u shaders known from %s - made ahead over the first frames", g_sc_records, SHADER_FILE);
+	}
+	g_sc_file = h2n_real_fopen(SHADER_FILE, "ab");
+	g_sc_state = 1;
+}
+static void shader_record(char kind, const void *key, unsigned bytes)
+{
+	unsigned k = (unsigned)(unsigned char)kind;
+	if (g_sc_warming) return;
+	if (!g_sc_state) shader_cache_open();
+	if (g_sc_state != 1 || !g_sc_file) return;
+	if (!shader_set_add(shader_key_hash(kind, key, bytes))) return;
+	if (g_sc_set_count > 50000) return;           /* (a runaway: stop growing the file) */
+	fwrite(&k, 4, 1, g_sc_file); fwrite(&bytes, 4, 1, g_sc_file); fwrite(key, 1, bytes, g_sc_file);
+	fflush(g_sc_file);
+}
+/* once a frame (gx_present): make the next shaders from the file, for up to H2N_SHADERWARM_MS */
+static void shader_warm_step(void)
+{
+	static int budget = -1;
+	double t0;
+	if (!g_sc_state) shader_cache_open();
+	if (!g_sc_data || g_sc_at >= g_sc_size || !g_device) return;
+	if (budget < 0) { budget = h2n_env_int("H2N_SHADERWARM_MS", 4); if (budget < 1) budget = 1; g_sc_create0 = g_shader_create_ms; }
+	t0 = hx_now();
+	g_sc_warming = 1;
+	while (g_sc_at < g_sc_size && hx_now() - t0 < (double)budget)
+	{
+		unsigned kind, bytes;
+		const unsigned char *key;
+		memcpy(&kind, g_sc_data + g_sc_at, 4); memcpy(&bytes, g_sc_data + g_sc_at + 4, 4);
+		key = g_sc_data + g_sc_at + 8;
+		g_sc_at += 8 + bytes;
+		if (kind == 'V')
+		{
+			static unsigned program[136][4];
+			memset(program, 0, sizeof(program));
+			memcpy(program, key, bytes);
+			vertex_shader_for((const unsigned (*)[4])program, 0);
+		}
+		else
+		{
+			pixel_key k;
+			memcpy(&k, key, sizeof(k));
+			pixel_shader_for(&k);
+		}
+		g_sc_made++;
+	}
+	g_sc_warming = 0;
+	g_sc_ms += hx_now() - t0;
+	g_sc_frames++;
+	if (g_sc_at >= g_sc_size)
+	{
+		note("shader warm-up: %u shaders made ahead in %.0f ms over %u frames (Direct3D 9's part %.0f ms)", g_sc_made, g_sc_ms, g_sc_frames, g_shader_create_ms - g_sc_create0);
+		free(g_sc_data); g_sc_data = NULL;
+	}
 }
 
 /* ================================================================ textures ==== */
@@ -1998,7 +2153,26 @@ static HRESULT make_texture(const gx_texture *t, unsigned levels, D3DFORMAT form
 	if (FAILED(hr)) *out = NULL;
 	return hr;
 }
+/* (hitch) H2N_HITCH=<ms> (test builds): a frame longer than that gets its own line in the log - where its time went
+ * (timing.c's parts of the frame, this file's parts of the draw) and the slow work it did (textures made and uploaded,
+ * HUD sheets upgraded: their hi-res files read, or enlarged here). Off (0) by default; nothing is changed either way. */
+typedef struct hx_ev { unsigned n; double ms, most; } hx_ev;
+static hx_ev g_hx_upload, g_hx_create, g_hx_upgrade, g_hx_bin, g_hx_enlarge, g_hx_text;
+static unsigned g_hx_big_w, g_hx_big_h, g_hx_big_redrawn, g_hx_shaders0, g_hx_targets, g_hx_glyphs, g_hx_text_full, g_hx_text_patched;
+static double g_hx_big_ms, g_hx_tick;
+static double hx_now(void)
+{
+	LARGE_INTEGER c;
+	if (!g_hx_tick) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_hx_tick = 1000.0 / (double)f.QuadPart; }
+	QueryPerformanceCounter(&c);
+	return (double)c.QuadPart * g_hx_tick;
+}
+static void hx_add(hx_ev *e, double t0) { double ms = hx_now() - t0; e->n++; e->ms += ms; if (ms > e->most) e->most = ms; }
+static void upload_body(texture_entry *e, const gx_texture *t)
+;
 static void upload(texture_entry *e, const gx_texture *t)
+{ double hx0 = hx_now(); upload_body(e, t); hx_add(&g_hx_upload, hx0); }
+static void upload_body(texture_entry *e, const gx_texture *t)
 {
 	unsigned faces = t->cube ? 6 : 1, face, level;
 	D3DFORMAT compressed = format_compressed(t->format);
@@ -2156,7 +2330,11 @@ static int hud_sheet(const gx_texture *t)
 	if (!format_bytes(t->format) && format_compressed(t->format) == D3DFMT_UNKNOWN) return 0;
 	return 1;
 }
+static int texture_create_body(texture_entry *e, const gx_texture *t, unsigned levels, unsigned scale)
+;
 static int texture_create(texture_entry *e, const gx_texture *t, unsigned levels, unsigned scale)
+{ double hx0 = hx_now(); int r = texture_create_body(e, t, levels, scale); hx_add(&g_hx_create, hx0); return r; }
+static int texture_create_body(texture_entry *e, const gx_texture *t, unsigned levels, unsigned scale)
 {
 	D3DFORMAT format;
 	gx_texture sized;
@@ -2198,7 +2376,11 @@ static void hud_weights(float t, float *weights)
 	weights[3] = -0.5f * square + 0.5f * cube;
 }
 /* four times as wide and tall. Input texel centres stay at half-texel points, so the sheet's alignment holds. */
+static unsigned char *hud_enlarge_body(const unsigned char *bgra, unsigned width, unsigned height)
+;
 static unsigned char *hud_enlarge(const unsigned char *bgra, unsigned width, unsigned height)
+{ double hx0 = hx_now(); unsigned char * r = hud_enlarge_body(bgra, width, height); hx_add(&g_hx_enlarge, hx0); return r; }
+static unsigned char *hud_enlarge_body(const unsigned char *bgra, unsigned width, unsigned height)
 {
 	unsigned char *out;
 	unsigned x, y, channel, i, hidden = 0;
@@ -2213,49 +2395,74 @@ static unsigned char *hud_enlarge(const unsigned char *bgra, unsigned width, uns
 	for (i = 0; i < width * height; i++)
 		if (!bgra[i * 4 + 3] && (bgra[i * 4] | bgra[i * 4 + 1] | bgra[i * 4 + 2])) hidden++;
 	packed = hidden * 50u >= width * height;
-	for (y = 0; y < height * 4; y++)
+	/* The cubic is separable: first across (each source row -> 4x as wide, colour premultiplied by alpha unless packed),
+	   then down. The same sums as the 4x4 taps per output texel, in about a third of the time. Empty texels are stored
+	   black; weighting the colour by alpha keeps that black out of the edge (the alpha test would otherwise draw it as
+	   a dark outline). The 4x positions repeat every 4 outputs, so there are only 4 weight sets. */
 	{
-		float sy = (y + 0.5f) * 0.25f - 0.5f, wy[4];
-		int iy = (int)sy, row, column;
-		if (sy < (float)iy) iy--;
-		hud_weights(sy - (float)iy, wy);
-		for (x = 0; x < width * 4; x++)
+		unsigned w4 = width * 4, h4 = height * 4;
+		float *across = (float *)malloc((size_t)height * w4 * 4 * sizeof(float));
+		float wt[4][4];
+		int off[4];
+		if (!across) { free(out); return NULL; }
+		for (i = 0; i < 4; i++)
 		{
-			float sx = (x + 0.5f) * 0.25f - 0.5f, wx[4];
-			int ix = (int)sx;
-			if (sx < (float)ix) ix--;
-			hud_weights(sx - (float)ix, wx);
-			/* empty texels are stored black. Weighting the colour by alpha keeps that black out of the
-			   edge; the alpha test would otherwise draw it as a dark outline. */
+			float s = (i + 0.5f) * 0.25f - 0.5f;
+			int is = (int)s;
+			if (s < (float)is) is--;
+			off[i] = is;                               /* -1 for phases 0, 1; 0 for 2, 3 (relative to the output's source texel) */
+			hud_weights(s - (float)is, wt[i]);
+		}
+		for (y = 0; y < height; y++)
+		{
+			const unsigned char *src = bgra + (size_t)y * width * 4;
+			float *dst = across + (size_t)y * w4 * 4;
+			for (x = 0; x < w4; x++)
 			{
-				float value[3] = { 0.0f, 0.0f, 0.0f }, cover = 0.0f;
-				for (row = 0; row < 4; row++)
+				const float *w = wt[x & 3];
+				int base = (int)(x >> 2) + off[x & 3], k;
+				float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, a = 0.0f;
+				for (k = 0; k < 4; k++)
 				{
-					int py = iy + row - 1;
-					if (py < 0) py = 0;
-					if (py >= (int)height) py = (int)height - 1;
-					for (column = 0; column < 4; column++)
-					{
-						int px = ix + column - 1;
-						const unsigned char *texel;
-						float weight, alpha;
-						if (px < 0) px = 0;
-						if (px >= (int)width) px = (int)width - 1;
-						texel = bgra + ((unsigned)py * width + (unsigned)px) * 4;
-						weight = wy[row] * wx[column];
-						alpha = texel[3];
-						cover += alpha * weight;
-						for (channel = 0; channel < 3; channel++) value[channel] += texel[channel] * (packed ? 1.0f : alpha) * weight;
-					}
+					int px = base + k - 1;
+					const unsigned char *texel;
+					float m;
+					if (px < 0) px = 0;
+					if (px >= (int)width) px = (int)width - 1;
+					texel = src + (unsigned)px * 4;
+					m = packed ? w[k] : w[k] * texel[3];
+					v0 += texel[0] * m; v1 += texel[1] * m; v2 += texel[2] * m; a += texel[3] * w[k];
 				}
-				out[(y * width * 4 + x) * 4 + 3] = (unsigned char)(cover < 0.0f ? 0 : cover > 255.0f ? 255 : cover + 0.5f);
+				dst[x * 4] = v0; dst[x * 4 + 1] = v1; dst[x * 4 + 2] = v2; dst[x * 4 + 3] = a;
+			}
+		}
+		for (y = 0; y < h4; y++)
+		{
+			const float *w = wt[y & 3], *r[4];
+			int base = (int)(y >> 2) + off[y & 3], k;
+			unsigned char *o = out + (size_t)y * w4 * 4;
+			for (k = 0; k < 4; k++)
+			{
+				int py = base + k - 1;
+				if (py < 0) py = 0;
+				if (py >= (int)height) py = (int)height - 1;
+				r[k] = across + (size_t)py * w4 * 4;
+			}
+			for (x = 0; x < w4 * 4; x += 4)
+			{
+				float value[3], cover;
+				cover = r[0][x + 3] * w[0] + r[1][x + 3] * w[1] + r[2][x + 3] * w[2] + r[3][x + 3] * w[3];
+				for (channel = 0; channel < 3; channel++)
+					value[channel] = r[0][x + channel] * w[0] + r[1][x + channel] * w[1] + r[2][x + channel] * w[2] + r[3][x + channel] * w[3];
+				o[x + 3] = (unsigned char)(cover < 0.0f ? 0 : cover > 255.0f ? 255 : cover + 0.5f);
 				for (channel = 0; channel < 3; channel++)
 				{
 					float colour = packed ? value[channel] : cover > 1.0f ? value[channel] / cover : 0.0f;
-					out[(y * width * 4 + x) * 4 + channel] = (unsigned char)(colour < 0.0f ? 0 : colour > 255.0f ? 255 : colour + 0.5f);
+					o[x + channel] = (unsigned char)(colour < 0.0f ? 0 : colour > 255.0f ? 255 : colour + 0.5f);
 				}
 			}
 		}
+		free(across);
 	}
 	return out;
 }
@@ -2388,7 +2595,11 @@ static const hud_override *hud_override_find(unsigned key, unsigned width, unsig
 			return &g_hud_overrides[i];
 	return NULL;
 }
+static unsigned char *hud_override_pixels_body(const hud_override *o)
+;
 static unsigned char *hud_override_pixels(const hud_override *o)
+{ double hx0 = hx_now(); unsigned char * r = hud_override_pixels_body(o); hx_add(&g_hx_bin, hx0); return r; }
+static unsigned char *hud_override_pixels_body(const hud_override *o)
 {
 	FILE *f = o->path ? h2n_real_fopen(o->path, "rb") : NULL;
 	size_t want = (size_t)o->width * 4 * (size_t)o->height * 4 * 4, got;
@@ -2507,7 +2718,13 @@ static int hud_is_meter(const hud_override *o)
 {
 	return o && o->path && (strstr(o->path, "\\meters\\") || strstr(o->path, "score_meter"));
 }
+static IDirect3DTexture9 *hud_enlarge_gpu(const unsigned char *bgra, unsigned width, unsigned height);
+static hx_ev g_hx_gpu;          /* (hitch) sheets enlarged on the GPU */
+static int hud_upgrade_body(texture_entry *e, const gx_texture *t)
+;
 static int hud_upgrade(texture_entry *e, const gx_texture *t)
+{ double hx0 = hx_now(); int r = hud_upgrade_body(e, t); hx_add(&g_hx_upgrade, hx0); { double ms = hx_now() - hx0; if (ms > g_hx_big_ms) { g_hx_big_ms = ms; g_hx_big_w = t->width; g_hx_big_h = t->height; g_hx_big_redrawn = (unsigned)e->hires; } } return r; }
+static int hud_upgrade_body(texture_entry *e, const gx_texture *t)
 {
 	unsigned *src;
 	unsigned char *big;
@@ -2523,7 +2740,43 @@ static int hud_upgrade(texture_entry *e, const gx_texture *t)
 	if (huddump_on()) hud_dump(key, (const unsigned char *)src, t->width, t->height);
 	ov = hud_override_find(key, t->width, t->height);
 	if (ov && (big = hud_override_pixels(ov)) != NULL) redrawn = 1;
-	else big = hud_enlarge((const unsigned char *)src, t->width, t->height);
+	else
+	{
+		/* No redraw: enlarged on the GPU (well under a millisecond, any size) - the CPU's enlarge as the fallback */
+		IDirect3DTexture9 *gpu;
+		double g0 = hx_now();
+		if ((gpu = hud_enlarge_gpu((const unsigned char *)src, t->width, t->height)) != NULL)
+		{
+			hx_add(&g_hx_gpu, g0);
+			free(src);
+			texture_drop(&kept, &kept_staging);
+			e->texture = (IDirect3DBaseTexture9 *)gpu; e->staging = NULL;
+			e->levels = levels; e->hires = 1;
+			hires_cache_put(e, t);
+			{
+				static unsigned told;
+				if (told++ < 400) note("HUD sheet %ux%u enlarged on the GPU to %ux%u", t->width, t->height, t->width * 4, t->height * 4);
+			}
+			return 1;
+		}
+	}
+	if (!redrawn)
+	{
+		/* No redraw and no GPU enlarge: a big sheet (larger than 256x256 - the loading screen's spinners, soft art) is left at the game's
+		   size. Enlarging one on the CPU took ~100 ms in the middle of a frame and gains little for soft art.
+		   H2N_HUDENLARGE_MAX = the most texels enlarged (default 65536 = 256x256). */
+		static int most = -1;
+		if (most < 0) most = h2n_env_int("H2N_HUDENLARGE_MAX", 65536);
+		if (t->width * t->height > (unsigned)most)
+		{
+			static unsigned told;
+			if (told++ < 20) note("HUD sheet %ux%u: no hi-res file, too big to enlarge here - left at its size", t->width, t->height);
+			free(src);
+			e->no_hires = 1;
+			return 0;
+		}
+		big = hud_enlarge((const unsigned char *)src, t->width, t->height);
+	}
 	free(src);
 	if (!big) return 0;
 	/* Debug aid (off by default): H2N_HUDTINT=1 tints redrawn plates magenta, to confirm an
@@ -2581,8 +2834,25 @@ static int g_tp_set;                        /* the button icons the build draws 
 static int g_tp_built_set;                  /* ... and the ones the page holds now */
 static unsigned g_tp_failed_content = 1;    /* e->content at the last 4x build that could not be made */
 /* one cached glyph as text_page_build sees it */
-typedef struct text_cell { short gx, gy, gw, gh; unsigned ch; int font, face, glyph, by0, by1, ink_bot, has_ink; float cx; } text_cell;
+typedef struct text_cell { short gx, gy, gw, gh; unsigned ch, ci, hash; int slot, font, face, glyph, by0, by1, ink_bot, has_ink, same; float cx, ratio; } text_cell;
 static text_cell g_tp_cells[512];
+/* What each font-cache slot held when the 4x page was last drawn, so a rebuild redraws only the letters that changed
+ * (the whole page took 40-200 ms - every glyph re-rasterised - each time any new text appeared). A cell counts as the
+ * same when its entry, character, font, rectangle and original pixels are, and it would be drawn at the same font
+ * scale and baseline. Ink is clipped to each letter's own cell (the game draws only that cell), so redrawing one
+ * letter never touches another. */
+typedef struct text_drawn { unsigned ci, ch, hash; short gx, gy, gw, gh; int font, valid; float scale, base, ratio; } text_drawn;
+static text_drawn g_tp_drawn[512];
+static unsigned char *g_tp_big;             /* the 4x page as last drawn (BGRA) */
+static unsigned g_tp_big_w, g_tp_big_h;
+static int g_tp_big_set;                    /* the button icons it was drawn with */
+static const unsigned char *g_tp_big_memory;
+static IDirect3DBaseTexture9 *g_tp_tex_ok;  /* the 4x texture last stored whole from g_tp_big (then kept up by patches) */
+/* rasterised outline glyphs, kept: a letter that comes back (the game's cache moves letters around as text changes)
+ * is not rasterised again. Direct-mapped by (face, glyph, scale). */
+typedef struct text_raster { int face, glyph, x0, y0, w, h; float scale; unsigned char *bits; } text_raster;
+#define TEXT_RASTERS 1024
+static text_raster g_tp_raster[TEXT_RASTERS];
 static float g_tmp_ratio[512];
 static int g_tmp_base[512];
 /* per font (index into the font table): one 4x outline scale and one baseline row inside its cells, and how many
@@ -2754,16 +3024,32 @@ done:
 	free(q); free(o);
 	return g;
 }
-static int text_blit_glyph(unsigned char *big, unsigned w4, unsigned h4, ttf_face *face, int glyph, float scale, float base4, float centre4, int has_centre, int cell_x4, int cell_top4, int cell_bot4, int single_g, float g_arm4)
+static int text_blit_glyph(unsigned char *big, unsigned w4, unsigned h4, ttf_face *face, int glyph, float scale, float base4, float centre4, int has_centre, int cell_x4, int cell_top4, int cell_bot4, int single_g, float g_arm4, int clip_x1, int clip_y1)
 {
-	int ix0, iy0, iy1, gw, gh, ox, B, up, down, r0, r1, r, x, y;
+	int ix0, iy0, iy1, gw, gh, ox, B, up, down, r0, r1, r, x, y, cached = 0;
 	float su = 1.0f, sd = 1.0f;
 	unsigned char *gbm = NULL;
 	double sum = 0.0, sumx = 0.0;
 	if (glyph == 0 || scale <= 0.0f) return 0;
 	B = (int)floor(base4 + 0.5f);
 	if (single_g) gbm = text_single_storey_g(face, scale, cell_bot4 - B, g_arm4, &ix0, &iy0, &gw, &gh);
-	if (!gbm) gbm = text_glyph_bits(face, glyph, scale, &ix0, &iy0, &gw, &gh);
+	if (!gbm)
+	{
+		int fi = (int)(face - g_face);
+		unsigned bits, k;
+		text_raster *c;
+		memcpy(&bits, &scale, 4);
+		k = ((unsigned)glyph * 2654435761u ^ bits * 40503u ^ (unsigned)fi * 97u) % TEXT_RASTERS;
+		c = &g_tp_raster[k];
+		if (!(c->bits && c->face == fi && c->glyph == glyph && c->scale == scale))
+		{
+			unsigned char *b = text_glyph_bits(face, glyph, scale, &ix0, &iy0, &gw, &gh);
+			if (!b) return 0;
+			free(c->bits);
+			c->bits = b; c->face = fi; c->glyph = glyph; c->scale = scale; c->x0 = ix0; c->y0 = iy0; c->w = gw; c->h = gh;
+		}
+		gbm = c->bits; ix0 = c->x0; iy0 = c->y0; gw = c->w; gh = c->h; cached = 1;
+	}
 	if (!gbm) return 0;
 	iy1 = iy0 + gh;
 	for (y = 0; y < gh; y++)
@@ -2782,7 +3068,7 @@ static int text_blit_glyph(unsigned char *big, unsigned w4, unsigned h4, ttf_fac
 	{
 		float t = (float)r + 0.5f - (float)B, sy = (t < 0.0f ? t / su : t / sd) + (float)up - 0.5f, fy;
 		int y0;
-		if (r < 0 || (unsigned)r >= h4) continue;
+		if (r < 0 || (unsigned)r >= h4 || r < cell_top4 || r >= clip_y1) continue;   /* only inside the letter's own cell */
 		if (sy < 0.0f) sy = 0.0f;
 		if (sy > (float)(gh - 1)) sy = (float)(gh - 1);
 		y0 = (int)sy; fy = sy - (float)y0;
@@ -2793,12 +3079,12 @@ static int text_blit_glyph(unsigned char *big, unsigned w4, unsigned h4, ttf_fac
 			unsigned char a = (unsigned char)(gbm[y0 * gw + x] * (1.0f - fy) + gbm[y * gw + x] * fy + 0.5f);
 			unsigned char *p;
 			int dy = r;
-			if (!a || dx < 0 || (unsigned)dx >= w4) continue;
+			if (!a || dx < 0 || (unsigned)dx >= w4 || dx < cell_x4 || dx >= clip_x1) continue;
 			p = big + ((size_t)dy * w4 + dx) * 4;
-			if (a >= p[3]) { p[0] = p[1] = p[2] = 255; p[3] = a; }   /* white + coverage (keep the strongest if cells touch) */
+			if (a >= p[3]) { p[0] = p[1] = p[2] = 255; p[3] = a; }   /* white + coverage */
 		}
 	}
-	free(gbm);
+	if (!cached) free(gbm);
 	return 1;
 }
 /* Hi-res icon glyphs. The game's fonts carry the inline icons of its text (controller buttons, weapons, medals,
@@ -2987,6 +3273,82 @@ square:
 					*(unsigned *)(big + ((size_t)((gy + sy) * 4 + dy) * w4 + ((gx + sx) * 4 + dx)) * 4) = px;
 		}
 }
+/* Writes the rectangle x0,y0 - x1,y1 of big (the 4x page, BGRA) and its mip levels into tex, which already holds the
+ * rest. The game adds letters a few at a time with text drawn in between, so the page changed 10-65 times a frame;
+ * sending all of it (1024x1024 and its mips) each time cost ~3 ms a time. A managed texture is locked over just the
+ * rectangle; a default-pool one (Direct3D 9Ex) gets it through a small system-memory surface and UpdateSurface - a
+ * copy on the GPU, in order with the draws, so nothing waits for draws that still read the old page. 0 = could not. */
+static int text_page_patch(IDirect3DTexture9 *tex, const unsigned char *big, unsigned w4, unsigned h4, unsigned x0, unsigned y0, unsigned x1, unsigned y1)
+{
+	D3DSURFACE_DESC desc;
+	unsigned levels, level, w, h, y;
+	unsigned char *cur, *next;
+	if (FAILED(IDirect3DTexture9_GetLevelDesc(tex, 0, &desc)) || desc.Width != w4 || desc.Height != h4 || desc.Format != D3DFMT_A8R8G8B8) return 0;
+	x0 &= ~3u; y0 &= ~3u; x1 = (x1 + 3) & ~3u; y1 = (y1 + 3) & ~3u;          /* whole texels of the 1x mip */
+	if (x1 > w4) x1 = w4;
+	if (y1 > h4) y1 = h4;
+	if (x1 <= x0 || y1 <= y0) return 1;
+	w = x1 - x0; h = y1 - y0;
+	if (!(cur = (unsigned char *)malloc((size_t)w * h * 4))) return 0;
+	for (y = 0; y < h; y++) memcpy(cur + (size_t)y * w * 4, big + ((size_t)(y0 + y) * w4 + x0) * 4, (size_t)w * 4);
+	levels = IDirect3DTexture9_GetLevelCount(tex);
+	for (level = 0; level < levels; level++)
+	{
+		RECT r;
+		D3DLOCKED_RECT lock;
+		if (level)
+		{
+			if ((w | h | x0 | y0) & 1 || w < 2 || h < 2) break;
+			if (!(next = (unsigned char *)malloc((size_t)(w / 2) * (h / 2) * 4))) { free(cur); return 0; }
+			hud_mip_down(cur, w, h, next, 0);
+			free(cur); cur = next;
+			w /= 2; h /= 2; x0 /= 2; y0 /= 2;
+		}
+		r.left = (LONG)x0; r.top = (LONG)y0; r.right = (LONG)(x0 + w); r.bottom = (LONG)(y0 + h);
+		if (desc.Pool == D3DPOOL_MANAGED || desc.Pool == D3DPOOL_SYSTEMMEM)
+		{
+			if (FAILED(IDirect3DTexture9_LockRect(tex, level, &lock, &r, 0))) { free(cur); return 0; }
+			for (y = 0; y < h; y++) memcpy((unsigned char *)lock.pBits + (size_t)y * (unsigned)lock.Pitch, cur + (size_t)y * w * 4, (size_t)w * 4);
+			IDirect3DTexture9_UnlockRect(tex, level);
+		}
+		else
+		{
+			IDirect3DSurface9 *sys = NULL, *dst = NULL;
+			POINT at;
+			int ok = 0;
+			if (SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(g_device, w, h, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL)) &&
+				SUCCEEDED(IDirect3DSurface9_LockRect(sys, &lock, NULL, 0)))
+			{
+				for (y = 0; y < h; y++) memcpy((unsigned char *)lock.pBits + (size_t)y * (unsigned)lock.Pitch, cur + (size_t)y * w * 4, (size_t)w * 4);
+				IDirect3DSurface9_UnlockRect(sys);
+				at.x = (LONG)x0; at.y = (LONG)y0;
+				ok = SUCCEEDED(IDirect3DTexture9_GetSurfaceLevel(tex, level, &dst)) && SUCCEEDED(IDirect3DDevice9_UpdateSurface(g_device, sys, NULL, dst, &at));
+			}
+			if (dst) IDirect3DSurface9_Release(dst);
+			if (sys) IDirect3DSurface9_Release(sys);
+			if (!ok)
+			{
+				static unsigned told;
+				if (told++ < 3) note("hi-res text: could not update part of the page (level %u) - storing it whole", level);
+				free(cur);
+				return 0;
+			}
+		}
+	}
+	free(cur);
+	/* The texture object stays the same, so the state cache would skip SetTexture for the next text draw - and a managed
+	 * texture's changes reach the GPU's copy when it is bound or preloaded: without this, letters added since the page
+	 * was last bound drew from the old copy (empty cells: text that sometimes did not show). Send the changes now, and
+	 * unbind it wherever it is bound so the next draw binds it again. */
+	if (desc.Pool == D3DPOOL_MANAGED) IDirect3DBaseTexture9_PreLoad((IDirect3DBaseTexture9 *)tex);
+	for (level = 0; level < 4; level++)
+		if (g_ss.texture_known[level] && g_ss.texture[level] == (IDirect3DBaseTexture9 *)tex)
+		{
+			IDirect3DDevice9_SetTexture(g_device, level, NULL);
+			g_ss.texture[level] = NULL;
+		}
+	return 1;
+}
 /* (re)build the 4x copy of the page from the font cache and bind it as e->texture, mirroring hud_upgrade's safe swap */
 static void text_page_build(texture_entry *e, const gx_texture *t)
 {
@@ -3010,8 +3372,19 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 	data    = *(const unsigned char * const *)(pool + 0x44);
 	if (!data || recsize != 0x38) return;
 	entries = gs + 0x10;
-	big = (unsigned char *)calloc((size_t)w4 * h4, 4);
-	if (!big) return;
+	double hx0 = hx_now();
+	unsigned dx0 = ~0u, dy0 = ~0u, dx1 = 0, dy1 = 0;     /* what this build changed, in 4x page pixels */
+	if (!g_tp_big || g_tp_big_w != w4 || g_tp_big_h != h4 || g_tp_big_set != g_tp_set || g_tp_big_memory != g_tp_memory)
+	{
+		/* a new page (or icon set): everything is drawn again */
+		free(g_tp_big);
+		g_tp_big = (unsigned char *)calloc((size_t)w4 * h4, 4);
+		if (!g_tp_big) return;
+		g_tp_big_w = w4; g_tp_big_h = h4; g_tp_big_set = g_tp_set; g_tp_big_memory = g_tp_memory;
+		memset(g_tp_drawn, 0, sizeof(g_tp_drawn));
+		g_hx_text_full++;
+	}
+	big = g_tp_big;
 	page = (unsigned *)malloc((size_t)t->width * t->height * 4);
 	if (page && !hud_rgba(t, page)) { free(page); page = NULL; }
 	/* Pass 1: every cached glyph - its cell, its font, its outline glyph, and from the original page its ink rows (at
@@ -3024,29 +3397,36 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 		text_cell *c;
 		int x, y;
 		double sum = 0.0, sumx = 0.0;
-		if (ci == 0xffffffffu || ri >= maxrec) continue;
+		unsigned hash = 2166136261u;
+		const text_drawn *d = &g_tp_drawn[i];
+		if (ci == 0xffffffffu || ri >= maxrec) { g_tp_drawn[i].valid = 0; continue; }
 		rec = data + (size_t)ri * recsize;
-		if (*(const unsigned *)(rec + 0x34) != i) continue;
+		if (*(const unsigned *)(rec + 0x34) != i) { g_tp_drawn[i].valid = 0; continue; }
 		c = &cells[ncells];
+		c->slot = (int)i; c->ci = ci;
 		c->font = (int)*(const unsigned *)(rec + 0x04);
 		c->ch = *(const unsigned *)(rec + 0x08);
 		c->gx = *(const short *)(ent + 4); c->gy = *(const short *)(ent + 6);
 		c->gw = *(const short *)(rec + 0x20); c->gh = *(const short *)(rec + 0x22);
-		if (c->gw <= 0 || c->gh <= 0 || c->gx < 0 || c->gy < 0 || (unsigned)(c->gx + c->gw) > t->width || (unsigned)(c->gy + c->gh) > t->height) continue;
+		if (c->gw <= 0 || c->gh <= 0 || c->gx < 0 || c->gy < 0 || (unsigned)(c->gx + c->gw) > t->width || (unsigned)(c->gy + c->gh) > t->height) { g_tp_drawn[i].valid = 0; continue; }
 		c->face = (c->font >= 0 && c->font < 16) ? text_slot_face((unsigned)c->font) : -1;
 		if (c->face >= 0 && !g_face[c->face].ok) c->face = -1;
-		c->glyph = c->face >= 0 ? stbtt_FindGlyphIndex(&g_face[c->face].info, (int)c->ch) : 0;
-		c->by0 = c->gh; c->by1 = -1; c->ink_bot = 0; c->cx = 0.0f; c->has_ink = 0;
+		c->by0 = c->gh; c->by1 = -1; c->ink_bot = 0; c->cx = 0.0f; c->has_ink = 0; c->ratio = 0.0f;
 		if (page)
 			for (y = 0; y < c->gh; y++)
 				for (x = 0; x < c->gw; x++)
 				{
-					unsigned a = page[(size_t)(c->gy + y) * t->width + (c->gx + x)] >> 24;
+					unsigned px = page[(size_t)(c->gy + y) * t->width + (c->gx + x)], a = px >> 24;
+					hash = (hash ^ (a ? px : 0)) * 16777619u;
 					sum += a; sumx += a * (x + 0.5);
 					if (a >= 128) { if (y < c->by0) c->by0 = y; if (y > c->by1) c->by1 = y; }
 					if (a >= 32 && y + 1 > c->ink_bot) c->ink_bot = y + 1;   /* below the last row with real ink */
 				}
 		if (sum > 0.0) { c->cx = (float)(sumx / sum); c->has_ink = 1; }
+		c->hash = hash;
+		c->same = d->valid && d->ci == ci && d->ch == c->ch && d->hash == hash && d->font == c->font && d->gx == c->gx && d->gy == c->gy && d->gw == c->gw && d->gh == c->gh;
+		if (c->same) c->ratio = d->ratio;              /* its outline measured before: no need to look it up again */
+		c->glyph = c->face >= 0 ? stbtt_FindGlyphIndex(&g_face[c->face].info, (int)c->ch) : 0;
 		ncells++;
 	}
 	/* Pass 2: per font, ONE scale (median over its glyphs of original ink height / outline ink height) and ONE baseline
@@ -3063,8 +3443,12 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 			if (c->font != f || c->face < 0 || !c->glyph || c->by1 < c->by0) continue;
 			if (face < 0) { face = c->face; ref = stbtt_ScaleForPixelHeight(&g_face[face].info, 1000.0f); cellh = c->gh; }
 			h = c->by1 - c->by0 + 1;
-			stbtt_GetGlyphBitmapBox(&g_face[face].info, c->glyph, ref, ref, &ix0, &iy0, &ix1, &iy1);
-			if (h >= 4 && iy1 > iy0) g_tmp_ratio[n++] = (float)h / (float)(iy1 - iy0);
+			if (c->ratio == 0.0f)              /* not measured yet (ratio < 0: measured, not usable) */
+			{
+				stbtt_GetGlyphBitmapBox(&g_face[face].info, c->glyph, ref, ref, &ix0, &iy0, &ix1, &iy1);
+				c->ratio = h >= 4 && iy1 > iy0 ? (float)h / (float)(iy1 - iy0) : -1.0f;
+			}
+			if (c->ratio > 0.0f) g_tmp_ratio[n++] = c->ratio;
 			if (c->ch < 128 && ((c->ch >= '0' && c->ch <= '9') || (c->ch >= 'A' && c->ch <= 'Z') || (c->ch >= 'a' && c->ch <= 'z')) && !strchr("gjpqyQJ", (int)c->ch))
 				g_tmp_base[nb++] = c->by1 + 1;
 		}
@@ -3089,16 +3473,31 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 			g_font_nbase[f] = nb;
 		}
 	}
-	/* Pass 3: draw. Glyphs we cannot re-render keep the original pixels (nearest 4x), so no text ever vanishes. */
+	/* Pass 3: draw - only the cells that changed since the last build (or would now be drawn at another font scale or
+	 * baseline); each is cleared and drawn again inside its own rectangle. Glyphs we cannot re-render keep the original
+	 * pixels (enlarged), so no text ever vanishes. */
 	for (i = 0; i < (unsigned)ncells; i++)
 	{
 		text_cell *c = &cells[i];
-		int drawn = 0;
+		text_drawn *d = &g_tp_drawn[c->slot];
+		int drawn = 0, fok = c->font >= 0 && c->font < 16, row;
+		float scale_now = fok && g_font_nscale[c->font] > 0 ? g_font_scale[c->font] : 0.0f;
+		float base_now = fok && g_font_nbase[c->font] > 0 ? (float)g_font_base[c->font] : (float)(c->by1 >= c->by0 ? c->by1 + 1 : c->gh);
+		if (c->same && d->scale == scale_now && d->base == base_now) continue;      /* drawn already, just so */
+		for (row = c->gy * 4; row < (c->gy + c->gh) * 4; row++)
+			memset(big + ((size_t)row * w4 + (size_t)c->gx * 4) * 4, 0, (size_t)c->gw * 16);
+		d->valid = 1; d->ci = c->ci; d->ch = c->ch; d->hash = c->hash; d->font = c->font;
+		d->gx = c->gx; d->gy = c->gy; d->gw = c->gw; d->gh = c->gh; d->scale = scale_now; d->base = base_now; d->ratio = c->ratio;
+		g_hx_glyphs++;
+		if ((unsigned)c->gx * 4 < dx0) dx0 = (unsigned)c->gx * 4;
+		if ((unsigned)c->gy * 4 < dy0) dy0 = (unsigned)c->gy * 4;
+		if ((unsigned)(c->gx + c->gw) * 4 > dx1) dx1 = (unsigned)(c->gx + c->gw) * 4;
+		if ((unsigned)(c->gy + c->gh) * 4 > dy1) dy1 = (unsigned)(c->gy + c->gh) * 4;
 		/* a controller button with a PlayStation icon (padicons.c), drawn at 4x in its glyph's cell */
 		if (g_tp_set && h2n_pad_icon_draw(c->ch, big + ((size_t)c->gy * 4 * w4 + (size_t)c->gx * 4) * 4, w4 * 4, c->gw, c->gh, 4)) continue;
-		if (c->face >= 0 && c->glyph && c->font >= 0 && c->font < 16 && g_font_nscale[c->font] > 0)
+		if (c->face >= 0 && c->glyph && fok && g_font_nscale[c->font] > 0)
 		{
-			float base = g_font_nbase[c->font] > 0 ? (float)g_font_base[c->font] : (float)(c->by1 >= c->by0 ? c->by1 + 1 : c->gh);
+			float base = base_now;
 			/* bottom limit: the game clips text below the cell's bottom too (a "g" tail was cut flat where the "p" stem
 			 * ends), so a glyph may reach only as low as the original letter's own ink did - with at least one original
 			 * pixel below the baseline left for the round letters' overshoot - and never past the cell */
@@ -3132,10 +3531,12 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 			}
 			n_mapped++;
 			drawn = text_blit_glyph(big, w4, h4, &g_face[c->face], c->glyph, g_font_scale[c->font],
-				(float)(c->gy + base) * 4.0f, (float)(c->gx + c->cx) * 4.0f, c->has_ink, c->gx * 4, c->gy * 4, bot4, c->face == 0 && c->ch == 'g', g_arm4);
+				(float)(c->gy + base) * 4.0f, (float)(c->gx + c->cx) * 4.0f, c->has_ink, c->gx * 4, c->gy * 4, bot4, c->face == 0 && c->ch == 'g', g_arm4,
+				(c->gx + c->gw) * 4, (c->gy + c->gh) * 4);
 			if (drawn) n_drawn++;
 		}
 		if (!drawn && page) { text_copy_cell(big, w4, page, t->width, c->gx, c->gy, c->gw, c->gh, c->ch, c->font >= 0 && text_is_pixel_font((unsigned)c->font)); n_copied++; }
+		else if (!drawn) d->valid = 0;                 /* nothing to draw it from: try again next time */
 	}
 	{ static unsigned told; if (told++ < 2) note("hi-res text: built page - mapped %u, re-rendered %u, copied-original %u", n_mapped, n_drawn, n_copied); }
 	{
@@ -3145,19 +3546,32 @@ static void text_page_build(texture_entry *e, const gx_texture *t)
 				if (g_font_nscale[f]) note("hi-res text: font %d cell h%d: scale %.5f (from %d glyphs), baseline row %d (from %d)", f, g_font_cellh[f], g_font_scale[f], g_font_nscale[f], g_font_base[f], g_font_nbase[f]);
 	}
 	free(page);
+	/* the 4x texture already bound holds this page up to this build's changes: send just the changed rectangle */
+	static int patch_on = -1;
+	if (patch_on < 0) patch_on = h2n_env_int("H2N_TEXTPATCH", 1);
+	if (patch_on && e->hires && e->texture && e->texture == g_tp_tex_ok && !e->staging &&
+		(dx1 <= dx0 || text_page_patch((IDirect3DTexture9 *)e->texture, big, w4, h4, dx0, dy0, dx1, dy1)))
+	{
+		g_tp_built_content = e->content;
+		g_hx_text_patched++;
+		hx_add(&g_hx_text, hx0);
+		return;
+	}
 	kept = e->texture; kept_staging = e->staging;
 	e->texture = NULL; e->staging = NULL;
 	if (!texture_create(e, t, HUD_MIPS, 4) || !hud_store(e, big, w4, h4))
 	{
 		texture_drop(&e->texture, &e->staging);
 		e->texture = kept; e->staging = kept_staging;      /* keep what was there (the 1x page) */
+		g_tp_tex_ok = NULL;
 	}
 	else
 	{
 		texture_drop(&kept, &kept_staging);
 		e->levels = levels; e->hires = 1; g_tp_built_content = e->content;
+		g_tp_tex_ok = e->texture;
 	}
-	free(big);
+	hx_add(&g_hx_text, hx0);                           /* (big is kept for the next build) */
 }
 /* The page at the game's size: its own pixels, with the PlayStation icons (padicons.c) drawn over the button glyphs'
  * cells when g_tp_set asks for them. Used while Hi-Res HUD's 4x page is off (or cannot be made). The 1x texture
@@ -3208,6 +3622,23 @@ static IDirect3DBaseTexture9 *text_page_texture(texture_entry *e, const gx_textu
 {
 	int want4 = hudhires_on() && h2n_env_int("H2N_HUDTEXT", 1);
 	g_tp_set = h2n_pad_icon_set();
+	/* The letters' page's own change check. texture_for's content_hash samples ~5% of a texture (96 x 64 bytes), and the
+	 * game does not always lock the page when it adds a letter: a new letter missed by the samples left the page
+	 * "unchanged", so it was never drawn into the 4x copy (PRESS START TO CO T E). Here: the game's glyph table (512
+	 * entries, 4 KB) on every use - a new letter is a new entry - and the whole page once a frame or when the table
+	 * changes. */
+	{
+		static unsigned last_entries = 1, last_page, last_frame = ~0u;
+		const unsigned char *gs = (const unsigned char *)H2N_VA(0x4b62a0u, 0x4c2ac0u);
+		unsigned entries = gs ? hash_words(gs + 0x10, 512 * 8, 2166136261u) : 0;
+		/* (e->content differs from last_page after texture_for saw a change - the game locked the page - or a new frame) */
+		if (entries != last_entries || g_frame != last_frame || e->memory != g_tp_memory || e->content != last_page)
+		{
+			last_page = hash_words(t->memory, t->level_bytes[0], entries);
+			last_entries = entries; last_frame = g_frame;
+		}
+		e->content = last_page;
+	}
 	if (e->memory != g_tp_memory) { g_tp_memory = e->memory; g_tp_built_content = ~e->content; g_tp_failed_content = ~e->content; }
 	if (e->content != g_tp_built_content || g_tp_set != g_tp_built_set || (want4 ? !e->hires && e->content != g_tp_failed_content : e->hires))
 	{
@@ -3323,7 +3754,9 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 				*enlarged = 1;
 				return e->texture;
 			}
-			if (e->hires)
+			/* the letters' page is not put back to 1x here: text_page_texture updates its own texture (only the letters
+			   that changed, in place) - dropping it on every change made each of the 10-65 changes a frame rebuild it all */
+			if (!tp && e->hires)
 			{
 				{
 					static unsigned told;
@@ -3338,7 +3771,7 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 					return NULL;
 				}
 			}
-			upload(e, t);
+			if (!tp) upload(e, t);
 			if (e->change_streak < 4 && hud_sheet(t) && !tp)   /* (the letters' page is redrawn by text_page_texture) */
 			{
 				e->confirmed = 1;
@@ -3550,6 +3983,142 @@ static IDirect3DTexture9 *depth_copy_inner(target_entry *e)
 	return e->copy;
 }
 
+/* ---- HUD sheets enlarged on the GPU (Direct3D 9Ex). The CPU's 4x cubic took 30 ms for a 256x256 sheet and 120 ms for
+ * a 512x512 one, in the middle of a frame. The same work as shaders (gfx_hud_shaders.h, scripts/gen_hud_shaders.py):
+ *   1. the decoded sheet (what the CPU path enlarges, and what the hi-res files are keyed by) into the top-left of a
+ *      512x512 scratch texture;
+ *   2. hud_enlarge: the alpha-weighted Catmull-Rom 4x of hud_enlarge_body, into a 2048x2048 scratch target;
+ *   3. hud_down twice: the 2x and 1x mip levels, as hud_mip_down makes them (alpha-weighted 2x2 boxes);
+ *   4. the 4x and 2x results copied into the sheet's own texture (a render target with 3 levels; a level cannot be
+ *      read while the level under it is drawn, hence the scratch targets).
+ * Done from texture_for, inside a draw: the state goes through the state cache and g_targets_changed makes the draw
+ * set its own target again, as for the depth copies. H2N_HUDGPU=0 turns it off (the CPU's enlarge). ---- */
+#include "gfx_hud_shaders.h"
+#define HUD_GPU_SOURCE 512u
+static IDirect3DPixelShader9 *g_hud_enlarge_ps, *g_hud_down_ps;
+static IDirect3DTexture9 *g_hud_scratch[3];        /* the source (512), the 4x (2048) and the 2x (1024) */
+static IDirect3DSurface9 *g_hud_scratch_surface[3];
+static int hud_gpu_ready(void)
+{
+	static int tried, ok;
+	static const unsigned size[3] = { HUD_GPU_SOURCE, HUD_GPU_SOURCE * 4, HUD_GPU_SOURCE * 2 };
+	unsigned i;
+	if (tried) return ok;
+	tried = 1;
+	if (!g_ex || !h2n_env_int("H2N_HUDGPU", 1) || !copy_shaders()) return 0;
+	g_shader_problems += check_shader((const unsigned *)g_hud_enlarge_ps_code, sizeof(g_hud_enlarge_ps_code) / 4, "the HUD enlarge shader", 0);
+	g_shader_problems += check_shader((const unsigned *)g_hud_down_ps_code, sizeof(g_hud_down_ps_code) / 4, "the HUD mip shader", 0);
+	if (FAILED(IDirect3DDevice9_CreatePixelShader(g_device, g_hud_enlarge_ps_code, &g_hud_enlarge_ps))) g_hud_enlarge_ps = NULL;
+	if (FAILED(IDirect3DDevice9_CreatePixelShader(g_device, g_hud_down_ps_code, &g_hud_down_ps))) g_hud_down_ps = NULL;
+	ok = g_hud_enlarge_ps && g_hud_down_ps;
+	for (i = 0; ok && i < 3; i++)
+	{
+		if (FAILED(IDirect3DDevice9_CreateTexture(g_device, size[i], size[i], 1, i ? D3DUSAGE_RENDERTARGET : 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_hud_scratch[i], NULL)))
+		{ g_hud_scratch[i] = NULL; ok = 0; break; }
+		if (FAILED(IDirect3DTexture9_GetSurfaceLevel(g_hud_scratch[i], 0, &g_hud_scratch_surface[i]))) { g_hud_scratch_surface[i] = NULL; ok = 0; }
+	}
+	if (!ok)
+	{
+		for (i = 0; i < 3; i++)
+		{
+			if (g_hud_scratch_surface[i]) { IDirect3DSurface9_Release(g_hud_scratch_surface[i]); g_hud_scratch_surface[i] = NULL; }
+			if (g_hud_scratch[i]) { IDirect3DTexture9_Release(g_hud_scratch[i]); g_hud_scratch[i] = NULL; }
+		}
+		if (g_hud_enlarge_ps) { IDirect3DPixelShader9_Release(g_hud_enlarge_ps); g_hud_enlarge_ps = NULL; }
+		if (g_hud_down_ps) { IDirect3DPixelShader9_Release(g_hud_down_ps); g_hud_down_ps = NULL; }
+		note("HUD sheets: the GPU enlarge could not be set up - they are enlarged on the CPU");
+		return 0;
+	}
+	note("HUD sheets: enlarged on the GPU");
+	return 1;
+}
+/* one pass: a quad over (0,0)-(vw,vh) of target, texcoords 0..tu, 0..tv (in source texels: the shaders divide) */
+static void hud_gpu_pass(IDirect3DSurface9 *target, unsigned vw, unsigned vh, IDirect3DTexture9 *source, unsigned tw, unsigned th,
+	float tu, float tv, IDirect3DPixelShader9 *ps, float packed, const float *clamp4)
+{
+	D3DVIEWPORT9 viewport;
+	float quad[4][8], c[2][4], dx = 1.0f / vw, dy = 1.0f / vh;
+	unsigned i;
+	for (i = 0; i < 4; i++)
+	{
+		float u = (float)(i & 1), v = (float)(i >> 1);
+		quad[i][0] = u * 2.0f - 1.0f - dx; quad[i][1] = 1.0f - v * 2.0f + dy; quad[i][2] = 0.5f; quad[i][3] = 1.0f;
+		quad[i][4] = u * tu; quad[i][5] = v * tv; quad[i][6] = 0.0f; quad[i][7] = 1.0f;
+	}
+	ss_target(target);
+	viewport.X = 0; viewport.Y = 0; viewport.Width = vw; viewport.Height = vh; viewport.MinZ = 0.0f; viewport.MaxZ = 1.0f;
+	ss_viewport(&viewport);
+	ss_ps(ps);
+	ss_texture(0, (IDirect3DBaseTexture9 *)source);
+	c[0][0] = 1.0f / tw; c[0][1] = 1.0f / th; c[0][2] = 0.0f; c[0][3] = 0.0f;
+	c[1][0] = packed; c[1][1] = 1.0f; c[1][2] = 0.0f; c[1][3] = 0.0f;
+	ss_constants(1, 0, &c[0][0], 2);
+	if (clamp4) ss_constants(1, 9, clamp4, 1);
+	IDirect3DDevice9_DrawPrimitiveUP(g_device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0]));
+}
+static IDirect3DTexture9 *hud_enlarge_gpu(const unsigned char *bgra, unsigned width, unsigned height)
+{
+	IDirect3DDevice9 *d = g_device;
+	IDirect3DTexture9 *out = NULL;
+	IDirect3DSurface9 *sys = NULL, *level[3] = { NULL, NULL, NULL };
+	D3DLOCKED_RECT lock;
+	POINT at = { 0, 0 };
+	RECT r;
+	unsigned i, y, hidden = 0, w4 = width * 4, h4 = height * 4;
+	float packed, clamp4[4];
+	int ok = 0;
+	if (!width || !height || width > HUD_GPU_SOURCE || height > HUD_GPU_SOURCE || !hud_gpu_ready()) return NULL;
+	for (i = 0; i < width * height; i++)
+		if (!bgra[i * 4 + 3] && (bgra[i * 4] | bgra[i * 4 + 1] | bgra[i * 4 + 2])) hidden++;
+	packed = hidden * 50u >= width * height ? 1.0f : 0.0f;      /* as hud_enlarge_body and hud_store decide it */
+	/* 1. the sheet into the source scratch */
+	if (FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(d, width, height, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL))) return NULL;
+	if (FAILED(IDirect3DSurface9_LockRect(sys, &lock, NULL, 0))) { IDirect3DSurface9_Release(sys); return NULL; }
+	for (y = 0; y < height; y++) memcpy((unsigned char *)lock.pBits + (size_t)y * (unsigned)lock.Pitch, bgra + (size_t)y * width * 4, (size_t)width * 4);
+	IDirect3DSurface9_UnlockRect(sys);
+	if (FAILED(IDirect3DDevice9_UpdateSurface(d, sys, NULL, g_hud_scratch_surface[0], &at))) { IDirect3DSurface9_Release(sys); return NULL; }
+	IDirect3DSurface9_Release(sys);
+	if (FAILED(IDirect3DDevice9_CreateTexture(d, w4, h4, HUD_MIPS, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &out, NULL))) return NULL;
+	for (i = 0; i < HUD_MIPS; i++)
+		if (FAILED(IDirect3DTexture9_GetSurfaceLevel(out, i, &level[i]))) { level[i] = NULL; goto done; }
+	/* the state for all the passes (as depth_copy sets it) */
+	ss_depth(NULL);
+	ss_rs(D3DRS_ALPHATESTENABLE, FALSE); ss_rs(D3DRS_ALPHABLENDENABLE, FALSE);
+	ss_rs(D3DRS_ZENABLE, D3DZB_FALSE); ss_rs(D3DRS_ZWRITEENABLE, FALSE);
+	ss_rs(D3DRS_STENCILENABLE, FALSE); ss_rs(D3DRS_CULLMODE, D3DCULL_NONE);
+	ss_rs(D3DRS_FILLMODE, D3DFILL_SOLID); ss_rs(D3DRS_SCISSORTESTENABLE, FALSE);
+	ss_rs(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
+	ss_vs(g_copy_vs); ss_declaration(g_copy_declaration);
+	ss_sampler(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP); ss_sampler(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+	ss_sampler(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT); ss_sampler(0, D3DSAMP_MINFILTER, D3DTEXF_POINT); ss_sampler(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+	for (i = 1; i < 4; i++) ss_texture(i, NULL);
+	g_targets_changed = 1;                 /* the draw that asked for this sets its own target again */
+	/* 2. 4x, edges clamped to the sheet's own texels */
+	clamp4[0] = 0.5f / HUD_GPU_SOURCE; clamp4[1] = (width - 0.5f) / HUD_GPU_SOURCE;
+	clamp4[2] = 0.5f / HUD_GPU_SOURCE; clamp4[3] = (height - 0.5f) / HUD_GPU_SOURCE;
+	hud_gpu_pass(g_hud_scratch_surface[1], w4, h4, g_hud_scratch[0], HUD_GPU_SOURCE, HUD_GPU_SOURCE, (float)width, (float)height, g_hud_enlarge_ps, packed, clamp4);
+	r.left = 0; r.top = 0; r.right = (LONG)w4; r.bottom = (LONG)h4;
+	if (FAILED(IDirect3DDevice9_StretchRect(d, g_hud_scratch_surface[1], &r, level[0], NULL, D3DTEXF_NONE))) goto done;
+	/* 3. 2x and 1x */
+	hud_gpu_pass(g_hud_scratch_surface[2], width * 2, height * 2, g_hud_scratch[1], HUD_GPU_SOURCE * 4, HUD_GPU_SOURCE * 4, (float)w4, (float)h4, g_hud_down_ps, packed, NULL);
+	r.right = (LONG)(width * 2); r.bottom = (LONG)(height * 2);
+	if (FAILED(IDirect3DDevice9_StretchRect(d, g_hud_scratch_surface[2], &r, level[1], NULL, D3DTEXF_NONE))) goto done;
+	hud_gpu_pass(level[2], width, height, g_hud_scratch[2], HUD_GPU_SOURCE * 2, HUD_GPU_SOURCE * 2, (float)(width * 2), (float)(height * 2), g_hud_down_ps, packed, NULL);
+	ok = 1;
+done:
+	ss_target(g_hud_scratch_surface[2]);   /* (the cache must not keep the address of a surface released below) */
+	ss_texture(0, NULL);
+	for (i = 0; i < HUD_MIPS; i++) if (level[i]) IDirect3DSurface9_Release(level[i]);
+	if (!ok)
+	{
+		static unsigned told;
+		if (told++ < 3) note("HUD sheet %ux%u: the GPU enlarge failed - enlarged on the CPU", width, height);
+		IDirect3DTexture9_Release(out);
+		return NULL;
+	}
+	return out;
+}
+
 /* ================================================================ what the game draws into ==== */
 /* (s11a) Shadow Quality (H2N_SHADOWRES: 512 the Xbox's, 1024, 2048, 4096 for its 512x512): a light's shadow map is made
  * at that size whatever the render scale (2048 when not set); 0: as the render scale makes every surface. */
@@ -3606,7 +4175,7 @@ static target_entry *target_for(const gx_surface *s, int depth, int shadow)
 	}
 	e = &g_targets[i];
 	e->stamp = ++g_target_stamp;
-	g_targets_made++;
+	g_targets_made++; g_hx_targets++;
 	e->memory = s->memory; e->width = s->width; e->height = s->height; e->depth = (unsigned)depth;
 	e->sx = sx; e->sy = sy; e->shadow = (unsigned char)(k > 0.0f);
 	e->real_width = scaled(s->width, sx); e->real_height = scaled(s->height, sy);
@@ -3653,7 +4222,7 @@ static target_entry *scratch_color(unsigned real_width, unsigned real_height)
 	}
 	if (!e->surface) { note("a %ux%u scratch colour surface for a depth-only pass could not be made", real_width, real_height); return NULL; }
 	e->real_width = real_width; e->real_height = real_height;
-	g_targets_made++;
+	g_targets_made++; g_hx_targets++;
 	return e;
 }
 static int set_targets(const gx_state *s)
@@ -4589,6 +5158,37 @@ static void release_targets(void)
 	aa_release();
 }
 
+/* (hitch) called by timing.c at the end of every frame: total = the frame's ms, parts = timing.c's line for it (or NULL) */
+void __cdecl h2n_gfx_hitch(double total, const char *parts)
+{
+	static gx_u64 ct0[CT_COUNT], tsc0;
+	static double qpc0, per_ms;
+	static int limit = -1;
+	static unsigned logged;
+	gx_u64 t1 = tsc();
+	double q1 = hx_now();
+	unsigned i;
+	if (limit < 0) { limit = h2n_env_int("H2N_HITCH", 0); if (limit > 0) h2n_log("       hitch: frames longer than %d ms are logged one by one (H2N_HITCH)\n", limit); }
+	if (!tsc0) { tsc0 = t1; qpc0 = q1; }
+	else if (q1 - qpc0 > 200.0) per_ms = (double)(t1 - tsc0) / (q1 - qpc0);      /* the TSC's ticks a millisecond, over the whole run */
+	if (limit > 0 && parts && total >= (double)limit && per_ms > 0.0 && logged < 400)
+	{
+		double d[CT_COUNT];
+		for (i = 0; i < CT_COUNT; i++) d[i] = (double)(g_ct[i] >= ct0[i] ? g_ct[i] - ct0[i] : g_ct[i]) / per_ms;      /* (the 5 s report zeroes g_ct) */
+		logged++;
+		h2n_log("       hitch %u: frame %.1f ms (%s) | ours in the draw: GPU commands %.1f, surfaces %.1f, shaders %.1f (%u made), textures %.1f, vertices %.1f, state %.1f, draw calls %.1f, clears %.1f, visibility %.1f"
+			" | textures made %u (%.1f ms, slowest %.1f), uploaded %u (%.1f, slowest %.1f); HUD sheets upgraded %u (%.1f, slowest %.1f: %ux%u, %s), hi-res files read %u (%.1f, slowest %.1f), enlarged here %u (%.1f, slowest %.1f), on the GPU %u (%.1f, slowest %.1f); surfaces made %u; letters' page rebuilt %u (%.1f ms, slowest %.1f; %u whole, %u patched, %u letters drawn)\n",
+			logged, total, parts, d[CT_PUSH], d[CT_TARGETS], d[CT_SHADERS], g_shaders_made - g_hx_shaders0, d[CT_TEXTURES], d[CT_VERTICES], d[CT_STATE], d[CT_DRAWCALL], d[CT_CLEAR], d[CT_QUERIES],
+			g_hx_create.n, g_hx_create.ms, g_hx_create.most, g_hx_upload.n, g_hx_upload.ms, g_hx_upload.most,
+			g_hx_upgrade.n, g_hx_upgrade.ms, g_hx_upgrade.most, g_hx_big_w, g_hx_big_h, g_hx_big_redrawn ? "4x" : "left 1x",
+			g_hx_bin.n, g_hx_bin.ms, g_hx_bin.most, g_hx_enlarge.n, g_hx_enlarge.ms, g_hx_enlarge.most, g_hx_gpu.n, g_hx_gpu.ms, g_hx_gpu.most, g_hx_targets, g_hx_text.n, g_hx_text.ms, g_hx_text.most, g_hx_text_full, g_hx_text_patched, g_hx_glyphs);
+	}
+	memset(&g_hx_text, 0, sizeof(hx_ev)); memset(&g_hx_gpu, 0, sizeof(hx_ev)); g_hx_glyphs = 0; g_hx_text_full = 0; g_hx_text_patched = 0;
+	memcpy(ct0, g_ct, sizeof(ct0));
+	memset(&g_hx_upload, 0, sizeof(hx_ev)); memset(&g_hx_create, 0, sizeof(hx_ev)); memset(&g_hx_upgrade, 0, sizeof(hx_ev));
+	memset(&g_hx_bin, 0, sizeof(hx_ev)); memset(&g_hx_enlarge, 0, sizeof(hx_ev));
+	g_hx_big_ms = 0; g_hx_big_w = g_hx_big_h = 0; g_hx_shaders0 = g_shaders_made; g_hx_targets = 0;
+}
 /* s9r: every 5 s with the frame time (timing.c): this file's part of the draw, by part */
 void __cdecl h2n_gfx_perf_report(unsigned frames, double draw_ms)
 {
@@ -5066,6 +5666,7 @@ void gx_present(const gx_surface *back)
 		picture_follow();                 /* (s10w) the window has another size now: the picture is made that size */
 		if (g_lost) { began = 0; return; }
 	}
+	shader_warm_step();                  /* shaders known from earlier runs, made ahead a few ms a frame */
 	IDirect3DDevice9_BeginScene(g_device);
 	began = 1;
 }
