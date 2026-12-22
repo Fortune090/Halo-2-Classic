@@ -155,3 +155,167 @@ void *__cdecl h2n_calloc(unsigned size);
 void *__stdcall h2n_XMemAllocDefault(SIZE_T size, DWORD attributes) { (void)attributes; return h2n_calloc((unsigned)size); }
 void __stdcall h2n_XPhysicalFree(void *address) __asm__("_XPhysicalFree@4");
 void __stdcall h2n_XPhysicalFree(void *address) { h2n_contig_free(address); }     /* the console's own RAM is never handed back */
+
+/* ---- (ww) write watching: which pages of the physical memory the game has written since a given moment ----
+ * The renderer checks every texture and vertex buffer it uses for changes, every frame (a hash of samples, a memcmp of
+ * the vertices): most of what the render thread still spends of its own. Here such memory is made read-only once it has
+ * been checked; the first write the game makes to a page after that faults, the handler below marks the page written
+ * (and makes it writable again) and the write goes on. A check then only needs to look at its pages' marks: none
+ * written since it last looked - nothing to compare. page_gen: when the page was made read-only (a count, g_ww_gen), or
+ * WW_OPEN while it is writable (written, or never watched). A range is clean since g when all its pages are <= g.
+ * Reads from files into such memory are made by Windows, which would fail on a read-only page rather than fault: the
+ * game's ReadFile (xapi.c) opens the pages first (h2n_ww_open), and keeps them open while the read is in flight
+ * (h2n_ww_pin). A page written soon after each time it is closed is left open for a while (hot): no fault every frame.
+ * H2N_WRITEWATCH=0: off (every check compares, as before). */
+#define WW_PAGES   (PHYS_SIZE >> 12)
+#define WW_OPEN    0xffffffffu
+#define WW_GROUP   4u                      /* pages opened together on a fault (16 KB): a stream of writes faults once per group */
+static unsigned *g_ww_page_gen, *g_ww_closed_frame, *g_ww_hot_until;
+static volatile LONG g_ww_gen = 1, g_ww_lock;
+static volatile unsigned g_ww_frame;
+static int g_ww_on = -1;
+static volatile LONG g_ww_faults, g_ww_closes, g_ww_opens_read;
+static DWORD g_ww_eip[16], g_ww_eip_count[16];      /* (test builds) where the writes caught were made */
+static BOOL (WINAPI *g_ww_protect)(void *, SIZE_T, DWORD, DWORD *);
+struct ww_pin { DWORD first, last; OVERLAPPED *where; unsigned frame; };
+static struct ww_pin g_ww_pins[64];
+static volatile LONG g_ww_pin_count;
+static void ww_lock(void) { while (InterlockedCompareExchange(&g_ww_lock, 1, 0)) YieldProcessor(); }
+static void ww_unlock(void) { InterlockedExchange(&g_ww_lock, 0); }
+static void ww_set(DWORD first, DWORD count, DWORD protect)
+{
+	DWORD old;
+	g_ww_protect((void *)(PHYS_VIEW + (first << 12)), count << 12, protect, &old);
+	if (g_alias) g_ww_protect((void *)(PHYS_ALIAS + (first << 12)), count << 12, protect, &old);
+}
+static int ww_page(const void *p, DWORD *page)
+{
+	DWORD a = (DWORD)(ULONG_PTR)p;
+	if (a >= PHYS_VIEW && a < PHYS_VIEW + PHYS_SIZE) { *page = (a - PHYS_VIEW) >> 12; return 1; }
+	if (g_alias && a >= PHYS_ALIAS && a < PHYS_ALIAS + PHYS_SIZE) { *page = (a - PHYS_ALIAS) >> 12; return 1; }
+	return 0;
+}
+static LONG CALLBACK ww_handler(EXCEPTION_POINTERS *e)
+{
+	const EXCEPTION_RECORD *r = e->ExceptionRecord;
+	DWORD page, first, i, n = 0;
+	if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 || r->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+	if (!ww_page((const void *)r->ExceptionInformation[1], &page)) return EXCEPTION_CONTINUE_SEARCH;
+	ww_lock();
+	first = page & ~(WW_GROUP - 1);
+	for (i = first; i < first + WW_GROUP; i++)
+		if (g_ww_page_gen[i] != WW_OPEN)
+		{
+			if (g_ww_frame - g_ww_closed_frame[i] <= 2) g_ww_hot_until[i] = g_ww_frame + 120;     /* written again right away: leave it open */
+			g_ww_page_gen[i] = WW_OPEN; n++;
+		}
+	if (n)
+	{
+		DWORD eip = e->ContextRecord->Eip, k;
+		ww_set(first, WW_GROUP, PAGE_READWRITE);
+		for (k = 0; k < 16 && g_ww_eip[k] && g_ww_eip[k] != eip; k++) {}
+		if (k < 16) { g_ww_eip[k] = eip; g_ww_eip_count[k]++; }
+	}
+	ww_unlock();
+	/* nothing of ours closed it (another thread opened it a moment ago, or it was never ours): ours only if it is writable now */
+	if (!n)
+	{
+		MEMORY_BASIC_INFORMATION m;
+		if (!VirtualQuery((void *)r->ExceptionInformation[1], &m, sizeof(m)) || !(m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) return EXCEPTION_CONTINUE_SEARCH;
+	}
+	else InterlockedIncrement(&g_ww_faults);
+	return EXCEPTION_CONTINUE_EXECUTION;
+}
+int h2n_ww_on(void)
+{
+	if (g_ww_on < 0)
+	{
+		int h2n_env_int(const char *name, int otherwise);
+		g_ww_on = h2n_env_int("H2N_WRITEWATCH", 1) ? 1 : 0;
+		if (g_ww_on)
+		{
+			g_ww_protect = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "VirtualProtect");
+			g_ww_page_gen = malloc(WW_PAGES * sizeof(unsigned));
+			g_ww_closed_frame = calloc(WW_PAGES, sizeof(unsigned));
+			g_ww_hot_until = calloc(WW_PAGES, sizeof(unsigned));
+			if (!g_ww_protect || !g_ww_page_gen || !g_ww_closed_frame || !g_ww_hot_until) g_ww_on = 0;
+			else
+			{
+				memset(g_ww_page_gen, 0xff, WW_PAGES * sizeof(unsigned));
+				AddVectoredExceptionHandler(1, ww_handler);
+				h2n_log("       write watching on: textures and vertices are compared only after the game wrote their pages\n");
+			}
+		}
+	}
+	return g_ww_on;
+}
+/* 1: every page of [p, p + bytes) is watched and unwritten since gen (0: never clean) */
+int h2n_ww_clean(const void *p, unsigned bytes, unsigned gen)
+{
+	DWORD first, last, i;
+	if (!gen || !bytes || !ww_page(p, &first) || !ww_page((const char *)p + bytes - 1, &last) || last < first) return 0;
+	for (i = first; i <= last; i++) if (g_ww_page_gen[i] > gen) return 0;
+	return 1;
+}
+static int ww_pinned(DWORD page)
+{
+	LONG i, n = g_ww_pin_count;
+	for (i = 0; i < n; i++)
+		if (g_ww_pins[i].where && page >= g_ww_pins[i].first && page <= g_ww_pins[i].last)
+		{
+			/* still in flight? (the game's OVERLAPPED: Internal is STATUS_PENDING until Windows has written all of it) */
+			if (g_ww_frame - g_ww_pins[i].frame < 2 || g_ww_pins[i].where->Internal == 0x103) return 1;
+			g_ww_pins[i].where = NULL;
+		}
+	return 0;
+}
+/* make [p, p + bytes) read-only where it is open; returns the count to check against later (0: not watchable) */
+unsigned h2n_ww_close(const void *p, unsigned bytes)
+{
+	DWORD first, last, i, run = 0, frame = g_ww_frame;
+	unsigned gen;
+	if (!bytes || !ww_page(p, &first) || !ww_page((const char *)p + bytes - 1, &last) || last < first) return 0;
+	ww_lock();
+	gen = (unsigned)InterlockedIncrement(&g_ww_gen);
+	for (i = first; i <= last + 1; i++)
+	{
+		if (i <= last && g_ww_page_gen[i] == WW_OPEN && (int)(g_ww_hot_until[i] - frame) <= 0 && !ww_pinned(i))
+		{ g_ww_page_gen[i] = gen; g_ww_closed_frame[i] = frame; run++; continue; }
+		if (run) { ww_set(i - run, run, PAGE_READONLY); InterlockedIncrement(&g_ww_closes); run = 0; }
+	}
+	ww_unlock();
+	return gen;
+}
+/* Windows is about to write [p, p + bytes) (a file read): open it, and mark it written */
+void h2n_ww_open(void *p, unsigned bytes, OVERLAPPED *in_flight)
+{
+	DWORD first, last, i, n = 0;
+	if (g_ww_on <= 0 || !bytes || !ww_page(p, &first) || !ww_page((const char *)p + bytes - 1, &last) || last < first) return;
+	ww_lock();
+	for (i = first; i <= last; i++) if (g_ww_page_gen[i] != WW_OPEN) { g_ww_page_gen[i] = WW_OPEN; n++; }
+	if (n) { ww_set(first, last - first + 1, PAGE_READWRITE); InterlockedIncrement(&g_ww_opens_read); }
+	if (in_flight)
+	{
+		LONG k, count = g_ww_pin_count;
+		for (k = 0; k < count && g_ww_pins[k].where; k++) {}
+		if (k < 64)
+		{
+			g_ww_pins[k].first = first; g_ww_pins[k].last = last; g_ww_pins[k].frame = g_ww_frame; g_ww_pins[k].where = in_flight;
+			if (k == count) InterlockedExchange(&g_ww_pin_count, count + 1);
+		}
+		else for (i = first; i <= last; i++) g_ww_hot_until[i] = g_ww_frame + 600;    /* (no room to follow it: left open ~10 s) */
+	}
+	ww_unlock();
+}
+void h2n_ww_frame(void) { g_ww_frame++; }
+void h2n_ww_report(unsigned *faults, unsigned *closes, unsigned *reads)
+{
+	{
+		char text[400]; int n = 0, k;
+		ww_lock();
+		for (k = 0; k < 16 && g_ww_eip[k]; k++) { if (g_ww_eip_count[k] >= 8) n += snprintf(text + n, sizeof(text) - n, " %08lx:%lu", (unsigned long)g_ww_eip[k], (unsigned long)g_ww_eip_count[k]); g_ww_eip[k] = 0; g_ww_eip_count[k] = 0; }
+		ww_unlock();
+		if (n) h2n_log("       write watching: writes caught at%s\n", text);
+	}
+	*faults = (unsigned)InterlockedExchange(&g_ww_faults, 0); *closes = (unsigned)InterlockedExchange(&g_ww_closes, 0); *reads = (unsigned)InterlockedExchange(&g_ww_opens_read, 0);
+}

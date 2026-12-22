@@ -198,6 +198,7 @@ void h2n_files_report(void)
 	LeaveCriticalSection(&g_files_lock);
 	if (used) h2n_log("%s", lines);
 }
+void h2n_ww_open(void *p, unsigned bytes, OVERLAPPED *in_flight);
 BOOL __stdcall h2n_ReadFile(HANDLE h, void *buffer, DWORD size, DWORD *got, OVERLAPPED *where) __asm__("_ReadFile@20");
 BOOL __stdcall h2n_ReadFile(HANDLE h, void *buffer, DWORD size, DWORD *got, OVERLAPPED *where)
 {
@@ -226,6 +227,7 @@ BOOL __stdcall h2n_ReadFile(HANDLE h, void *buffer, DWORD size, DWORD *got, OVER
 				DWORD low = where->Offset, high = where->OffsetHigh;
 				ULONGLONG in_image = base + position;
 				where->Offset = (DWORD)in_image; where->OffsetHigh = (DWORD)(in_image >> 32);
+				h2n_ww_open(buffer, size, where);
 				ok = read(h, buffer, size, got, where);
 				error = ok ? 0 : GetLastError();
 				where->Offset = low; where->OffsetHigh = high;
@@ -235,6 +237,7 @@ BOOL __stdcall h2n_ReadFile(HANDLE h, void *buffer, DWORD size, DWORD *got, OVER
 			}
 		}
 	}
+	h2n_ww_open(buffer, size, where);     /* (ww: Windows cannot write to pages watched read-only) */
 	ok = read(h, buffer, size, got, where);
 	error = ok ? 0 : GetLastError();
 	file_used(h, 0, size, where, ok, error);

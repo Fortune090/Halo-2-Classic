@@ -10,6 +10,7 @@ extern "C" int h2n_v15;                 /* main.c: 0 = game version 1.0 (the dis
 #define H2N_VA(v10, v15) (h2n_v15 ? (v15) : (v10))
 #endif
 #include <stddef.h>
+#include <stdlib.h>
 #include "gfx.h"
 
 extern "C" {
@@ -229,20 +230,63 @@ static float depth_max()
 	if (g_d3d.target_depth) { layout l; container_layout(g_d3d.target_depth, &l); depth_format = l.format; }
 	return depth_format == D3DFMT_D16 || depth_format == D3DFMT_LIN_D16 ? 65535.0f : 16777215.0f;
 }
-/* (render thread) the resources the next draw uses carry its number in their Lock field - what the console's Direct3D keeps
-   there too, the push buffer's time of their last use - so that IsBusy and BlockUntilNotBusy can tell whether it is done */
+/* (render thread) the resources the next draw uses get its number - what the console's Direct3D keeps in their Lock field,
+   the push buffer's time of their last use - so that IsBusy and BlockUntilNotBusy can tell whether it is done */
+/* (ww) not in the Lock field itself: the headers of vertex buffers lie in the same pages as their vertices, and a write
+   there on every draw kept those pages from being watched (write watching, physmem.c) - every vertex compared again each
+   frame. The stamps are kept here instead, by the resource's address (open addressing, grown as needed; a resource never
+   drawn has none: not busy). Nothing is ever taken out: an old stamp is long done. When it gets very large, everything
+   drawn so far is waited for once and it starts again. */
+struct stamp_slot { const void *resource; DWORD stamp; };
+static stamp_slot *g_stamps;
+static DWORD g_stamp_mask, g_stamp_count;
+static DWORD stamp_hash(const void *resource) { return ((DWORD)(ULONG_PTR)resource >> 4) * 2654435761u; }
+static stamp_slot *stamp_find(const void *resource)
+{
+	DWORD i = stamp_hash(resource) & g_stamp_mask;
+	while (g_stamps[i].resource && g_stamps[i].resource != resource) i = (i + 1) & g_stamp_mask;
+	return &g_stamps[i];
+}
+static const void *stamp_key(const void *resource)      /* (the same header seen through the 0xF0000000 view) */
+{
+	DWORD a = (DWORD)(ULONG_PTR)resource;
+	return a >= 0xf0000000u && a < 0xf8000000u ? (const void *)(ULONG_PTR)(a - 0x70000000u) : resource;
+}
+static void stamp_set(const void *resource, DWORD stamp)
+{
+	stamp_slot *slot;
+	resource = stamp_key(resource);
+	if (!g_stamps || (g_stamp_count + 1) * 2 > g_stamp_mask + 1)
+	{
+		stamp_slot *old = g_stamps;
+		DWORD old_size = g_stamps ? g_stamp_mask + 1 : 0, size = old_size ? old_size * 2 : 65536;
+		if (size > (1u << 21)) { DWORD now = gx_rt_stamp(); if (now > 1) gx_rt_wait(now - 1); size = old_size; old_size = 0; }   /* (too many: start again) */
+		g_stamps = (stamp_slot *)calloc(size, sizeof(stamp_slot));
+		g_stamp_mask = size - 1; g_stamp_count = 0;
+		for (DWORD i = 0; i < old_size; i++) if (old[i].resource) { *stamp_find(old[i].resource) = old[i]; g_stamp_count++; }
+		free(old);
+	}
+	slot = stamp_find(resource);
+	if (!slot->resource) { slot->resource = resource; g_stamp_count++; }
+	slot->stamp = stamp;
+}
+static DWORD stamp_of(const void *resource)
+{
+	if (!g_stamps || !resource) return 0;
+	return stamp_find(stamp_key(resource))->stamp;
+}
 static void stamp_bound()
 {
 	DWORD stamp = gx_rt_stamp();
 	if (!stamp) return;
 	for (int i = 0; i < 4; i++)
 	{
-		if (g_d3d.textures[i]) ((D3DResource *)g_d3d.textures[i])->Lock = stamp;
-		if (g_d3d.palettes[i]) ((D3DResource *)g_d3d.palettes[i])->Lock = stamp;
+		if (g_d3d.textures[i]) stamp_set(g_d3d.textures[i], stamp);
+		if (g_d3d.palettes[i]) stamp_set(g_d3d.palettes[i], stamp);
 	}
-	for (DWORD i = 0; i < g_d3d.stream_count && i < 16; i++) if (g_d3d.streams[i].VertexBuffer) ((D3DResource *)g_d3d.streams[i].VertexBuffer)->Lock = stamp;
-	if (g_d3d.target) ((D3DResource *)g_d3d.target)->Lock = stamp;
-	if (g_d3d.target_depth) ((D3DResource *)g_d3d.target_depth)->Lock = stamp;
+	for (DWORD i = 0; i < g_d3d.stream_count && i < 16; i++) if (g_d3d.streams[i].VertexBuffer) stamp_set(g_d3d.streams[i].VertexBuffer, stamp);
+	if (g_d3d.target) stamp_set(g_d3d.target, stamp);
+	if (g_d3d.target_depth) stamp_set(g_d3d.target_depth, stamp);
 }
 static const gx_state *current_state()
 {
@@ -879,12 +923,12 @@ D3DPalette *WINAPI D3DDevice_CreatePalette2(D3DPALETTESIZE Size)
 	D3DSurface *p = new_container(D3DCOMMON_TYPE_PALETTE | ((DWORD)Size << D3DPALETTE_COMMON_PALETTESIZE_SHIFT), 0, 0, 0, entries * 4);
 	return (D3DPalette *)p;
 }
-D3DCOLOR *WINAPI D3DPalette_Lock2(D3DPalette *pThis, DWORD Flags) { if (!(Flags & D3DLOCK_NOOVERWRITE)) gx_rt_wait(((D3DResource *)pThis)->Lock); g_counters[C_LOCK]++; return (D3DCOLOR *)resource_memory(pThis); }
+D3DCOLOR *WINAPI D3DPalette_Lock2(D3DPalette *pThis, DWORD Flags) { if (!(Flags & D3DLOCK_NOOVERWRITE)) gx_rt_wait(stamp_of(pThis)); g_counters[C_LOCK]++; return (D3DCOLOR *)resource_memory(pThis); }
 
 static void lock_level(D3DPixelContainer *p, DWORD face, DWORD level, D3DLOCKED_RECT *locked, CONST RECT *rect, DWORD flags)
 {
 	layout l;
-	if (!(flags & D3DLOCK_NOOVERWRITE)) gx_rt_wait(((D3DResource *)p)->Lock);   /* (the console's Lock waits for the graphics chip, unless told not to) */
+	if (!(flags & D3DLOCK_NOOVERWRITE)) gx_rt_wait(stamp_of(p));   /* (the console's Lock waits for the graphics chip, unless told not to) */
 	DWORD pitch;
 	BYTE *memory;
 	container_layout(p, &l);
@@ -911,7 +955,7 @@ void WINAPI D3DVolumeTexture_LockBox(D3DVolumeTexture *pThis, UINT Level, D3DLOC
 	layout l;
 	DWORD pitch, height;
 	BYTE *memory;
-	if (!(Flags & D3DLOCK_NOOVERWRITE)) gx_rt_wait(((D3DResource *)pThis)->Lock);
+	if (!(Flags & D3DLOCK_NOOVERWRITE)) gx_rt_wait(stamp_of(pThis));
 	container_layout(pThis, &l);
 	level_bytes(&l, Level, NULL, &height, NULL, &pitch);
 	memory = level_memory(pThis, &l, 0, Level);
@@ -975,8 +1019,8 @@ ULONG WINAPI D3DResource_Release(D3DResource *pThis)
 	}
 	return count;
 }
-BOOL WINAPI D3DResource_IsBusy(D3DResource *pThis) { return pThis && gx_rt_busy(pThis->Lock); }
-void WINAPI D3DResource_BlockUntilNotBusy(D3DResource *pThis) { if (pThis) gx_rt_wait(pThis->Lock); }
+BOOL WINAPI D3DResource_IsBusy(D3DResource *pThis) { return pThis && gx_rt_busy(stamp_of(pThis)); }
+void WINAPI D3DResource_BlockUntilNotBusy(D3DResource *pThis) { if (pThis) gx_rt_wait(stamp_of(pThis)); }
 void WINAPI D3DResource_Register(D3DResource *pThis, void *pBase)
 {
 	static unsigned logged;
@@ -1387,7 +1431,7 @@ namespace D3D
 	/* waits until the GPU is done with the resource (halo2-decompiled from 16 Dec 2026 calls it before reading the back
 	   buffer, 0x13d80): on the PC the picture's surfaces are read through the layer, which is never behind - as
 	   D3DResource_BlockUntilNotBusy above */
-	void __stdcall BlockOnResource(D3DResource *resource) { if (resource) gx_rt_wait(resource->Lock); }
+	void __stdcall BlockOnResource(D3DResource *resource) { if (resource) gx_rt_wait(stamp_of(resource)); }
 	namespace PixelJar
 	{
 		void __stdcall FindSurfaceWithinTexture(D3DPixelContainer *container, D3DCUBEMAP_FACES face, unsigned int level,

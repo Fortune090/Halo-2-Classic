@@ -42,7 +42,7 @@ void __cdecl h2n_perf(int point);
    own. What a draw takes from the game's state besides its gx_state is taken as it is recorded, and read back here */
 static int g_rt;
 int __cdecl h2n_autotest_tick(void);
-static int g_rt_cur_hud, g_rt_cur_fp, g_rt_cur_copied; static unsigned g_rt_cur_cserial;   /* the draw being carried out: h2n_hud_drawing() and g_485a76 as it was recorded; its vertices copied with it */
+static int g_rt_cur_hud, g_rt_cur_fp, g_rt_cur_copied; static unsigned g_rt_cur_cserial, g_rt_cur_pserial;   /* the draw being carried out: h2n_hud_drawing() and g_485a76 as it was recorded; its vertices copied with it */
 static int rt_hud_drawing(void) { return g_rt ? g_rt_cur_hud : h2n_hud_drawing(); }
 static int rt_first_person(void) { return g_rt ? g_rt_cur_fp : *(volatile const unsigned char *)H2N_VA(0x485a76, 0x492296); }
 
@@ -2036,6 +2036,7 @@ typedef struct texture_entry
 	const unsigned char *memory;
 	unsigned format, width, height, depth, levels, cube, volume, content, checked_frame, used_frame, bytes;
 	unsigned quick;                     /* its fingerprint (quick_hash) when content was last made */
+	unsigned ww;                        /* (ww) when its pages were made read-only, just before content was last made from them (0: not watched) */
 	unsigned hires;                     /* the Direct3D texture is 4x the game's sheet; width and height stay the game's */
 	unsigned no_hires;                  /* the sheet's pixels change every frame (a glyph ring / video): keep the game's size */
 	unsigned confirmed;                 /* the same pixels were still there a frame later */
@@ -2225,6 +2226,37 @@ static unsigned quick_hash(const gx_texture *t)
 	if (t->cube) h = hash_words(t->memory + 5 * t->face_bytes, bytes < 64 ? bytes : 64, h);
 	if (t->palette) h = hash_words(t->palette, 1024, h);
 	return h;
+}
+/* (ww) write watching (physmem.c): a texture whose pages the game has not written since content was made from them
+ * needs no look at all - not even quick_hash. Its pages are made read-only just before content_hash reads them; e->ww
+ * is then the moment to compare the pages' marks with. A texture any of whose pages stay writable (hot: written every
+ * frame; or outside the physical memory) is not watched, and checked as before. H2N_WRITEWATCH=0: off. */
+int h2n_ww_on(void);
+int h2n_ww_clean(const void *p, unsigned bytes, unsigned gen);
+unsigned h2n_ww_close(const void *p, unsigned bytes);
+void h2n_ww_frame(void);
+void h2n_ww_report(unsigned *faults, unsigned *closes, unsigned *reads);
+static int g_ww = -1;
+static unsigned g_ww_skipped_textures, g_ww_skipped_vc, g_ww_vc_dirty, g_ww_vc_unwatched, g_ww_vc_noentry;
+static unsigned tex_span(const gx_texture *t)
+{
+	unsigned i, levels = t->levels ? t->levels : 1, span = 0;
+	if (levels > 12) levels = 12;
+	for (i = 0; i < levels; i++) if (t->level_offset[i] + t->level_bytes[i] > span) span = t->level_offset[i] + t->level_bytes[i];
+	return t->cube ? 5 * t->face_bytes + span : span;
+}
+static int tex_clean(const gx_texture *t, unsigned gen)
+{
+	return gen && h2n_ww_clean(t->memory, tex_span(t), gen) && (!t->palette || h2n_ww_clean(t->palette, 1024, gen));
+}
+static unsigned tex_close(const gx_texture *t)       /* -> the e->ww to keep (0: not all of it could be watched) */
+{
+	unsigned gen;
+	if (g_ww < 0) g_ww = h2n_ww_on();
+	if (!g_ww || !t->memory) return 0;
+	if (t->palette && !h2n_ww_close(t->palette, 1024)) return 0;
+	gen = h2n_ww_close(t->memory, tex_span(t));
+	return tex_clean(t, gen) ? gen : 0;
 }
 static void unpack_blocks(unsigned *out, unsigned out_pitch, const unsigned char *source, unsigned format, unsigned width, unsigned height);
 static HRESULT make_texture(const gx_texture *t, unsigned levels, D3DFORMAT format, DWORD usage, D3DPOOL pool, IDirect3DBaseTexture9 **out)
@@ -3939,6 +3971,7 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 	tp = text_is_font_page(t) && ((hudhires_on() && h2n_env_int("H2N_HUDTEXT", 1)) || g_tp_built_set || (e->memory == g_tp_memory && e->hires) || h2n_pad_icon_set());
 	if (!e->texture)
 	{
+		e->ww = tp ? 0 : tex_close(t);           /* (before anything is read from it) */
 		e->format = t->format; e->width = t->width; e->height = t->height; e->depth = t->depth; e->levels = levels; e->cube = t->cube; e->volume = t->volume;
 		e->hires = 0; e->no_hires = 0; e->confirmed = 0; e->change_streak = 0; e->change_frame = 0;
 		if (hudhires_on() && !tp && !t->cube && !t->volume)
@@ -3966,14 +3999,22 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 		e->checked_frame = g_frame;
 		upload_streamed(e, t);
 	}
+	else if (e->checked_frame != g_frame && e->ww && !tp && tex_clean(t, e->ww))
+	{
+		/* (ww) not written since content was made: the same pixels, as when content_hash finds them unchanged below */
+		e->checked_frame = g_frame; e->confirmed = 1; e->change_streak = 0;
+		g_ww_skipped_textures++;
+	}
 	else if (e->checked_frame != g_frame && texquick_on() && !tp && !e->hires && !(e->change_frame && g_frame - e->change_frame < 64)
 		&& ((g_frame + (unsigned)(e - g_textures)) & 15) && quick_hash(t) == e->quick)
 		e->checked_frame = g_frame;                 /* (its fingerprint as when content was made: see quick_hash) */
 	else if (e->checked_frame != g_frame)
 	{
+		unsigned ww = tp ? 0 : tex_close(t);
 		unsigned content = content_hash(t);
 		e->quick = quick_hash(t);
 		e->checked_frame = g_frame;
+		e->ww = ww;
 		if (content != e->content)
 		{
 			/* Rewritten after it had settled. An occasional change (a reticle swapping to another
@@ -4041,7 +4082,7 @@ static void gx_memory_changed_now(const unsigned char *memory)       /* the game
 	{
 		texture_entry *e = &g_textures[(slot + probe) % TEXTURE_SLOTS];
 		if (!e->memory) return;
-		if (e->memory == memory) { e->checked_frame = ~0u; e->content = ~e->content; return; }
+		if (e->memory == memory) { e->checked_frame = ~0u; e->content = ~e->content; e->ww = 0; return; }
 	}
 }
 static void gx_memory_gone_now(const unsigned char *memory)
@@ -4697,6 +4738,7 @@ typedef struct vc_entry
 	unsigned char astream[16];
 	IDirect3DVertexBuffer9 *vb;
 	unsigned bytes, used_frame, change_frame, change_frames, dynamic_until;
+	unsigned ww;                        /* (ww) its streams made read-only just before they were last found the same as the copy (0: not) */
 	struct vc_entry *next;
 } vc_entry;
 #define VC_BUCKETS 4096
@@ -4790,6 +4832,10 @@ static void vc_copy_shadow(vc_entry *e, unsigned first, unsigned last)
 }
 /* The entry for this draw, its vertices low..high (and, for a draw that uses only some of them, the indices) checked
  * against the game's memory and brought up to date. NULL = draw it the old way. */
+static unsigned vc_stream_bytes(const vc_entry *e, const vc_stream *x) { return x->stride ? (e->hi - e->lo) * x->stride + x->elem : x->elem; }
+static const unsigned char *vc_stream_first(const vc_entry *e, const vc_stream *x) { return x->base + (x->stride ? (size_t)e->lo * x->stride : 0); }
+static int vc_stream_clean(const vc_entry *e, const vc_stream *x, unsigned gen) { return h2n_ww_clean(vc_stream_first(e, x), vc_stream_bytes(e, x), gen); }
+static unsigned vc_stream_close(const vc_entry *e, const vc_stream *x) { return h2n_ww_close(vc_stream_first(e, x), vc_stream_bytes(e, x)); }
 static vc_entry *vc_get(const gx_state *s, const vertex_shader *vs, unsigned low, unsigned high, const unsigned short *indices, unsigned count, int sparse)
 {
 	unsigned a, key = 2166136261u, b, i, streams = 0, changed_lo = ~0u, changed_hi = 0;
@@ -4831,6 +4877,26 @@ static vc_entry *vc_get(const gx_state *s, const vertex_shader *vs, unsigned low
 	if (e && e->dynamic_until > g_frame) { g_vc_dynamic++; g_vc_why[5]++; g_vc_why_v[5] += high - low + 1; return NULL; }
 	if (e && e->streams == streams && low >= e->lo && high <= e->hi)
 	{
+		unsigned ww = 0;
+		/* (ww) none of its streams written since they were last found the same as the copy: nothing to compare */
+		if (e->ww)
+		{
+			for (i = 0; i < e->streams && vc_stream_clean(e, &e->s[i], e->ww); i++) {}
+			if (i == e->streams) { e->used_frame = g_frame; g_vc_hits++; g_vc_hit_vertices += high - low + 1; g_ww_skipped_vc++; return e; }
+			g_ww_vc_dirty++;
+		}
+		else g_ww_vc_noentry++;
+		/* otherwise made read-only first, then all of it compared (not only what this draw uses), so that the next draw can rely on it */
+		if (g_ww < 0) g_ww = h2n_ww_on();
+		if (g_ww)
+		{
+			for (i = 0; i < e->streams; i++) { unsigned g = vc_stream_close(e, &e->s[i]); if (!g) break; ww = g; }
+			if (i < e->streams) ww = 0;
+			for (i = 0; ww && i < e->streams; i++) if (!vc_stream_clean(e, &e->s[i], ww)) ww = 0;
+			if (ww) { low = e->lo; high = e->hi; sparse = 0; }
+			else g_ww_vc_unwatched++;
+		}
+		e->ww = 0;
 		/* compare what this draw uses with the copy */
 		for (i = 0; i < e->streams; i++)
 		{
@@ -4854,7 +4920,7 @@ static vc_entry *vc_get(const gx_state *s, const vertex_shader *vs, unsigned low
 				}
 		}
 		e->used_frame = g_frame;
-		if (changed_lo > changed_hi) { g_vc_hits++; g_vc_hit_vertices += high - low + 1; return e; }
+		if (changed_lo > changed_hi) { e->ww = ww; g_vc_hits++; g_vc_hit_vertices += high - low + 1; return e; }
 		/* changed: the copy and the floats of those vertices again; a buffer that changes on most frames goes back to the old way */
 		if (e->change_frame != g_frame)
 		{
@@ -4864,6 +4930,7 @@ static vc_entry *vc_get(const gx_state *s, const vertex_shader *vs, unsigned low
 		}
 		vc_copy_shadow(e, changed_lo, changed_hi);
 		if (!vc_decode(e, changed_lo, changed_hi)) return NULL;
+		e->ww = ww;
 		g_vc_updated++;
 		return e;
 	}
@@ -5099,7 +5166,12 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 	}
 	if (!set_targets(s)) { g_draws_skipped++; return; }
 	ct_mark(CT_TARGETS);
-	vs = vertex_shader_for(s->program, s->program_start);
+	/* (render thread) the program is a copy made only when it changed (pserial): the same copy and start, the same shader - no
+	   compare of up to 2 KB of program with the last one's (vertex_shader_for_mask's memo) on every draw */
+	static unsigned vs_pserial, vs_start, vs_mask; static vertex_shader *vs_last, *vs_variant;
+	int same_program = g_rt && g_rt_cur_pserial && g_rt_cur_pserial == vs_pserial && s->program_start == vs_start && lookup_memo();
+	vs = same_program ? vs_last : vertex_shader_for(s->program, s->program_start);
+	if (!same_program) { vs_pserial = g_rt ? g_rt_cur_pserial : 0; vs_start = s->program_start; vs_last = vs; vs_variant = NULL; }
 	static int vattr = -1;
 	if (vattr < 0) vattr = h2n_env_int("H2N_VATTR", 1) ? 1 : 0;     /* (H2N_VATTR=0: such draws as before, the values written into every vertex) */
 	if (vattr && vs->shader && vc_ready())          /* attributes with one value for all vertices: the variant that reads them from constants (see VR_ATTR) */
@@ -5108,7 +5180,8 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 		for (a = 0; a < 16; a++) if ((vs->inputs & (1u << a)) && !s->attribute[a].data) cm |= 1u << a;
 		if (cm && cm != vs->inputs && __builtin_popcount(cm) <= VA_MOST)
 		{
-			vertex_shader *variant = vertex_shader_for_mask(s->program, s->program_start, cm);
+			vertex_shader *variant = vs_pserial && vs_variant && vs_mask == cm ? vs_variant : vertex_shader_for_mask(s->program, s->program_start, cm);
+			vs_variant = variant; vs_mask = cm;
 			if (variant->shader) vs = variant;
 		}
 	}
@@ -5753,6 +5826,14 @@ void __cdecl h2n_gfx_perf_report(unsigned frames, double draw_ms)
 	if (g_vc_on > 0 && frames)
 		h2n_log("       vertex cache, draws not from it (a frame; vertices): range %u (%u), inline vertices %u (%u), a value for all vertices %u (%u), changing %u (%u), no inputs %u (%u)\n",
 			g_vc_why[1] / frames, g_vc_why_v[1] / frames, g_vc_why[2] / frames, g_vc_why_v[2] / frames, g_vc_why[3] / frames, g_vc_why_v[3] / frames, g_vc_why[5] / frames, g_vc_why_v[5] / frames, g_vc_why[0] / frames, g_vc_why_v[0] / frames);
+	if (g_ww > 0 && frames)
+	{
+		unsigned faults, closes, reads;
+		h2n_ww_report(&faults, &closes, &reads);
+		h2n_log("       write watching (a frame): textures not looked at %u, vertex cache draws not compared %u; and in these %u frames: the game's writes caught %u, ranges made read-only %u, file reads into watched memory %u; vertex cache compares: not watched before %u, written since %u, could not be watched %u\n",
+			g_ww_skipped_textures / frames, g_ww_skipped_vc / frames, frames, faults, closes, reads, g_ww_vc_noentry / frames, g_ww_vc_dirty / frames, g_ww_vc_unwatched / frames);
+	}
+	g_ww_skipped_textures = g_ww_skipped_vc = g_ww_vc_dirty = g_ww_vc_unwatched = g_ww_vc_noentry = 0;
 	memset(g_vc_why, 0, sizeof(g_vc_why)); memset(g_vc_why_v, 0, sizeof(g_vc_why_v));
 	g_vc_hits = g_vc_hit_vertices = g_vc_updated = g_vc_redecoded = g_vc_built = g_vc_dynamic = g_vc_misses = 0;
 	memset(g_ct, 0, sizeof(g_ct)); g_calls_made = g_calls_saved = 0; g_remapped_draws = 0; g_converted_vertices = g_range_vertices = 0; g_targets_made = 0;
@@ -6094,6 +6175,7 @@ static void gx_present_now(const gx_surface *back, int tick)     /* (tick: the a
 	}
 	if (g_texture_sweep_wanted) { g_texture_sweep_wanted = 0; texture_sweep(); }
 	g_frame++;
+	if (g_ww > 0) h2n_ww_frame();
 	g_frame_stamp = g_target_stamp;      /* (s10g) surfaces used before now were used in an earlier frame */
 	aa_frame();               /* anti-aliasing (taa): the next frame's sub-pixel offset */
 	shot = 0;
@@ -6247,7 +6329,7 @@ static void gx_present_now(const gx_surface *back, int tick)     /* (tick: the a
 #define RT_RING (64u << 20)
 enum { RC_DATA = 1, RC_WRAP, RC_DRAW, RC_CLEAR, RC_PRESENT, RC_CHANGED, RC_FREE, RC_SQUEEZE, RC_VIS_BEGIN, RC_VIS_END, RC_SCENE_BEGIN, RC_SCENE_END, RC_GONE };
 typedef struct rc_head { unsigned type, bytes, pad[2]; } rc_head;
-typedef struct rc_draw { gx_state s; unsigned primitive, count, first; const unsigned short *indices; int hud, fp, copied; unsigned cserial; } rc_draw;
+typedef struct rc_draw { gx_state s; unsigned primitive, count, first; const unsigned short *indices; int hud, fp, copied; unsigned cserial, pserial; } rc_draw;
 typedef struct rc_clear { gx_state s; unsigned flags, color, stencil; float z; int rect[4], has_rect; } rc_clear;
 typedef struct rc_present { gx_surface back; int has_back, tick; } rc_present;
 typedef struct rc_squeeze { const unsigned char *target; float pivot, k; } rc_squeeze;
@@ -6262,6 +6344,7 @@ static volatile LONG g_rt_recorded, g_rt_executed;        /* commands */
 static volatile LONG g_rt_frames_recorded, g_rt_frames_done;
 static volatile LONG g_rt_sleeping, g_rt_main_waiting;
 static HANDLE g_rt_wake, g_rt_progress;
+static unsigned g_rt_program_serial;                      /* (the game's thread) the same for the vertex program */
 static unsigned g_rt_constants_serial;                    /* (the game's thread) the number of the last copy of the constants */
 static const void *g_rt_constants, *g_rt_program;        /* (the game's thread) the last copies, this frame */
 static unsigned g_rt_constants_at, g_rt_program_at, g_rt_draw_at;   /* where they are in the ring; where the draw being recorded starts */
@@ -6348,7 +6431,7 @@ static void rt_state_copies(const gx_state *s, const void **constants, const voi
 	}
 	if (s->program)
 	{
-		if (!g_rt_program || memcmp(g_rt_program, s->program, 136 * 16)) g_rt_program = rt_copy(s->program, 136 * 16, &g_rt_program_at);
+		if (!g_rt_program || memcmp(g_rt_program, s->program, 136 * 16)) { g_rt_program = rt_copy(s->program, 136 * 16, &g_rt_program_at); if (!++g_rt_program_serial) g_rt_program_serial = 1; }
 		*program = g_rt_program;
 	}
 }
@@ -6377,6 +6460,7 @@ void gx_draw(const gx_state *s, unsigned primitive, unsigned count, const unsign
 	d->primitive = primitive; d->count = count; d->first = first; d->indices = indices ? copied : NULL;
 	d->hud = h2n_hud_drawing(); d->fp = *(volatile const unsigned char *)H2N_VA(0x485a76, 0x492296); d->copied = vertices != NULL;
 	d->cserial = constants ? g_rt_constants_serial : 0;
+	d->pserial = program ? g_rt_program_serial : 0;
 	g_rt_in_draw = 0;
 	rt_commit();
 }
@@ -6501,9 +6585,9 @@ static void rt_execute(const rc_head *h)
 	case RC_DRAW:
 	{
 		const rc_draw *d = (const rc_draw *)p;
-		g_rt_cur_hud = d->hud; g_rt_cur_fp = d->fp; g_rt_cur_copied = d->copied; g_rt_cur_cserial = d->cserial;
+		g_rt_cur_hud = d->hud; g_rt_cur_fp = d->fp; g_rt_cur_copied = d->copied; g_rt_cur_cserial = d->cserial; g_rt_cur_pserial = d->pserial;
 		gx_draw_now(&d->s, d->primitive, d->count, d->indices, d->first);
-		g_rt_cur_cserial = 0;
+		g_rt_cur_cserial = 0; g_rt_cur_pserial = 0;
 		break;
 	}
 	case RC_CLEAR:
