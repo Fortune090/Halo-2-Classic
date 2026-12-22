@@ -77,6 +77,17 @@ int  __cdecl gx_running(void);
 void __cdecl gx_visibility_begin(void);
 void __cdecl gx_visibility_end(unsigned index);
 int  __cdecl gx_visibility_result(unsigned index, unsigned *pixels);      /* 1: the count is there; 0: not yet; -1: no test of that number */
+/* The render thread (H2N_RENDERTHREAD=1): the gx_* calls are recorded and carried out on a thread of their own, as the
+   console's graphics chip works through its push buffer behind the processor.
+   - the vertices of the next draw are the layer's own (inline ones), in [base, base + bytes): copied with it (0, 0: none)
+   - memory of a resource the game let go: forgotten and freed once the draws before it are done
+   - stamps: the number the next draw will have (0: no render thread); busy while it is not done; waited for */
+void __cdecl gx_transient(const void *base, unsigned bytes);
+void __cdecl gx_memory_free(void *memory);
+unsigned __cdecl gx_rt_stamp(void);
+int  __cdecl gx_rt_busy(unsigned stamp);
+void __cdecl gx_rt_wait(unsigned stamp);
+int  __cdecl gx_rt_device_busy(void);
 /* s9r: where the draw's time goes - the processor's time stamp counter; all of gx_*'s own time so far; the time spent
    reading the game's GPU commands (xd3d.cpp's flush, less the gx_* calls made from it) */
 #ifdef _MSC_VER

@@ -21,6 +21,9 @@ int aa_mode(void);                                          /* H2N_AA: off, fxaa
 void aa_frame(void);                                        /* each frame shown: the next jitter (taa) */
 int aa_jitter(float *x, float *y);                          /* this frame's sub-pixel offset of the 3D, in real pixels; 0 = none */
 void aa_scene_begin(void);                                  /* a view's 3D begins: its camera is read from the game */
+typedef struct aa_capture { float p[40]; long slot; float distance; } aa_capture;   /* (render thread) what aa_scene_begin reads from the game */
+void aa_scene_capture(aa_capture *c);                       /* read it now (the game's thread, as the view begins) */
+void aa_scene_begin_from(const aa_capture *c);              /* and begin the view with it (the render thread) */
 void aa_scene_constants(const float (*c)[4]);               /* the vertex constants of the view's first 3D draw */
 void aa_first_person(IDirect3DDevice9 *device, const aa_view *view);   /* the depth just before the first-person draws (taa) */
 int aa_scene(IDirect3DDevice9 *device, const aa_view *view);           /* the view's 3D is done: anti-alias its rectangle */

@@ -24,13 +24,15 @@ static const char *g_pc_library;
 static int g_pc_looked, g_pc_seen;
 
 /* presses asked for on the command line of a test: H2N_KEYS=start@12,a@15.5 (a name, and the second it is pressed at) */
-static struct { unsigned button; int analog; double at; unsigned frame; } g_script[64];     /* at a second, or (name@f123) at a frame */
+static struct { unsigned button; int analog; double at; unsigned frame, hold; int stick, ticks; } g_script[64];     /* at a second, or (name@f123) at a frame; (name@f123*60) held 60 frames */
 static unsigned g_script_count, g_script_polls[64];
 static int g_script_read;
 
 static const struct { const char *name; unsigned button; int analog; } g_names[] = {
 	{ "lthumb", PAD_LEFT_THUMB, -1 }, { "rthumb", PAD_RIGHT_THUMB, -1 }, { "start", PAD_START, -1 }, { "back", PAD_BACK, -1 }, { "up", PAD_UP, -1 }, { "down", PAD_DOWN, -1 }, { "left", PAD_LEFT, -1 }, { "right", PAD_RIGHT, -1 },
 	{ "a", 0, AN_A }, { "b", 0, AN_B }, { "x", 0, AN_X }, { "y", 0, AN_Y }, { "black", 0, AN_BLACK }, { "white", 0, AN_WHITE }, { "lt", 0, AN_LEFT_TRIGGER }, { "rt", 0, AN_RIGHT_TRIGGER } };
+/* (autotest) the sticks in a script: these names, after the buttons' (index - 16 = the stick way, as apply_press numbers them) */
+static const char *const g_script_sticks[8] = { "forward", "backward", "strafeleft", "straferight", "lookup", "lookdown", "lookleft", "lookright" };
 
 /* presses fed to a running test: H2N_KEYFILE names a text file, and every line added to it while the game runs is one press
  * (a button name, or forward/backward/left/right-of-stick names, optionally name*readings to hold it), "shot" to save the frame, or "trace" for what F11 does */
@@ -134,14 +136,29 @@ static void read_script(void)
 		while (*list && *list != '@' && *list != ',' && n < 15) name[n++] = *list++;
 		name[n] = 0;
 		if (*list != '@') break;
-		for (i = 0; i < sizeof(g_names) / sizeof(g_names[0]); i++)
-			if (!strcmp(name, g_names[i].name))
+		for (i = 0; i < sizeof(g_names) / sizeof(g_names[0]) + 8; i++)
+		{
+			int stick = i >= sizeof(g_names) / sizeof(g_names[0]) ? (int)(i - sizeof(g_names) / sizeof(g_names[0])) : -1;
+			if (strcmp(name, stick >= 0 ? g_script_sticks[stick] : g_names[i].name)) continue;
+			g_script[g_script_count].button = stick >= 0 ? 0 : g_names[i].button; g_script[g_script_count].analog = stick >= 0 ? -1 : g_names[i].analog;
+			g_script[g_script_count].stick = stick; g_script[g_script_count].hold = 0; g_script[g_script_count].ticks = 0;
+			if (list[1] == 't')               /* (autotest) name@t123*30: at the autostarted level's tick 123, held 30 ticks */
 			{
-				g_script[g_script_count].button = g_names[i].button; g_script[g_script_count].analog = g_names[i].analog;
-				if (list[1] == 'f') { g_script[g_script_count].frame = (unsigned)strtoul(list + 2, NULL, 10); g_script[g_script_count].at = -1.0; }
-				else { g_script[g_script_count].frame = 0; g_script[g_script_count].at = strtod(list + 1, NULL); }
-				g_script_count++;
+				char *end;
+				g_script[g_script_count].frame = (unsigned)strtoul(list + 2, &end, 10); g_script[g_script_count].at = -1.0;
+				g_script[g_script_count].hold = *end == '*' ? (unsigned)strtoul(end + 1, NULL, 10) : 1;
+				g_script[g_script_count].ticks = 1;
 			}
+			else if (list[1] == 'f')
+			{
+				char *end;
+				g_script[g_script_count].frame = (unsigned)strtoul(list + 2, &end, 10); g_script[g_script_count].at = -1.0;
+				if (*end == '*') g_script[g_script_count].hold = (unsigned)strtoul(end + 1, NULL, 10);
+			}
+			else { g_script[g_script_count].frame = 0; g_script[g_script_count].at = strtod(list + 1, NULL); }
+			g_script_count++;
+			break;
+		}
 		while (*list && *list != ',') list++;
 		if (*list == ',') list++;
 	}
@@ -392,11 +409,19 @@ void h2n_pad_read(h2n_pad *pad)
 	}
 	if (g_wheel_polls > 0) InterlockedDecrement(&g_wheel_polls);
 	live_presses(pad, &lx, &ly, &rx, &ry, 0);
+	int __cdecl h2n_autotest_tick(void);
+	int tick = g_script_count ? h2n_autotest_tick() : -1;
 	for (i = 0; i < g_script_count; i++)
-		if (g_script[i].at < 0.0 ? (h2n_frames() >= g_script[i].frame && g_script_polls[i] < 2 && ++g_script_polls[i]) : (now >= g_script[i].at && now < g_script[i].at + 0.12))     /* a frame-timed press lasts two readings */
+		if (g_script[i].ticks ? (tick >= 0 && (unsigned)tick >= g_script[i].frame && (unsigned)tick < g_script[i].frame + g_script[i].hold) : g_script[i].at < 0.0 ? (g_script[i].hold ? h2n_frames() >= g_script[i].frame && h2n_frames() < g_script[i].frame + g_script[i].hold
+				: (h2n_frames() >= g_script[i].frame && g_script_polls[i] < 2 && ++g_script_polls[i])) : (now >= g_script[i].at && now < g_script[i].at + 0.12))     /* a frame-timed press lasts two readings (or its hold) */
 		{
 			pad->buttons |= g_script[i].button;
 			if (g_script[i].analog >= 0) pad->analog[g_script[i].analog] = 255;
+			switch (g_script[i].stick)
+			{
+			case 0: ly += 32767; break; case 1: ly -= 32767; break; case 2: lx -= 32767; break; case 3: lx += 32767; break;
+			case 4: ry += 32767; break; case 5: ry -= 32767; break; case 6: rx -= 32767; break; case 7: rx += 32767; break;
+			}
 		}
 	pad->lx = (short)(lx > 32767 ? 32767 : lx < -32768 ? -32768 : lx); pad->ly = (short)(ly > 32767 ? 32767 : ly < -32768 ? -32768 : ly);
 	pad->rx = (short)(rx > 32767 ? 32767 : rx < -32768 ? -32768 : rx); pad->ry = (short)(ry > 32767 ? 32767 : ry < -32768 ? -32768 : ry);

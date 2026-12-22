@@ -320,6 +320,20 @@ static void h2n_watch(void)
 	h2n_log("watch %6lu: %lu moving, %lu standing\n", tick, moving, standing);
 }
 
+/* (autotest) H2N_FIXEDSTEP=1: the vertical blanks come from the frames, not the clock - h2n_present makes exactly the ones a
+ * frame waits for, at once - so each frame is exactly as much game time (1/60 s with H2N_HZ=60 and H2N_UNLOCK), however
+ * long it really took: two runs of one script see the same game on the same frame, and their pictures can be compared. */
+static int g_fixed_step = -1;
+static int fixed_step(void) { if (g_fixed_step < 0) g_fixed_step = h2n_env_int("H2N_FIXEDSTEP", 0) ? 1 : 0; return g_fixed_step; }
+static void vblank_fire(void)
+{
+	struct vblank_data data;
+	data.vblank = (DWORD)InterlockedIncrement(&g_vblanks);
+	data.flags = 0;
+	if (g_swaps_shown != g_swaps_asked) { g_swaps_shown = g_swaps_asked; data.flags = 1; }   /* D3DVBLANK_SWAPDONE */
+	data.swap = (DWORD)g_swaps_shown;
+	if (g_callback) g_callback(&data);
+}
 static DWORD WINAPI vblank_thread(void *unused)
 {
 	LARGE_INTEGER now;
@@ -340,6 +354,19 @@ static DWORD WINAPI vblank_thread(void *unused)
 		}
 		next += period;
 		if (now.QuadPart - next > period * 4) next = now.QuadPart + period;      /* fell far behind (a debugger, a stall): start over */
+		if (fixed_step())                                   /* (the frames make the vertical blanks: h2n_present) */
+		{
+			static DWORD ticks, fired;
+			data.vblank = ++ticks;                          /* (only paces the watchdog below) */
+			if (g_last_frame_ms && (LONG)GetTickCount() - g_last_frame_ms > 250 && (ticks % 15) == 0)
+			{
+				/* a frame that waits for a vertical blank without presenting one would wait for ever: give it one */
+				if (fired++ < 8 || (fired % 100) == 0) h2n_log("       fixed step: no frame for %ld ms; vertical blank %lu given by the clock (%lu so far)\n", (LONG)GetTickCount() - g_last_frame_ms, (unsigned long)g_vblanks + 1, (unsigned long)fired);
+				vblank_fire();
+				SetEvent(g_tick);
+			}
+			goto watchdog;
+		}
 		data.vblank = (DWORD)InterlockedIncrement(&g_vblanks);
 		if (g_vb_lock && (data.vblank % 30) == 0) next = vb_lock(next, period);
 		data.flags = 0;
@@ -348,6 +375,7 @@ static DWORD WINAPI vblank_thread(void *unused)
 		h2n_scrub_stack(0x4000);
 		if (g_callback) g_callback(&data);
 		SetEvent(g_tick);
+	watchdog:
 		if (g_main_thread && g_main_stack_top && (data.vblank % 3) == 0)
 		{
 			/* (s10p) a runaway recursion fills the main thread's 16 MB stack in well under a second and dies where nothing
@@ -474,6 +502,8 @@ void __cdecl h2n_perf(int point)
 }
 void __cdecl h2n_perf_tick(void) { g_pf_ticks++; }
 double h2n_ip_cost_ms(int reset);
+static FILE *g_frametimes;
+int __cdecl h2n_autotest_tick(void);
 static void perf_frame_end(void)
 {
 	static const int seg[][2] = { { PF_START, PF_UPDATE }, { PF_UPDATE, PF_TICKS_END }, { PF_TICKS_END, PF_CAMERAS }, { PF_CAMERAS, PF_DRAW },
@@ -493,6 +523,25 @@ static void perf_frame_end(void)
 				g_pf_sum[i] += ms; if (ms > g_pf_max[i]) g_pf_max[i] = ms;
 			}
 		total = (double)(g_pf_at[PF_END] - g_pf_at[PF_START]) * f;
+		{
+			/* (autotest) H2N_FRAMETIMES=file: every frame's time, by frame number, for comparing two runs frame by frame */
+			static int open_tried;
+			if (!open_tried++)
+			{
+				const char *path = getenv("H2N_FRAMETIMES");
+				if (path && *path && (g_frametimes = h2n_real_fopen(path, "w")) != NULL)
+				{
+					setvbuf(g_frametimes, NULL, _IOFBF, 1 << 16);
+					fprintf(g_frametimes, "frame,tick,total_ms,draw_ms\n");
+				}
+			}
+			if (g_frametimes)
+			{
+				double draw = (g_pf_seen >> PF_DRAW & 1u) && (g_pf_seen >> PF_WAIT0 & 1u) && g_pf_at[PF_WAIT0] >= g_pf_at[PF_DRAW]
+					? (double)(g_pf_at[PF_WAIT0] - g_pf_at[PF_DRAW]) * f : 0.0;
+				fprintf(g_frametimes, "%u,%d,%.3f,%.3f\n", g_frames + 1, h2n_autotest_tick(), total, draw);
+			}
+		}
 		g_pf_frame_sum += total; if (total > g_pf_frame_max) g_pf_frame_max = total;
 		{
 			/* (hitch) this frame's parts, for gfx9.c's line about a long frame (H2N_HITCH) */
@@ -610,10 +659,20 @@ unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsign
 	if (waits > 4) waits = 1;
 	h2n_perf(PF_VBLANK);
 	InterlockedIncrement(&g_swaps_asked);
+	if (fixed_step())
+	{
+		static int told;
+		if (!told++) h2n_log("       fixed step (H2N_FIXEDSTEP): every frame is %u vertical blank(s) of game time, whatever it took\n", waits ? waits : 1);
+		for (unsigned i = 0; i < (waits ? waits : 1u); i++) vblank_fire();
+	}
+	else
+	{
 	while (waits && g_swaps_shown != g_swaps_asked) WaitForSingleObject(g_tick, 100);
 	for (unsigned i = 1; i < waits; i++) WaitForSingleObject(g_tick, 100);
+	}
 	perf_frame_end();
 	g_frames++;
+	{ void __cdecl h2n_autostart_poll(void); h2n_autostart_poll(); }      /* (autotest: H2N_AUTOSTART) */
 	h2n_pace_update();
 	h2n_watch();
 	movie_watch();
@@ -635,11 +694,20 @@ unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsign
 	}
 	{
 		double quiet = ((LONG)GetTickCount() - g_last_activity_ms) / 1000.0;
-		int limit = g_run_seconds && now >= g_run_seconds;
-		if (limit || (g_run_seconds && now >= QUIET_AFTER && quiet >= QUIET_FOR))
+		static int stop_frame = -1;     /* (autotest) H2N_STOPFRAME=n: stop after frame n - the same point of a fixed-step run every time */
+		int limit = g_run_seconds && now >= g_run_seconds, at_frame;
+		if (stop_frame < 0) stop_frame = h2n_env_int("H2N_STOPFRAME", 0);
+		at_frame = stop_frame > 0 && g_frames >= (unsigned)stop_frame;
+		{
+			static int stop_tick = -1;  /* (autotest) H2N_STOPTICK=n: stop at the autostarted level's tick n */
+			if (stop_tick < 0) stop_tick = h2n_env_int("H2N_STOPTICK", 0);
+			if (stop_tick > 0 && h2n_autotest_tick() >= stop_tick) { at_frame = 1; if (!stop_frame) stop_frame = (int)g_frames; }
+		}
+		if (limit || at_frame || (g_run_seconds && !stop_frame && now >= QUIET_AFTER && quiet >= QUIET_FOR))
 		{
 			InterlockedIncrement(&g_reporting);
-			if (limit) h2n_log("\n=== test build: stopping at the %u-second limit ===\n", g_run_seconds);
+			if (at_frame) h2n_log("\n=== test build: stopping at frame %u (H2N_STOPFRAME) ===\n", g_frames);
+			else if (limit) h2n_log("\n=== test build: stopping at the %u-second limit ===\n", g_run_seconds);
 			else h2n_log("\n=== test build: stopping after %.0f seconds: nothing new has happened for %.0f seconds ===\n", now, quiet);
 			h2n_log("frames presented: %u (%.1f a second), vertical blanks: %ld\n", g_frames, g_frames / now, (long)g_vblanks);
 			print_counters("average per frame:", g_totals, count, g_frames ? g_frames : 1);
@@ -647,6 +715,7 @@ unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsign
 			gx_report();
 			apu_report();
 			h2n_log("the game's main loop was still running when the test stopped it\n");
+			if (g_frametimes) fflush(g_frametimes);
 			h2n_pad_rumble_stop();
 			ExitProcess(0);
 		}

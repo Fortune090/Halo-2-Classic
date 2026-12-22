@@ -229,10 +229,26 @@ static float depth_max()
 	if (g_d3d.target_depth) { layout l; container_layout(g_d3d.target_depth, &l); depth_format = l.format; }
 	return depth_format == D3DFMT_D16 || depth_format == D3DFMT_LIN_D16 ? 65535.0f : 16777215.0f;
 }
+/* (render thread) the resources the next draw uses carry its number in their Lock field - what the console's Direct3D keeps
+   there too, the push buffer's time of their last use - so that IsBusy and BlockUntilNotBusy can tell whether it is done */
+static void stamp_bound()
+{
+	DWORD stamp = gx_rt_stamp();
+	if (!stamp) return;
+	for (int i = 0; i < 4; i++)
+	{
+		if (g_d3d.textures[i]) ((D3DResource *)g_d3d.textures[i])->Lock = stamp;
+		if (g_d3d.palettes[i]) ((D3DResource *)g_d3d.palettes[i])->Lock = stamp;
+	}
+	for (DWORD i = 0; i < g_d3d.stream_count && i < 16; i++) if (g_d3d.streams[i].VertexBuffer) ((D3DResource *)g_d3d.streams[i].VertexBuffer)->Lock = stamp;
+	if (g_d3d.target) ((D3DResource *)g_d3d.target)->Lock = stamp;
+	if (g_d3d.target_depth) ((D3DResource *)g_d3d.target_depth)->Lock = stamp;
+}
 static const gx_state *current_state()
 {
 	gx_state *s = &g_state;
 	const DWORD *r = D3D__RenderState;
+	stamp_bound();
 	s->program = (const unsigned (*)[4])g_d3d.program; s->program_start = g_d3d.program_start; s->program_selected = g_d3d.program_selected; s->fvf = g_d3d.vertex_shader;
 	s->constants = (const float (*)[4])g_d3d.constants;
 	s->depth_max = depth_max();
@@ -508,7 +524,9 @@ static void end_primitive()
 			offset += attribute_bytes(format);
 		}
 		g_counters[C_VERTICES] += g_raw_count * 4 / size;
+		gx_transient(g_raw, g_raw_count * 4);
 		gx_draw(s, g_d3d.begin_type, g_raw_count * 4 / size, NULL, 0);
+		gx_transient(NULL, 0);
 		g_raw_count = 0;
 	}
 	if (g_element_count)
@@ -522,7 +540,9 @@ static void end_primitive()
 	{
 		const gx_state *s = current_state();
 		for (int i = 0; i < 16; i++) { g_state.attribute[i].data = (const unsigned char *)(g_d3d.begin_vertices + i * 4); g_state.attribute[i].stride = 64 * sizeof(float); g_state.attribute[i].type = D3DVSDT_FLOAT4; }
+		gx_transient(g_d3d.begin_vertices, g_d3d.begin_count * 64 * sizeof(float));
 		gx_draw(s, g_d3d.begin_type, g_d3d.begin_count, NULL, 0);
+		gx_transient(NULL, 0);
 		g_d3d.begin_count = 0;
 	}
 }
@@ -568,7 +588,7 @@ HRESULT WINAPI D3DDevice_Reset(D3DPRESENT_PARAMETERS *pp)
 }
 ULONG WINAPI D3DDevice_Release() { return 0; }
 HRESULT WINAPI D3DDevice_PersistDisplay() { return S_OK; }
-BOOL WINAPI D3DDevice_IsBusy() { return FALSE; }
+BOOL WINAPI D3DDevice_IsBusy() { return gx_rt_device_busy(); }
 void WINAPI D3DDevice_KickPushBuffer() { }
 void WINAPI D3DDevice_FlushVertexCache() { }
 void WINAPI D3DDevice_SetFlickerFilter(DWORD Filter) { }
@@ -859,11 +879,12 @@ D3DPalette *WINAPI D3DDevice_CreatePalette2(D3DPALETTESIZE Size)
 	D3DSurface *p = new_container(D3DCOMMON_TYPE_PALETTE | ((DWORD)Size << D3DPALETTE_COMMON_PALETTESIZE_SHIFT), 0, 0, 0, entries * 4);
 	return (D3DPalette *)p;
 }
-D3DCOLOR *WINAPI D3DPalette_Lock2(D3DPalette *pThis, DWORD Flags) { g_counters[C_LOCK]++; return (D3DCOLOR *)resource_memory(pThis); }
+D3DCOLOR *WINAPI D3DPalette_Lock2(D3DPalette *pThis, DWORD Flags) { if (!(Flags & D3DLOCK_NOOVERWRITE)) gx_rt_wait(((D3DResource *)pThis)->Lock); g_counters[C_LOCK]++; return (D3DCOLOR *)resource_memory(pThis); }
 
-static void lock_level(D3DPixelContainer *p, DWORD face, DWORD level, D3DLOCKED_RECT *locked, CONST RECT *rect)
+static void lock_level(D3DPixelContainer *p, DWORD face, DWORD level, D3DLOCKED_RECT *locked, CONST RECT *rect, DWORD flags)
 {
 	layout l;
+	if (!(flags & D3DLOCK_NOOVERWRITE)) gx_rt_wait(((D3DResource *)p)->Lock);   /* (the console's Lock waits for the graphics chip, unless told not to) */
 	DWORD pitch;
 	BYTE *memory;
 	container_layout(p, &l);
@@ -879,17 +900,18 @@ static void lock_level(D3DPixelContainer *p, DWORD face, DWORD level, D3DLOCKED_
 	gx_memory_changed(resource_memory(p));
 	g_counters[C_LOCK]++;
 }
-void WINAPI D3DSurface_LockRect(D3DSurface *pThis, D3DLOCKED_RECT *pLockedRect, CONST RECT *pRect, DWORD Flags) { lock_level(pThis, 0, 0, pLockedRect, pRect); }
-void WINAPI D3DTexture_LockRect(D3DTexture *pThis, UINT Level, D3DLOCKED_RECT *pLockedRect, CONST RECT *pRect, DWORD Flags) { lock_level(pThis, 0, Level, pLockedRect, pRect); }
+void WINAPI D3DSurface_LockRect(D3DSurface *pThis, D3DLOCKED_RECT *pLockedRect, CONST RECT *pRect, DWORD Flags) { lock_level(pThis, 0, 0, pLockedRect, pRect, Flags); }
+void WINAPI D3DTexture_LockRect(D3DTexture *pThis, UINT Level, D3DLOCKED_RECT *pLockedRect, CONST RECT *pRect, DWORD Flags) { lock_level(pThis, 0, Level, pLockedRect, pRect, Flags); }
 void WINAPI D3DCubeTexture_LockRect(D3DCubeTexture *pThis, D3DCUBEMAP_FACES FaceType, UINT Level, D3DLOCKED_RECT *pLockedRect, CONST RECT *pRect, DWORD Flags)
 {
-	lock_level(pThis, (DWORD)FaceType, Level, pLockedRect, pRect);
+	lock_level(pThis, (DWORD)FaceType, Level, pLockedRect, pRect, Flags);
 }
 void WINAPI D3DVolumeTexture_LockBox(D3DVolumeTexture *pThis, UINT Level, D3DLOCKED_BOX *pLockedVolume, CONST D3DBOX *pBox, DWORD Flags)
 {
 	layout l;
 	DWORD pitch, height;
 	BYTE *memory;
+	if (!(Flags & D3DLOCK_NOOVERWRITE)) gx_rt_wait(((D3DResource *)pThis)->Lock);
 	container_layout(pThis, &l);
 	level_bytes(&l, Level, NULL, &height, NULL, &pitch);
 	memory = level_memory(pThis, &l, 0, Level);
@@ -947,14 +969,14 @@ ULONG WINAPI D3DResource_Release(D3DResource *pThis)
 			if ((D3DResource *)g_d3d.palettes[i] == pThis) g_d3d.palettes[i] = NULL;
 		}
 		if (o->parent) D3DResource_Release(o->parent);
-		if (o->memory) { gx_memory_gone((const unsigned char *)o->memory); h2n_contig_free(o->memory); }
+		if (o->memory) gx_memory_free(o->memory);      /* (forgotten by the picture, and freed, once the draws before now are done) */
 		o->magic = 0;
 		h2n_free(o);
 	}
 	return count;
 }
-BOOL WINAPI D3DResource_IsBusy(D3DResource *pThis) { return FALSE; }
-void WINAPI D3DResource_BlockUntilNotBusy(D3DResource *pThis) { }
+BOOL WINAPI D3DResource_IsBusy(D3DResource *pThis) { return pThis && gx_rt_busy(pThis->Lock); }
+void WINAPI D3DResource_BlockUntilNotBusy(D3DResource *pThis) { if (pThis) gx_rt_wait(pThis->Lock); }
 void WINAPI D3DResource_Register(D3DResource *pThis, void *pBase)
 {
 	static unsigned logged;
@@ -1365,7 +1387,7 @@ namespace D3D
 	/* waits until the GPU is done with the resource (halo2-decompiled from 16 Dec 2026 calls it before reading the back
 	   buffer, 0x13d80): on the PC the picture's surfaces are read through the layer, which is never behind - as
 	   D3DResource_BlockUntilNotBusy above */
-	void __stdcall BlockOnResource(D3DResource *resource) { }
+	void __stdcall BlockOnResource(D3DResource *resource) { if (resource) gx_rt_wait(resource->Lock); }
 	namespace PixelJar
 	{
 		void __stdcall FindSurfaceWithinTexture(D3DPixelContainer *container, D3DCUBEMAP_FACES face, unsigned int level,

@@ -1297,3 +1297,104 @@ void h2n_pc_first_settings(void)
 	ini_set("network_port", "9369");
 	if (ini_save()) h2n_log("settings: no h2classic\\settings.ini yet - written with H2Classic Settings' defaults (borderless %dx%d, render scale x%s); PC Options under Settings changes them\n", w, h, ini_get("render_multiplier", "?"));
 }
+
+/* ---- (autotest) H2N_AUTOSTART=<map>: once the main menu is up and a player is signed in, start that campaign map (a name
+ * such as 03b_newmombasa, or a whole scenarios\... path) at H2N_AUTODIFF (0 Easy .. 3 Legendary), as the campaign's own
+ * "start the chosen map" does (function_23643f: the options made by function_138110, the map, the level's keys from the
+ * campaign table, the signed in players), with a fixed random seed (H2N_AUTOSEED, default 1) so two runs play the same.
+ * For automated tests (scripts/autotest.py); version 1.0 only. ---- */
+extern void PC_FASTCALL g_options_new(void *options) __asm__("?function_138110@@YIXPAUs_game_options@@@Z");
+extern void PC_FASTCALL g_game_change(const void *options) __asm__("?function_18e790@@YIXPBUs_game_options@@@Z");
+extern void *PC_FASTCALL g_level_find(const char *name) __asm__("?function_19c320@@YIPAUs_entry_a@@PBD@Z");
+extern void __stdcall g_local_players(void *entries, void *address, void *count) __asm__("?function_23654b@@YGXPAX00@Z");
+unsigned __cdecl h2n_frames(void);
+static int g_at_phase;                /* 0 not started, 1 started (the menu's level still up), 2 the autostarted level is running */
+static DWORD g_at_last_tick;
+static int g_at_saw_inactive;
+/* (autotest) the game tick of the level H2N_AUTOSTART started, from its start; -1 before it: pictures, presses and the stop
+   of a test keyed to this are at the same point of the game whatever the loading or the menus took */
+int __cdecl h2n_autotest_tick(void)
+{
+	DWORD time;
+	if (g_at_phase < 1 || h2n_v15) return -1;
+	time = *(DWORD *)0x510C54u;                             /* the game time globals (1.0): +0 active, +8 the tick */
+	if (g_at_phase == 1)
+	{
+		DWORD tick;
+		if (!time || !*(unsigned char *)time) { g_at_saw_inactive = 1; return -1; }
+		tick = *(DWORD *)(time + 8);
+		if (g_at_saw_inactive || tick < g_at_last_tick)
+		{
+			g_at_phase = 2;
+			h2n_log("autotest: the level is running (frame %u); ticks count from here\n", h2n_frames());
+		}
+		else { g_at_last_tick = tick; return -1; }
+	}
+	if (!time || !*(unsigned char *)time) return -1;
+	{
+		/* the game's tick starts again within the level (after its opening cutscene): keep counting on from where it was */
+		static DWORD offset, last;
+		DWORD tick = *(DWORD *)(time + 8);
+		if (tick < last)
+		{
+			offset += last + 1;
+			h2n_log("autotest: the game's tick started again (frame %u): level tick %lu from here\n", h2n_frames(), (unsigned long)offset);
+		}
+		last = tick;
+		return (int)(offset + tick);
+	}
+}
+void __cdecl h2n_autostart_poll(void)
+{
+	static int state = -1;            /* -1 not looked, 0 off/done, 1 waiting */
+	(void)h2n_autotest_tick();
+	static unsigned waited;
+	static char path[0x104];
+	static unsigned char options[0x1118 + 16];
+	unsigned char *view;
+	long count = 0, *entry;
+	unsigned char address[8];
+	const char *name;
+	if (state == 0) return;
+	if (state < 0)
+	{
+		name = getenv("H2N_AUTOSTART");
+		state = 0;
+		if (!name || !*name) return;
+		if (h2n_v15) { h2n_log("autotest: H2N_AUTOSTART is for game version 1.0 only\n"); return; }
+		if (strchr(name, '\\')) snprintf(path, sizeof(path), "%s", name);
+		else snprintf(path, sizeof(path), "scenarios\\solo\\%s\\%s", name, name);
+		h2n_log("autotest: %s will be started at difficulty %d once the main menu is up and a player is signed in\n", path, h2n_env_int("H2N_AUTODIFF", 0));
+		state = 1;
+	}
+	view = *(unsigned char **)H2N_VA(0x4e6948u, 0u);          /* the game options (state at +8: 3 = the main menu) */
+	if (!view || *(long *)(view + 8) != 3) return;
+	memset(options, 0, sizeof(options));
+	g_local_players(options + 0x2d4, address, &count);
+	if (count <= 0)
+	{
+		if (waited++ % 600 == 0) h2n_log("autotest: the main menu is up; waiting for a signed in player\n");
+		return;
+	}
+	g_options_new(options);
+	options[0] = 1; options[1] = options[2] = options[3] = 0;              /* the state: campaign */
+	*(unsigned *)(options + 0x10) = (unsigned)h2n_env_int("H2N_AUTOSEED", 1); /* the random seed (the menu's: rand ^ ticks ^ time) */
+	strncpy((char *)options + 0x1c, path, 0x103);
+	*(short *)(options + 0x12a) = (short)h2n_env_int("H2N_AUTODIFF", 0);
+	entry = (long *)g_level_find(path);
+	*(long *)(options + 0x14) = entry ? entry[0] : 1;
+	*(long *)(options + 0x18) = entry ? entry[1] : -1;
+	g_local_players(options + 0x2d4, address, &count);
+	options[0x2cc] = 1;
+	memcpy(options + 0x2cd, address, 6);
+	*(long *)(options + 0x268) = 1;
+	memcpy(options + 0x26c, address, 6);
+	options[0x12c] = count > 1;                                              /* split screen */
+	options[0x12d] = count <= 1;                                             /* single player */
+	h2n_log("autotest: starting %s (level keys %ld %ld%s), difficulty %d, %ld player(s), seed %u\n", path, *(long *)(options + 0x14), *(long *)(options + 0x18),
+		entry ? "" : " - not in the campaign table", (int)*(short *)(options + 0x12a), count, *(unsigned *)(options + 0x10));
+	g_at_last_tick = *(DWORD *)0x510C54u ? *(DWORD *)(*(DWORD *)0x510C54u + 8) : 0;
+	g_at_phase = 1;
+	g_game_change(options);
+	state = 0;
+}

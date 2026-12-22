@@ -138,14 +138,26 @@ int aa_jitter(float *x, float *y)
 }
 
 /* ================================================================ the game's camera */
-void aa_scene_begin(void)
+void aa_scene_capture(aa_capture *c)
 {
 	/* the view's projection record (s_2fd90_projection, unknown_02b400.cpp), which function_2ba10 builds with function_2fd90
 	   for the view before drawing it: +0x34 the view's frame (scale, forward = right, left = up, up = backward, position),
 	   +0x78 the projection matrix (m[0] scale_x, m[5] scale_y, m[8] -offset_x, m[9] -offset_y) */
-	const float *p = (const float *)H2N_VA(0x4b9e14, 0x4c6634);
+	memcpy(c->p, (const float *)H2N_VA(0x4b9e14, 0x4c6634), sizeof(c->p));
+	c->slot = *(const long *)H2N_VA(0x4b9ed4, 0x4c66f4);                       /* g_4b9ed4: the view's player (function_2ba10) */
+	c->distance = *(const float *)H2N_VA(0x48565c, 0x491e7c);                  /* g_48565c: the depth buffer's value 1 is this far (function_12d50) */
+}
+void aa_scene_begin(void)
+{
+	aa_capture c;
+	aa_scene_capture(&c);
+	aa_scene_begin_from(&c);
+}
+void aa_scene_begin_from(const aa_capture *c)
+{
+	const float *p = c->p;
 	int i;
-	g_slot = *(const long *)H2N_VA(0x4b9ed4, 0x4c66f4) & 3;                   /* g_4b9ed4: the view's player (function_2ba10): what it keeps is its own */
+	g_slot = c->slot & 3;                                                       /* what the view's player keeps is its own */
 	if (!temporal(aa_mode())) return;
 	for (i = 0; i < 3; i++)
 	{
@@ -156,7 +168,7 @@ void aa_scene_begin(void)
 	}
 	g_camera.scale_x = p[30 + 0]; g_camera.scale_y = p[30 + 5];
 	g_camera.offset_x = -p[30 + 8]; g_camera.offset_y = -p[30 + 9];
-	g_camera.distance = *(const float *)H2N_VA(0x48565c, 0x491e7c);          /* g_48565c: the depth buffer's value 1 is this far (function_12d50) */
+	g_camera.distance = c->distance;
 	g_camera.valid = g_camera.scale_x != 0.0f && g_camera.scale_y != 0.0f && g_camera.distance > 0.0f;
 }
 

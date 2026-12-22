@@ -16,6 +16,7 @@ extern int h2n_v15;                     /* main.c: 0 = game version 1.0 (the dis
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <emmintrin.h>
 #include <stdarg.h>
 #include <direct.h>
 #include "gfx.h"
@@ -37,10 +38,18 @@ FILE *h2n_real_fopen(const char *name, const char *mode);
 void h2n_window_open(void);
 void h2n_display_rate(HWND window);
 void __cdecl h2n_perf(int point);
+/* (render thread, H2N_RENDERTHREAD) on: the gx_* calls are recorded on the game's thread and carried out on a thread of their
+   own. What a draw takes from the game's state besides its gx_state is taken as it is recorded, and read back here */
+static int g_rt;
+int __cdecl h2n_autotest_tick(void);
+static int g_rt_cur_hud, g_rt_cur_fp, g_rt_cur_copied; static unsigned g_rt_cur_cserial;   /* the draw being carried out: h2n_hud_drawing() and g_485a76 as it was recorded; its vertices copied with it */
+static int rt_hud_drawing(void) { return g_rt ? g_rt_cur_hud : h2n_hud_drawing(); }
+static int rt_first_person(void) { return g_rt ? g_rt_cur_fp : *(volatile const unsigned char *)H2N_VA(0x485a76, 0x492296); }
 
 static HWND g_window;
 static IDirect3D9 *g_d3d;
-static int g_ex;                 /* the device is a Direct3D 9Ex one (H2N_AA=dlss: its textures can be shared with the DLSS helper) */
+static int g_ex;
+static volatile int g_prof_tick = -1;   /* (H2N_PROFILE) the level tick of the frame last shown */                 /* the device is a Direct3D 9Ex one (H2N_AA=dlss: its textures can be shared with the DLSS helper) */
 static IDirect3DDevice9 *g_device;
 static D3DPRESENT_PARAMETERS g_pp;
 static unsigned g_frame;
@@ -326,6 +335,7 @@ static struct
 	RECT scissor; unsigned char scissor_known;
 	float vc[256][4]; unsigned char vc_known[256];
 	float pc[64][4]; unsigned char pc_known[64];
+	unsigned vc_serial;     /* (render thread) the copy of the game's 192 constants registers 0-191 hold now; 0: not known */
 } g_ss;
 static void ss_forget(void) { memset(&g_ss, 0, sizeof(g_ss)); }
 static unsigned g_ss_wrong;                        /* (H2N_GFXCACHE=2, a test: each call left out is checked against the device's own state) */
@@ -427,10 +437,15 @@ static void ss_scissor(const RECT *r)
 	if (g_cache_on && g_ss.scissor_known && !memcmp(&g_ss.scissor, r, sizeof(*r))) { g_calls_saved++; return; }
 	IDirect3DDevice9_SetScissorRect(g_device, r); g_calls_made++; g_ss.scissor = *r; g_ss.scissor_known = 1;
 }
+static __inline int reg_same(const float *a, const float *b)        /* one register's 16 bytes the same (compared inline: a memcmp call each was most of ss_constants) */
+{
+	return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)a), _mm_loadu_si128((const __m128i *)b))) == 0xffff;
+}
 static void ss_constants(int pixel, unsigned start, const float *data, unsigned count)   /* only the registers that differ, in runs */
 {
 	float (*shadow)[4] = pixel ? g_ss.pc : g_ss.vc;
 	unsigned char *known = pixel ? g_ss.pc_known : g_ss.vc_known;
+	if (!pixel && start < 192) g_ss.vc_serial = 0;
 	unsigned limit = pixel ? 64u : 256u, i = 0, run, made = g_calls_made;
 	if (!g_cache_on || start + count > limit)
 	{
@@ -441,7 +456,7 @@ static void ss_constants(int pixel, unsigned start, const float *data, unsigned 
 	}
 	while (i < count)
 	{
-		if (known[start + i] && !memcmp(shadow[start + i], data + 4 * i, 16))
+		if (known[start + i] && reg_same(shadow[start + i], data + 4 * i))
 		{
 			if (g_cache_on == 2)
 			{
@@ -451,7 +466,7 @@ static void ss_constants(int pixel, unsigned start, const float *data, unsigned 
 			}
 			i++; continue;
 		}
-		for (run = i; run < count && !(known[start + run] && !memcmp(shadow[start + run], data + 4 * run, 16)); run++)
+		for (run = i; run < count && !(known[start + run] && reg_same(shadow[start + run], data + 4 * run)); run++)
 		{
 			memcpy(shadow[start + run], data + 4 * run, 16); known[start + run] = 1;
 		}
@@ -485,7 +500,7 @@ static void set_defaults(void)
 	ss_rs(D3DRS_CLIPPING, TRUE);
 }
 
-int gx_open(unsigned width, unsigned height)
+static int gx_open_now(unsigned width, unsigned height)
 {
 	WNDCLASSA wc;
 	RECT r;
@@ -886,13 +901,35 @@ static unsigned component(unsigned token, unsigned which)      /* the same opera
 	unsigned s = (swizzle_of(token) >> (which * 2)) & 3;
 	return with_swizzle(token, SWZ(s, s, s, s));
 }
+/* (lookups) the hashes here are only ever compared within one run (texture contents, shader programs and keys), so the
+ * hash can be anything good: two lanes of murmur3's mixing, 8 bytes a step, instead of FNV-1a's one multiply a byte
+ * (about 6x faster; textures' per-frame checks and every draw's shader keys go through it). H2N_FASTHASH=0: FNV-1a. */
+static int g_fast_hash = -1;
+static unsigned rotl32(unsigned x, int r) { return (x << r) | (x >> (32 - r)); }
 static unsigned hash_words(const void *data, unsigned bytes, unsigned h)
 {
 	const unsigned char *p = data;
 	unsigned i;
+	if (g_fast_hash < 0) g_fast_hash = h2n_env_int("H2N_FASTHASH", 1) ? 1 : 0;
+	if (g_fast_hash)
+	{
+		unsigned a = h, b = h ^ 0x9e3779b9u, k, m;
+		for (i = 0; i + 8 <= bytes; i += 8)
+		{
+			memcpy(&k, p + i, 4); memcpy(&m, p + i + 4, 4);
+			k *= 0xcc9e2d51u; k = rotl32(k, 15); k *= 0x1b873593u; a ^= k; a = rotl32(a, 13); a = a * 5 + 0xe6546b64u;
+			m *= 0xcc9e2d51u; m = rotl32(m, 15); m *= 0x1b873593u; b ^= m; b = rotl32(b, 13); b = b * 5 + 0xe6546b64u;
+		}
+		for (; i < bytes; i++) a = (a ^ p[i]) * 16777619u;
+		a ^= rotl32(b, 16) ^ bytes;
+		a ^= a >> 16; a *= 0x85ebca6bu; a ^= a >> 13; a *= 0xc2b2ae35u; a ^= a >> 16;
+		return a;
+	}
 	for (i = 0; i < bytes; i++) h = (h ^ p[i]) * 16777619u;
 	return h;
 }
+static int g_lookup_memo = -1;          /* (lookups) H2N_LOOKUPMEMO=0: every draw's shaders looked up by hash, as before */
+static int lookup_memo(void) { if (g_lookup_memo < 0) g_lookup_memo = h2n_env_int("H2N_LOOKUPMEMO", 1) ? 1 : 0; return g_lookup_memo; }
 
 static void dump_words(const char *what, const unsigned *words, unsigned count)       /* for a shader Direct3D 9 refused: enough to see why from the log */
 {
@@ -1078,9 +1115,15 @@ static void probe_refused(const unsigned *t, unsigned count, const char *what, u
  * c196 = (P, Q, R, 0): the depth Direct3D 9 cuts triangles by is (z * w) * P + w * Q + R (see gx_draw).
  * Besides the console's outputs the shader writes texture coordinate 5 = (z * w, w, 0, 1): the pixel shader makes
  * the depth of each pixel from it, as the console's GPU does from the position itself. */
-enum { VR_POSITION = 12, VR_OUTPUT = 13, VR_MAC = 27, VR_ILU = 28, VR_SCRATCH = 29, VR_SCRATCH2 = 30, VR_ZERO = 31, VC_SCALE = 192, VC_OFFSET = 193, VC_NUMBERS = 194, VC_LIMITS = 195, VC_DEPTH = 196,
-	VC_HELPERS = 5 };
-typedef struct vertex_shader { unsigned hash, length, inputs, told; unsigned key[136][4]; IDirect3DVertexShader9 *shader; IDirect3DVertexDeclaration9 *declaration; unsigned slot[16], stride; struct vertex_shader *next; } vertex_shader;
+enum { VR_POSITION = 12, VR_OUTPUT = 13, VR_ATTR = 23, VR_MAC = 27, VR_ILU = 28, VR_SCRATCH = 29, VR_SCRATCH2 = 30, VR_ZERO = 31, VC_SCALE = 192, VC_OFFSET = 193, VC_NUMBERS = 194, VC_LIMITS = 195, VC_DEPTH = 196,
+	VC_HELPERS = 5, VC_ATTR = 200, VA_MOST = 4 };
+/* (VR_ATTR, VC_ATTR) An attribute the game gives one value for all of a draw's vertices (SetVertexData4f: the console
+ * reads it as a vertex attribute) used to be written into every vertex here - and the vertex cache could not take such
+ * a draw at all: 130-360 draws and 40,000-85,000 vertices a frame of the level's geometry decoded again every frame, the
+ * largest part of the render thread's own work. A variant of the program's shader now reads up to VA_MOST of them from
+ * constant registers c200-c203, through temporaries r23-r26 (an instruction may read only one constant register), and
+ * its vertices hold only the attributes that do differ from vertex to vertex: the cache takes those draws. */
+typedef struct vertex_shader { unsigned hash, length, inputs, told, const_mask; unsigned key[136][4]; IDirect3DVertexShader9 *shader; IDirect3DVertexDeclaration9 *declaration; unsigned slot[16], stride; struct vertex_shader *next; } vertex_shader;
 static vertex_shader *g_vertex_shaders[256];
 static void shader_record(char kind, const void *key, unsigned bytes);   /* (shader warm-up, below pixel_shader_for) */
 static double hx_now(void);
@@ -1090,6 +1133,7 @@ static unsigned field(const unsigned *w, int word, int shift, int bits) { return
 static unsigned d3d_mask(unsigned m) { return ((m & 8) >> 3) | ((m & 4) >> 1) | ((m & 2) << 1) | ((m & 1) << 3); }
 
 typedef struct operand { unsigned token[2], count; } operand;
+static unsigned g_vp_const_mask;     /* (while a shader is made) its attributes read from constants: see VR_ATTR */
 static operand vp_source(const unsigned *w, int which, unsigned *inputs)
 {
 	static const int place[3][7] = {      /* word and shift of: negate, x, y, z, w, register, multiplexer */
@@ -1104,7 +1148,10 @@ static operand vp_source(const unsigned *w, int which, unsigned *inputs)
 	switch (mux)
 	{
 	case 1: o.token[0] = SRC(RT_TEMP, reg > 12 ? 12 : reg, swizzle); break;
-	case 2: o.token[0] = SRC(RT_INPUT, field(w, 1, 9, 4), swizzle); *inputs |= 1u << field(w, 1, 9, 4); break;
+	case 2:
+		if (g_vp_const_mask & (1u << field(w, 1, 9, 4)))     /* (one value for all vertices: its temporary, loaded from c200+ at the start) */
+		{ o.token[0] = SRC(RT_TEMP, VR_ATTR + (unsigned)__builtin_popcount(g_vp_const_mask & ((1u << field(w, 1, 9, 4)) - 1)), swizzle); break; }
+		o.token[0] = SRC(RT_INPUT, field(w, 1, 9, 4), swizzle); *inputs |= 1u << field(w, 1, 9, 4); break;
 	case 3:
 		o.token[0] = SRC(RT_CONST, field(w, 1, 13, 8), swizzle);
 		if (field(w, 3, 1, 1)) { o.token[0] |= REL_ADDRESS; o.token[1] = SRC(RT_ADDR, 0, XXXX); o.count = 2; }
@@ -1147,7 +1194,7 @@ static void vp_describe(const unsigned *w, char *text, unsigned size)
 		field(w, 3, 11, 1) ? "o" : "c", field(w, 3, 3, 8), field(w, 3, 12, 4), field(w, 3, 2, 1) ? "ilu" : "mac", field(w, 3, 0, 1) ? " END" : "");
 }
 
-static vertex_shader *vertex_shader_for(const unsigned (*program)[4], unsigned start)
+static vertex_shader *vertex_shader_for_mask(const unsigned (*program)[4], unsigned start, unsigned const_mask)
 {
 	unsigned length = 0, hash, i, inputs = 0, temps_read = 0, outputs = 0;
 	vertex_shader *v;
@@ -1156,13 +1203,20 @@ static vertex_shader *vertex_shader_for(const unsigned (*program)[4], unsigned s
 	HRESULT hr;
 
 	while (start + length < 136) { length++; if (program[start + length - 1][3] & 1) break; }
-	hash = hash_words(program[start], length * 16, 2166136261u);
-	for (v = g_vertex_shaders[hash & 255]; v; v = v->next)
-		if (v->hash == hash && v->length == length && !memcmp(v->key, program[start], length * 16)) return v;
+	{
+		/* (lookups) most draws use the program the draw before did: compare with that one before hashing */
+		static vertex_shader *last, *last_variant;
+		vertex_shader *memo = const_mask ? last_variant : last;
+		if (memo && lookup_memo() && memo->const_mask == const_mask && memo->length == length && !memcmp(memo->key, program[start], length * 16)) return memo;
+		hash = hash_words(program[start], length * 16, 2166136261u);
+		for (v = g_vertex_shaders[hash & 255]; v; v = v->next)
+			if (v->hash == hash && v->length == length && v->const_mask == const_mask && !memcmp(v->key, program[start], length * 16)) { if (const_mask) last_variant = v; else last = v; return v; }
+	}
 
 	v = calloc(1, sizeof(*v));
-	v->hash = hash; v->length = length; memcpy(v->key, program[start], length * 16);
+	v->hash = hash; v->length = length; v->const_mask = const_mask; memcpy(v->key, program[start], length * 16);
 	v->next = g_vertex_shaders[hash & 255]; g_vertex_shaders[hash & 255] = v;
+	g_vp_const_mask = const_mask;
 
 	/* what it reads, so that temporaries start at zero as they do on the console */
 	for (i = 0; i < length; i++)
@@ -1180,11 +1234,11 @@ static vertex_shader *vertex_shader_for(const unsigned (*program)[4], unsigned s
 				if (mux == 2) inputs |= 1u << field(w, 1, 9, 4);
 			}
 	}
-	v->inputs = inputs;
+	v->inputs = inputs & ~const_mask;
 
 	memset(&c, 0, sizeof(c));
 	put(&c, 0xfffe0300);
-	for (i = 0; i < 16; i++) if (inputs & (1u << i)) declare(&c, USAGE_TEXCOORD, i, RT_INPUT, i);
+	for (i = 0; i < 16; i++) if (v->inputs & (1u << i)) declare(&c, USAGE_TEXCOORD, i, RT_INPUT, i);
 	declare(&c, USAGE_POSITION, 0, RT_OUTPUT, 0);
 	declare(&c, USAGE_COLOR, 0, RT_OUTPUT, 1);
 	declare(&c, USAGE_COLOR, 1, RT_OUTPUT, 2);
@@ -1193,6 +1247,7 @@ static vertex_shader *vertex_shader_for(const unsigned (*program)[4], unsigned s
 	for (i = 0; i <= 12; i++) ins(&c, OP_MOV, 2, DST(RT_TEMP, i, M_ALL), SRC(RT_CONST, VC_NUMBERS, i == 12 ? SWZ(0, 0, 0, 1) : XXXX));
 	ins(&c, OP_MOV, 2, DST(RT_TEMP, VR_ZERO, M_ALL), SRC(RT_CONST, VC_NUMBERS, XXXX));
 	for (i = 0; i < 10; i++) ins(&c, OP_MOV, 2, DST(RT_TEMP, VR_OUTPUT + i, M_ALL), SRC(RT_CONST, VC_NUMBERS, i == 2 ? YYYY : SWZ(0, 0, 0, 1)));
+	for (i = 0; i < (unsigned)__builtin_popcount(const_mask); i++) ins(&c, OP_MOV, 2, DST(RT_TEMP, VR_ATTR + i, M_ALL), CONSTANT(VC_ATTR + i));   /* (see VR_ATTR) */
 	(void)temps_read;
 	for (i = 0; i < length; i++) if (field(program[start + i], 3, 1, 1)) break;
 	if (i < length) ins(&c, OP_MOVA, 2, DST(RT_ADDR, 0, M_X), SRC(RT_CONST, VC_NUMBERS, XXXX));      /* the address register starts at zero */
@@ -1332,7 +1387,7 @@ static vertex_shader *vertex_shader_for(const unsigned (*program)[4], unsigned s
 
 	g_shader_problems += check_shader(c.t, c.n, "the shader for vertex program", hash);
 	{ double t0 = hx_now(); hr = IDirect3DDevice9_CreateVertexShader(g_device, (const DWORD *)c.t, &v->shader); g_shader_create_ms += hx_now() - t0; }
-	if (SUCCEEDED(hr)) shader_record('V', program[start], length * 16);
+	if (SUCCEEDED(hr) && !const_mask) shader_record('V', program[start], length * 16);   /* (variants are not recorded: older builds cut the file at a record they do not know) */
 	g_shaders_made++; if (FAILED(hr)) g_shaders_refused++;
 	if (dump_wanted(hash)) { dump_words("the console's program", (const unsigned *)program[start], length * 4); dump_words("the shader made from it", c.t, c.n); }
 	if (FAILED(hr))
@@ -1346,9 +1401,10 @@ static vertex_shader *vertex_shader_for(const unsigned (*program)[4], unsigned s
 	else if (g_trace) h2n_log("       vertex program %08x: %u instructions -> %u words of shader, reads attributes %04x, writes outputs %04x\n", hash, length, c.n, inputs, outputs);
 	free(c.t);
 
+	g_vp_const_mask = 0;
 	v->stride = 0;
 	for (i = 0; i < 16; i++)
-		if (inputs & (1u << i))
+		if (v->inputs & (1u << i))
 		{
 			D3DVERTEXELEMENT9 *e = &elements[v->stride / 16];
 			e->Stream = 0; e->Offset = (WORD)v->stride; e->Type = D3DDECLTYPE_FLOAT4; e->Method = D3DDECLMETHOD_DEFAULT; e->Usage = D3DDECLUSAGE_TEXCOORD; e->UsageIndex = (BYTE)i;
@@ -1362,6 +1418,8 @@ static vertex_shader *vertex_shader_for(const unsigned (*program)[4], unsigned s
 	IDirect3DDevice9_CreateVertexDeclaration(g_device, elements, &v->declaration);
 	return v;
 }
+
+static vertex_shader *vertex_shader_for(const unsigned (*program)[4], unsigned start) { return vertex_shader_for_mask(program, start, 0); }
 
 /* ================================================================ register combiners ==== */
 /* registers of the translated shader: r0, r1 the combiners' own; r2-r5 the four textures; r6, r7 the two colours;
@@ -1591,13 +1649,16 @@ static void shadow_compare(code *c, const pixel_key *k, unsigned i, unsigned mod
 }
 static pixel_shader *pixel_shader_for(const pixel_key *k)
 {
-	unsigned hash = hash_words(k, sizeof(*k), 2166136261u), i, count = k->combiner_count & 15;
+	static pixel_shader *last;          /* (lookups) the draw before's: compared before hashing */
+	unsigned hash, i, count = k->combiner_count & 15;
 	pixel_shader *p;
+	if (last && lookup_memo() && !memcmp(&last->key, k, sizeof(*k))) return last;
+	hash = hash_words(k, sizeof(*k), 2166136261u);
 	code c;
 	HRESULT hr;
 	static unsigned seen_modes[24] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
 
-	for (p = g_pixel_shaders[hash & 255]; p; p = p->next) if (p->hash == hash && !memcmp(&p->key, k, sizeof(*k))) return p;
+	for (p = g_pixel_shaders[hash & 255]; p; p = p->next) if (p->hash == hash && !memcmp(&p->key, k, sizeof(*k))) { last = p; return p; }
 	p = calloc(1, sizeof(*p));
 	p->key = *k; p->hash = hash; p->next = g_pixel_shaders[hash & 255]; g_pixel_shaders[hash & 255] = p;
 
@@ -1974,6 +2035,7 @@ typedef struct texture_entry
 {
 	const unsigned char *memory;
 	unsigned format, width, height, depth, levels, cube, volume, content, checked_frame, used_frame, bytes;
+	unsigned quick;                     /* its fingerprint (quick_hash) when content was last made */
 	unsigned hires;                     /* the Direct3D texture is 4x the game's sheet; width and height stay the game's */
 	unsigned no_hires;                  /* the sheet's pixels change every frame (a glyph ring / video): keep the game's size */
 	unsigned confirmed;                 /* the same pixels were still there a frame later */
@@ -1981,6 +2043,7 @@ typedef struct texture_entry
 	unsigned change_frame;              /* the last frame the pixels were seen to change */
 	IDirect3DBaseTexture9 *texture;
 	IDirect3DBaseTexture9 *staging;     /* 9Ex device (H2N_AA=dlss), where a format cannot be dynamic: filled here, then copied in */
+	unsigned job, job_gen;              /* its streaming job (slot + 1; 0 none) and that slot's generation then */
 } texture_entry;
 static void texture_drop(IDirect3DBaseTexture9 **texture, IDirect3DBaseTexture9 **staging)
 {
@@ -2142,6 +2205,27 @@ static unsigned content_hash(const gx_texture *t)
 	if (t->palette) h = hash_words(t->palette, 1024, h);
 	return h;
 }
+/* A texture's fingerprint: four 64-byte lines of level 0 (its start, a third, two thirds, its end), the last face's start
+ * and the palette. content_hash reads 97 lines of every texture a draw uses, every frame - ~1.5 MB a frame and the
+ * largest part of the render thread's own time that was left. texture_for now looks at this every frame and makes
+ * content_hash (whose value is what the Hi-Res HUD's sheets are found by: unchanged) only when it differs, on every
+ * 16th frame for each texture (staggered), and on every frame for the HUD's sheets and for what changed in the last 64
+ * frames. content_hash is itself a sample: a change it would see is now seen within 16 frames at the latest, a new
+ * texture written over an old one (all of it different) at once. H2N_TEXQUICK=0: content_hash every frame, as before. */
+static unsigned quick_hash(const gx_texture *t)
+{
+	unsigned bytes = t->level_bytes[0], h = 0x811c9dc5u;
+	const unsigned char *p = t->memory;
+	if (bytes <= 256) h = hash_words(p, bytes, h);
+	else
+	{
+		unsigned third = (bytes / 3) & ~63u;
+		h = hash_words(p, 64, h); h = hash_words(p + third, 64, h); h = hash_words(p + 2 * third, 64, h); h = hash_words(p + bytes - 64, 64, h);
+	}
+	if (t->cube) h = hash_words(t->memory + 5 * t->face_bytes, bytes < 64 ? bytes : 64, h);
+	if (t->palette) h = hash_words(t->palette, 1024, h);
+	return h;
+}
 static void unpack_blocks(unsigned *out, unsigned out_pitch, const unsigned char *source, unsigned format, unsigned width, unsigned height);
 static HRESULT make_texture(const gx_texture *t, unsigned levels, D3DFORMAT format, DWORD usage, D3DPOOL pool, IDirect3DBaseTexture9 **out)
 {
@@ -2170,17 +2254,16 @@ static double hx_now(void)
 static void hx_add(hx_ev *e, double t0) { double ms = hx_now() - t0; e->n++; e->ms += ms; if (ms > e->most) e->most = ms; }
 static void upload_body(texture_entry *e, const gx_texture *t)
 ;
+static void tex_job_cancel(texture_entry *e);
 static void upload(texture_entry *e, const gx_texture *t)
-{ double hx0 = hx_now(); upload_body(e, t); hx_add(&g_hx_upload, hx0); }
-static void upload_body(texture_entry *e, const gx_texture *t)
+{ double hx0 = hx_now(); tex_job_cancel(e); upload_body(e, t); hx_add(&g_hx_upload, hx0); }
+static void upload_range(IDirect3DBaseTexture9 *into, const gx_texture *t, unsigned first, unsigned end)
 {
 	unsigned faces = t->cube ? 6 : 1, face, level;
 	D3DFORMAT compressed = format_compressed(t->format);
 	int by_hand = compressed != D3DFMT_UNKNOWN && ((t->width | t->height) & 3);
-	IDirect3DBaseTexture9 *into = e->staging ? e->staging : e->texture;
-	g_texture_uploads++;
 	for (face = 0; face < faces; face++)
-		for (level = 0; level < e->levels; level++)
+		for (level = first; level < end; level++)
 		{
 			unsigned width = t->width >> level, height = t->height >> level, depth = t->depth >> level;
 			const unsigned char *source = t->memory + face * t->face_bytes + t->level_offset[level];
@@ -2211,6 +2294,11 @@ static void upload_body(texture_entry *e, const gx_texture *t)
 			if (t->cube) IDirect3DCubeTexture9_UnlockRect((IDirect3DCubeTexture9 *)into, (D3DCUBEMAP_FACES)face, level);
 			else IDirect3DTexture9_UnlockRect((IDirect3DTexture9 *)into, level);
 		}
+}
+static void upload_body(texture_entry *e, const gx_texture *t)
+{
+	g_texture_uploads++;
+	upload_range(e->staging ? e->staging : e->texture, t, 0, e->levels);
 	if (e->staging) IDirect3DDevice9_UpdateTexture(g_device, e->staging, e->texture);
 }
 /* block-compressed textures whose size is not a multiple of four (Direct3D 9 will not create those) are unpacked here */
@@ -2324,7 +2412,7 @@ static int hudhires_on(void)
 }
 static int hud_sheet(const gx_texture *t)
 {
-	if (!hudhires_on() || !h2n_hud_drawing()) return 0;
+	if (!hudhires_on() || !rt_hud_drawing()) return 0;
 	if (t->cube || t->volume || t->depth > 1) return 0;
 	if (!t->width || !t->height || t->width > 512 || t->height > 512) return 0;
 	if (!format_bytes(t->format) && format_compressed(t->format) == D3DFMT_UNKNOWN) return 0;
@@ -3655,6 +3743,154 @@ static IDirect3DBaseTexture9 *text_page_texture(texture_entry *e, const gx_textu
 	return e->texture;
 }
 
+/* ================================================================ texture streaming thread ==== */
+/* A new area's first frame used to make and fill dozens of textures in one go: the unpacking here, then the driver
+ * copying each to the GPU at its first draw - 100-200 ms frames. Now a new 2D texture of 128 texels or more with mip
+ * levels gets only its small levels (64 and under) filled at once and is drawn from those (SetLOD: Direct3D 9 keeps the
+ * larger levels off the GPU); a worker thread fills the large levels from a copy of the game's data and sends them to
+ * the GPU (SetLOD 0, PreLoad), one texture after another. The device is made multithreaded, so its calls from both
+ * threads are safe. Such a texture is blurry for a frame or a few. H2N_TEXTHREAD=0 = everything at once, as before. */
+typedef struct tex_job
+{
+	int state;                        /* 0 free, 1 queued, 2 being filled */
+	int cancel;
+	unsigned gen;
+	IDirect3DBaseTexture9 *tex;       /* (a reference of the job's own) */
+	gx_texture t;                     /* memory and palette point into snap */
+	unsigned char *snap;
+	unsigned tail, levels;
+} tex_job;
+#define TEX_JOBS 512
+static tex_job g_tj[TEX_JOBS];
+static unsigned g_tj_queue[TEX_JOBS], g_tj_head, g_tj_tail, g_tj_next;
+static CRITICAL_SECTION g_tj_lock;
+static HANDLE g_tj_sem, g_tj_thread;
+static int g_tj_on = -1;
+static volatile LONG g_tj_queued, g_tj_done, g_tj_sync;     /* (hitch) per frame */
+static volatile LONG g_tj_busy_us;
+static void upload_range(IDirect3DBaseTexture9 *into, const gx_texture *t, unsigned first, unsigned end);
+static DWORD WINAPI tex_job_thread(LPVOID unused)
+{
+	(void)unused;
+	for (;;)
+	{
+		tex_job *j;
+		unsigned slot;
+		LARGE_INTEGER a, b, f;
+		WaitForSingleObject(g_tj_sem, INFINITE);
+		EnterCriticalSection(&g_tj_lock);
+		slot = g_tj_queue[g_tj_head % TEX_JOBS]; g_tj_head++;
+		j = &g_tj[slot];
+		if (j->cancel)
+		{
+			IDirect3DBaseTexture9 *tex = j->tex;
+			free(j->snap); j->snap = NULL; j->tex = NULL; j->state = 0; j->gen++;
+			LeaveCriticalSection(&g_tj_lock);
+			if (tex) IDirect3DBaseTexture9_Release(tex);
+			continue;
+		}
+		j->state = 2;
+		LeaveCriticalSection(&g_tj_lock);
+		QueryPerformanceCounter(&a);
+		upload_range(j->tex, &j->t, 0, j->tail);
+		IDirect3DBaseTexture9_SetLOD(j->tex, 0);
+		IDirect3DBaseTexture9_PreLoad(j->tex);
+		QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f);
+		InterlockedExchangeAdd(&g_tj_busy_us, (LONG)((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart));
+		IDirect3DBaseTexture9_Release(j->tex);
+		EnterCriticalSection(&g_tj_lock);
+		free(j->snap); j->snap = NULL; j->tex = NULL; j->state = 0; j->gen++;
+		LeaveCriticalSection(&g_tj_lock);
+		InterlockedIncrement(&g_tj_done);
+		Sleep(0);                     /* (the draws come first) */
+	}
+	return 0;
+}
+static int tex_jobs_ready(void)
+{
+	if (g_tj_on >= 0) return g_tj_on;
+	g_tj_on = 0;
+	/* (off by default: the user saw the ground black for a moment while moving with it on - the worker locks and fills levels of a
+	   texture the draws are already using; H2N_TEXTHREAD=1 turns it on) */
+	if (g_ex || !h2n_env_int("H2N_TEXTHREAD", 0)) { note("texture streaming thread: off%s", g_ex ? " (Direct3D 9Ex device)" : " (H2N_TEXTHREAD=1: on)"); return 0; }
+	InitializeCriticalSection(&g_tj_lock);
+	g_tj_sem = CreateSemaphoreA(NULL, 0, TEX_JOBS, NULL);
+	{
+		/* (the game has a CreateThread of its own: Windows' is found by name, as padicons.c does) */
+		HANDLE (WINAPI *create_thread)(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD) =
+			(HANDLE (WINAPI *)(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD))GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateThread");
+		if (g_tj_sem && create_thread) g_tj_thread = create_thread(NULL, 0, tex_job_thread, NULL, 0, NULL);
+	}
+	if (!g_tj_thread) { note("texture streaming thread: could not be started"); return 0; }
+	SetThreadPriority(g_tj_thread, THREAD_PRIORITY_BELOW_NORMAL);
+	g_tj_on = 1;
+	note("texture streaming thread: on - new textures' large levels are filled and sent to the GPU off the draw thread (H2N_TEXTHREAD=0: off)");
+	return 1;
+}
+/* before e's texture is written again (or replaced): its job is dropped, or waited for if it is being filled now */
+static void tex_job_cancel(texture_entry *e)
+{
+	tex_job *j;
+	unsigned gen;
+	if (!e->job) return;
+	j = &g_tj[e->job - 1]; gen = e->job_gen; e->job = 0;
+	EnterCriticalSection(&g_tj_lock);
+	if (j->gen != gen || j->state == 0) { LeaveCriticalSection(&g_tj_lock); return; }
+	if (j->state == 1)
+	{
+		j->cancel = 1;
+		if (j->tex) IDirect3DBaseTexture9_SetLOD(j->tex, 0);   /* (whoever writes it next fills every level) */
+		LeaveCriticalSection(&g_tj_lock);
+		return;
+	}
+	LeaveCriticalSection(&g_tj_lock);
+	while (*(volatile unsigned *)&j->gen == gen && *(volatile int *)&j->state != 0) Sleep(0);
+}
+static void upload_streamed(texture_entry *e, const gx_texture *t)
+{
+	unsigned tail, bytes, slot = 0, i;
+	tex_job *j = NULL;
+	tex_job_cancel(e);
+	if (!tex_jobs_ready() || e->staging || t->cube || t->volume || e->levels < 2 || t->levels < e->levels || (t->width < 128 && t->height < 128)
+		|| hud_sheet(t) || text_is_font_page(t) || e->hires)
+	{ upload(e, t); return; }
+	for (tail = 0; tail < e->levels && ((t->width >> tail) > 64 || (t->height >> tail) > 64); tail++) {}
+	if (tail == 0 || tail >= e->levels) { upload(e, t); return; }
+	bytes = t->level_offset[tail - 1] + t->level_bytes[tail - 1];
+	for (i = 1; i < tail; i++) if (t->level_offset[i] < t->level_offset[i - 1]) { upload(e, t); return; }
+	EnterCriticalSection(&g_tj_lock);
+	for (i = 0; i < TEX_JOBS; i++)
+	{
+		unsigned s = (g_tj_next + i) % TEX_JOBS;
+		if (g_tj[s].state == 0) { slot = s; j = &g_tj[s]; g_tj_next = s + 1; break; }
+	}
+	if (j) { j->state = 1; j->cancel = 0; }                    /* (claimed: only this thread claims) */
+	LeaveCriticalSection(&g_tj_lock);
+	if (!j) { InterlockedIncrement(&g_tj_sync); upload(e, t); return; }
+	j->snap = (unsigned char *)malloc((size_t)bytes + (t->palette ? 1024 : 0));
+	if (!j->snap)
+	{
+		EnterCriticalSection(&g_tj_lock); j->state = 0; j->gen++; LeaveCriticalSection(&g_tj_lock);
+		upload(e, t); return;
+	}
+	memcpy(j->snap, t->memory, bytes);
+	j->t = *t; j->t.memory = j->snap;
+	if (t->palette) { memcpy(j->snap + bytes, t->palette, 1024); j->t.palette = (const unsigned *)(j->snap + bytes); }
+	j->tail = tail; j->levels = e->levels;
+	/* now: the small levels, and draw from them until the worker has the rest */
+	{ double hx0 = hx_now(); upload_range(e->texture, t, tail, e->levels); hx_add(&g_hx_upload, hx0); }
+	IDirect3DBaseTexture9_SetLOD(e->texture, tail);
+	IDirect3DBaseTexture9_AddRef(e->texture);
+	j->tex = e->texture;
+	e->job = slot + 1; e->job_gen = j->gen;
+	EnterCriticalSection(&g_tj_lock);
+	g_tj_queue[g_tj_tail % TEX_JOBS] = slot; g_tj_tail++;
+	LeaveCriticalSection(&g_tj_lock);
+	ReleaseSemaphore(g_tj_sem, 1, NULL);
+	InterlockedIncrement(&g_tj_queued);
+}
+
+static int texquick_on(void) { static int on = -1; if (on < 0) on = h2n_env_int("H2N_TEXQUICK", 1) ? 1 : 0; return on; }
 static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *enlarged)
 {
 	unsigned slot = (unsigned)(((size_t)t->memory >> 4) * 2654435761u) % TEXTURE_SLOTS, probe;
@@ -3726,12 +3962,17 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 			return NULL;
 		}
 		e->content = have_content ? first_content : content_hash(t);
+		e->quick = quick_hash(t);
 		e->checked_frame = g_frame;
-		upload(e, t);
+		upload_streamed(e, t);
 	}
+	else if (e->checked_frame != g_frame && texquick_on() && !tp && !e->hires && !(e->change_frame && g_frame - e->change_frame < 64)
+		&& ((g_frame + (unsigned)(e - g_textures)) & 15) && quick_hash(t) == e->quick)
+		e->checked_frame = g_frame;                 /* (its fingerprint as when content was made: see quick_hash) */
 	else if (e->checked_frame != g_frame)
 	{
 		unsigned content = content_hash(t);
+		e->quick = quick_hash(t);
 		e->checked_frame = g_frame;
 		if (content != e->content)
 		{
@@ -3771,7 +4012,7 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 					return NULL;
 				}
 			}
-			if (!tp) upload(e, t);
+			if (!tp) upload_streamed(e, t);
 			if (e->change_streak < 4 && hud_sheet(t) && !tp)   /* (the letters' page is redrawn by text_page_texture) */
 			{
 				e->confirmed = 1;
@@ -3793,7 +4034,7 @@ static IDirect3DBaseTexture9 *texture_for(const gx_texture *t, int *kind, int *e
 	*enlarged = e->hires ? 1 : 0;
 	return e->texture;
 }
-void gx_memory_changed(const unsigned char *memory)       /* the game locked it: look at it again the next time it is used */
+static void gx_memory_changed_now(const unsigned char *memory)       /* the game locked it: look at it again the next time it is used */
 {
 	unsigned slot = (unsigned)(((size_t)memory >> 4) * 2654435761u) % TEXTURE_SLOTS, probe;
 	for (probe = 0; probe < TEXTURE_SLOTS; probe++)
@@ -3803,7 +4044,7 @@ void gx_memory_changed(const unsigned char *memory)       /* the game locked it:
 		if (e->memory == memory) { e->checked_frame = ~0u; e->content = ~e->content; return; }
 	}
 }
-void gx_memory_gone(const unsigned char *memory)
+static void gx_memory_gone_now(const unsigned char *memory)
 {
 	unsigned slot = (unsigned)(((size_t)memory >> 4) * 2654435761u) % TEXTURE_SLOTS, probe;
 	target_entry *target;
@@ -4421,21 +4662,279 @@ static void decode_attribute(float *out, const unsigned char *p, unsigned type)
 		if (count == 7) { memcpy(f, p, 12); out[0] = f[0]; out[1] = f[1]; out[3] = f[2]; }
 		else { if (count > 4) count = 4; memcpy(f, p, count * 4); for (i = 0; i < count; i++) out[i] = f[i]; }
 		break;
-	case 0: out[0] = p[2] / 255.0f; out[1] = p[1] / 255.0f; out[2] = p[0] / 255.0f; out[3] = p[3] / 255.0f; break;
+	case 0: out[0] = p[2] * (1.0f / 255.0f); out[1] = p[1] * (1.0f / 255.0f); out[2] = p[0] * (1.0f / 255.0f); out[3] = p[3] * (1.0f / 255.0f); break;   /* (multiplies: a divide each was a third of decoding) */
 	case 5: if (count > 4) count = 4; memcpy(h, p, count * 2); for (i = 0; i < count; i++) out[i] = (float)h[i]; break;
-	case 1: if (count > 4) count = 4; memcpy(h, p, count * 2); for (i = 0; i < count; i++) out[i] = h[i] < -32767 ? -1.0f : h[i] / 32767.0f; break;
-	case 4: if (count > 4) count = 4; for (i = 0; i < count; i++) out[i] = p[i] / 255.0f; break;
+	case 1: if (count > 4) count = 4; memcpy(h, p, count * 2); for (i = 0; i < count; i++) out[i] = h[i] < -32767 ? -1.0f : h[i] * (1.0f / 32767.0f); break;
+	case 4: if (count > 4) count = 4; for (i = 0; i < count; i++) out[i] = p[i] * (1.0f / 255.0f); break;
 	case 6:
 	{
 		unsigned v;
 		int x, y, z;
 		memcpy(&v, p, 4);
 		x = (int)(v << 21) >> 21; y = (int)(v << 10) >> 21; z = (int)v >> 22;
-		out[0] = x < -1023 ? -1.0f : x / 1023.0f; out[1] = y < -1023 ? -1.0f : y / 1023.0f; out[2] = z < -511 ? -1.0f : z / 511.0f;
+		out[0] = x < -1023 ? -1.0f : x * (1.0f / 1023.0f); out[1] = y < -1023 ? -1.0f : y * (1.0f / 1023.0f); out[2] = z < -511 ? -1.0f : z * (1.0f / 511.0f);
 		break;
 	}
 	}
 }
+
+/* ================================================================ vertex cache ==== */
+/* Every draw used to decode each vertex it uses from the game's packed formats into floats and hand them over with
+ * DrawPrimitiveUP (copied again by Direct3D): ~100,000 vertices and 2-4 ms a frame, though most of a level's geometry
+ * never changes. Now the floats are kept in a vertex buffer per layout and source (the vertex program's inputs and the
+ * attributes' addresses, strides and types), with a copy of the source bytes they came from. Each draw compares the
+ * bytes of just the vertices it uses with that copy (memcmp: far cheaper than decoding) - so memory the game fills
+ * again, even between two draws of one frame, is always seen - decodes again only those that differ, and draws from the
+ * buffer. A buffer that keeps changing (particles) goes back to the old way for a while. Managed pool (survives a reset);
+ * the indices go through one dynamic index buffer. Not on a 9Ex device. H2N_VCACHE=0 = off; H2N_VCACHE_MB = budget. */
+typedef struct vc_stream { const unsigned char *base; unsigned stride, elem; unsigned char *shadow; } vc_stream;
+typedef struct vc_entry
+{
+	unsigned key, inputs, stride, lo, hi, streams;
+	unsigned slot[16], atype[16], astride[16];
+	const unsigned char *aptr[16];
+	vc_stream s[16];
+	unsigned char astream[16];
+	IDirect3DVertexBuffer9 *vb;
+	unsigned bytes, used_frame, change_frame, change_frames, dynamic_until;
+	struct vc_entry *next;
+} vc_entry;
+#define VC_BUCKETS 4096
+static vc_entry *g_vc[VC_BUCKETS];
+static int g_vc_on = -1;
+static unsigned g_vc_budget, g_vc_bytes, g_vc_entries, g_vc_evict_frame;
+static IDirect3DIndexBuffer9 *g_vc_ib;          /* default pool, dynamic: released before a reset */
+static unsigned g_vc_ib_at;
+#define VC_IB_INDICES (1u << 20)
+static IDirect3DVertexBuffer9 *g_vc_bound_vb; static int g_vc_bound_ib;   /* (no longer read: vc_draw binds every time) */
+static unsigned g_vc_why[6], g_vc_why_v[6];   /* (5 s report) draws not from the cache, and their vertices: no stride, range, copied, constant attribute, budget, changing */
+static unsigned g_vc_hits, g_vc_misses, g_vc_built, g_vc_updated, g_vc_dynamic, g_vc_hit_vertices, g_vc_redecoded;   /* (5 s report) */
+static unsigned vc_attr_size(unsigned type)
+{
+	unsigned count = type >> 4, kind = type & 15;
+	switch (kind)
+	{
+	case 2: return count == 7 ? 12 : (count > 4 ? 4 : count) * 4;
+	case 0: case 6: return 4;
+	case 1: case 5: return (count > 4 ? 4 : count) * 2;
+	case 4: return count > 4 ? 4 : count;
+	}
+	return 4;
+}
+static int vc_ready(void)
+{
+	if (g_vc_on >= 0) return g_vc_on;
+	g_vc_on = !g_ex && h2n_env_int("H2N_VCACHE", 1);
+	g_vc_budget = (unsigned)h2n_env_int("H2N_VCACHE_MB", 384) * 1024u * 1024u;
+	note("vertex cache: %s", g_vc_on ? "on - unchanged vertices are drawn from vertex buffers kept on the GPU (H2N_VCACHE=0: off)" : g_ex ? "off (Direct3D 9Ex device)" : "off (H2N_VCACHE=0)");
+	return g_vc_on;
+}
+/* before a reset (the index buffer is in the default pool), and after one (what is bound is forgotten) */
+static void vc_device_lost(void)
+{
+	if (g_vc_ib) { IDirect3DIndexBuffer9_Release(g_vc_ib); g_vc_ib = NULL; }
+	g_vc_bound_vb = NULL; g_vc_bound_ib = 0;
+}
+static void vc_free(vc_entry *e)
+{
+	unsigned i;
+	if (e->vb) IDirect3DVertexBuffer9_Release(e->vb);
+	for (i = 0; i < e->streams; i++) free(e->s[i].shadow);
+	g_vc_bytes -= e->bytes; g_vc_entries--;
+	free(e);
+}
+static void vc_evict(unsigned older_than)
+{
+	unsigned b;
+	for (b = 0; b < VC_BUCKETS; b++)
+	{
+		vc_entry **pp = &g_vc[b];
+		while (*pp)
+		{
+			vc_entry *e = *pp;
+			if (g_frame - e->used_frame > older_than) { *pp = e->next; if (g_vc_bound_vb == e->vb) g_vc_bound_vb = NULL; vc_free(e); }
+			else pp = &e->next;
+		}
+	}
+}
+/* decode vertices first..last (source numbering) of e into its buffer */
+static int vc_decode(vc_entry *e, unsigned first, unsigned last)
+{
+	unsigned char *locked;
+	unsigned a, v, fstride = e->stride / 4;
+	if (FAILED(IDirect3DVertexBuffer9_Lock(e->vb, (first - e->lo) * e->stride, (last - first + 1) * e->stride, (void **)&locked, 0))) return 0;
+	for (a = 0; a < 16; a++)
+	{
+		float *out;
+		const unsigned char *src;
+		if (!(e->inputs & (1u << a))) continue;
+		out = (float *)locked + e->slot[a] / 4;
+		src = e->aptr[a] + (size_t)first * e->astride[a];
+		if (e->atype[a] == 0x42) for (v = first; v <= last; v++, out += fstride, src += e->astride[a]) memcpy(out, src, 16);
+		else for (v = first; v <= last; v++, out += fstride, src += e->astride[a]) decode_attribute(out, src, e->atype[a]);
+	}
+	IDirect3DVertexBuffer9_Unlock(e->vb);
+	g_vc_redecoded += last - first + 1;
+	return 1;
+}
+static void vc_copy_shadow(vc_entry *e, unsigned first, unsigned last)
+{
+	unsigned i;
+	for (i = 0; i < e->streams; i++)
+	{
+		vc_stream *st = &e->s[i];
+		size_t from = (size_t)(first - e->lo) * st->stride, bytes = (size_t)(last - first) * st->stride + st->elem;
+		if (!st->stride) { from = 0; bytes = st->elem; }
+		memcpy(st->shadow + from, st->base + (st->stride ? (size_t)first * st->stride : 0), bytes);
+	}
+}
+/* The entry for this draw, its vertices low..high (and, for a draw that uses only some of them, the indices) checked
+ * against the game's memory and brought up to date. NULL = draw it the old way. */
+static vc_entry *vc_get(const gx_state *s, const vertex_shader *vs, unsigned low, unsigned high, const unsigned short *indices, unsigned count, int sparse)
+{
+	unsigned a, key = 2166136261u, b, i, streams = 0, changed_lo = ~0u, changed_hi = 0;
+	unsigned char astream[16];
+	vc_stream st[16];
+	vc_entry *e;
+	if (!vc_ready()) return NULL;
+	if (!vs->stride || high < low || high - low >= 65536u) { g_vc_why[vs->stride ? 1 : 0]++; g_vc_why_v[vs->stride ? 1 : 0] += high - low + 1; return NULL; }
+	if (g_rt && g_rt_cur_copied) { g_vc_why[2]++; g_vc_why_v[2] += high - low + 1; return NULL; }     /* (render thread: inline vertices, at a new place in the ring each draw) */
+	key = (key ^ vs->inputs) * 16777619u; key = (key ^ vs->stride) * 16777619u;
+	for (a = 0; a < 16; a++)
+	{
+		const gx_attribute *at = &s->attribute[a];
+		unsigned size, k;
+		if (!(vs->inputs & (1u << a))) continue;
+		if (!at->data) { g_vc_why[3]++; g_vc_why_v[3] += high - low + 1; return NULL; }     /* a value for all vertices (it changes from draw to draw): the old way */
+		key = (key ^ (unsigned)(ULONG_PTR)at->data) * 16777619u; key = (key ^ at->stride) * 16777619u; key = (key ^ at->type) * 16777619u; key = (key ^ vs->slot[a]) * 16777619u;
+		size = vc_attr_size(at->type);
+		for (k = 0; k < streams; k++)
+			if (st[k].stride == at->stride && (at->stride ? (at->data + at->stride > st[k].base && at->data < st[k].base + at->stride) : at->data == st[k].base))
+				break;
+		if (k == streams) { st[k].base = at->data; st[k].stride = at->stride; st[k].elem = size; st[k].shadow = NULL; streams++; }
+		else
+		{
+			const unsigned char *end = st[k].base + st[k].elem > at->data + size ? st[k].base + st[k].elem : at->data + size;
+			if (at->data < st[k].base) st[k].base = at->data;
+			st[k].elem = (unsigned)(end - st[k].base);
+		}
+		astream[a] = (unsigned char)k;
+	}
+	b = key % VC_BUCKETS;
+	for (e = g_vc[b]; e; e = e->next)
+	{
+		if (e->key != key || e->inputs != vs->inputs || e->stride != vs->stride) continue;
+		for (a = 0; a < 16; a++)
+			if ((vs->inputs & (1u << a)) && (e->aptr[a] != s->attribute[a].data || e->astride[a] != s->attribute[a].stride || e->atype[a] != s->attribute[a].type || e->slot[a] != vs->slot[a])) break;
+		if (a == 16) break;
+	}
+	if (e && e->dynamic_until > g_frame) { g_vc_dynamic++; g_vc_why[5]++; g_vc_why_v[5] += high - low + 1; return NULL; }
+	if (e && e->streams == streams && low >= e->lo && high <= e->hi)
+	{
+		/* compare what this draw uses with the copy */
+		for (i = 0; i < e->streams; i++)
+		{
+			vc_stream *x = &e->s[i];
+			if (!x->stride)
+			{
+				if (memcmp(x->shadow, x->base, x->elem)) { changed_lo = e->lo; changed_hi = e->hi; }
+				continue;
+			}
+			if (!sparse)
+			{
+				if (memcmp(x->shadow + (size_t)(low - e->lo) * x->stride, x->base + (size_t)low * x->stride, (size_t)(high - low) * x->stride + x->elem))
+				{ if (low < changed_lo) changed_lo = low; if (high > changed_hi) changed_hi = high; }
+			}
+			else
+				for (a = 0; a < count; a++)
+				{
+					unsigned v = indices[a];
+					if (memcmp(x->shadow + (size_t)(v - e->lo) * x->stride, x->base + (size_t)v * x->stride, x->elem))
+					{ if (v < changed_lo) changed_lo = v; if (v > changed_hi) changed_hi = v; }
+				}
+		}
+		e->used_frame = g_frame;
+		if (changed_lo > changed_hi) { g_vc_hits++; g_vc_hit_vertices += high - low + 1; return e; }
+		/* changed: the copy and the floats of those vertices again; a buffer that changes on most frames goes back to the old way */
+		if (e->change_frame != g_frame)
+		{
+			e->change_frames = g_frame - e->change_frame > 60 ? 1 : e->change_frames + 1;
+			e->change_frame = g_frame;
+			if (e->change_frames >= 6) { e->dynamic_until = g_frame + 600; e->change_frames = 0; g_vc_dynamic++; return NULL; }
+		}
+		vc_copy_shadow(e, changed_lo, changed_hi);
+		if (!vc_decode(e, changed_lo, changed_hi)) return NULL;
+		g_vc_updated++;
+		return e;
+	}
+	/* new, or this draw reaches past what the entry holds: (re)made over both ranges */
+	{
+		unsigned lo = low, hi = high, bytes, vbytes;
+		vc_entry *n;
+		if (e) { if (e->lo < lo) lo = e->lo; if (e->hi > hi) hi = e->hi; }
+		if (hi - lo >= 65536u) return NULL;
+		if (g_vc_bytes > g_vc_budget && g_vc_evict_frame != g_frame) { g_vc_evict_frame = g_frame; vc_evict(120); }
+		if (g_vc_bytes > g_vc_budget) { g_vc_misses++; return NULL; }
+		n = (vc_entry *)calloc(1, sizeof(*n));
+		if (!n) return NULL;
+		n->key = key; n->inputs = vs->inputs; n->stride = vs->stride; n->lo = lo; n->hi = hi; n->streams = streams;
+		for (a = 0; a < 16; a++)
+			if (vs->inputs & (1u << a)) { n->slot[a] = vs->slot[a]; n->atype[a] = s->attribute[a].type; n->astride[a] = s->attribute[a].stride; n->aptr[a] = s->attribute[a].data; n->astream[a] = astream[a]; }
+		vbytes = (hi - lo + 1) * vs->stride;
+		bytes = vbytes;
+		for (i = 0; i < streams; i++)
+		{
+			size_t sb = st[i].stride ? (size_t)(hi - lo) * st[i].stride + st[i].elem : st[i].elem;
+			n->s[i] = st[i];
+			n->s[i].base = st[i].base;
+			n->s[i].shadow = (unsigned char *)malloc(sb);
+			if (!n->s[i].shadow) { n->streams = i; n->bytes = 0; g_vc_entries++; vc_free(n); return NULL; }
+			memcpy(n->s[i].shadow, st[i].base + (st[i].stride ? (size_t)lo * st[i].stride : 0), sb);
+			bytes += (unsigned)sb;
+		}
+		n->bytes = bytes; g_vc_bytes += bytes; g_vc_entries++;
+		if (FAILED(IDirect3DDevice9_CreateVertexBuffer(g_device, vbytes, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &n->vb, NULL)) || !vc_decode(n, lo, hi))
+		{ vc_free(n); return NULL; }
+		n->used_frame = g_frame; n->change_frame = g_frame - 1000;
+		if (e)
+		{
+			vc_entry **pp = &g_vc[b];
+			while (*pp && *pp != e) pp = &(*pp)->next;
+			if (*pp) *pp = e->next;
+			if (g_vc_bound_vb == e->vb) g_vc_bound_vb = NULL;
+			vc_free(e);
+		}
+		n->next = g_vc[b]; g_vc[b] = n;
+		g_vc_built++;
+		return n;
+	}
+}
+/* the draw from an entry: indices (already relative to e->lo) through the dynamic index buffer */
+static HRESULT vc_draw(vc_entry *e, D3DPRIMITIVETYPE type, unsigned primitives, int use_indices, const unsigned short *idx, unsigned index_count, unsigned first_vertex)
+{
+	/* (set every time: the UP draws here and in gfx_aa.c leave stream 0 and the indices unset behind our back) */
+	IDirect3DDevice9_SetStreamSource(g_device, 0, e->vb, 0, e->stride);
+	if (!use_indices) return IDirect3DDevice9_DrawPrimitive(g_device, type, first_vertex, primitives);
+	{
+		unsigned short *out;
+		DWORD flags = D3DLOCK_NOOVERWRITE;
+		if (!g_vc_ib)
+		{
+			if (FAILED(IDirect3DDevice9_CreateIndexBuffer(g_device, VC_IB_INDICES * 2, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT, &g_vc_ib, NULL)))
+			{ g_vc_ib = NULL; return E_FAIL; }
+			g_vc_ib_at = VC_IB_INDICES; g_vc_bound_ib = 0;
+		}
+		if (index_count > VC_IB_INDICES) return E_FAIL;
+		if (g_vc_ib_at + index_count > VC_IB_INDICES) { g_vc_ib_at = 0; flags = D3DLOCK_DISCARD; }
+		if (FAILED(IDirect3DIndexBuffer9_Lock(g_vc_ib, g_vc_ib_at * 2, index_count * 2, (void **)&out, flags))) return E_FAIL;
+		memcpy(out, idx, index_count * 2);
+		IDirect3DIndexBuffer9_Unlock(g_vc_ib);
+		IDirect3DDevice9_SetIndices(g_device, g_vc_ib);
+		g_vc_ib_at += index_count;
+		return IDirect3DDevice9_DrawIndexedPrimitive(g_device, type, 0, 0, e->hi - e->lo + 1, g_vc_ib_at - index_count, primitives);
+	}
+}
+
 
 /* for a frame that is being described (F11, H2N_GFXFRAME): what a draw changed in the surface it went into. The surface is
    read back before and after; the count of changed pixels, the box they lie in and one of them go to the log, so that two
@@ -4492,7 +4991,7 @@ static unsigned g_draws_lazy, g_self_reads;
 static const unsigned char *g_sq_target;
 static float g_sq_pivot, g_sq_k = 1.0f;
 static unsigned g_sq_draws;
-void __cdecl gx_squeeze(const unsigned char *target, float pivot, float k) { g_sq_target = target; g_sq_pivot = pivot; g_sq_k = k; }
+static void gx_squeeze_now(const unsigned char *target, float pivot, float k) { g_sq_target = target; g_sq_pivot = pivot; g_sq_k = k; }
 /* ================================================================ a player's view: its 3D, then its HUD ==== */
 /* H2Classic, anti-aliasing (gfx_aa.c): the game draws each player's view with function_2ba10 (unknown_023540.cpp): its 3D by
    function_13680, then its HUD and windows. h2n_scene_13680 stands in that one call (scripts/scene_hook.py points the call
@@ -4529,13 +5028,13 @@ static int scene_view(aa_view *v)
 	v->half_width = w * 0.5f; v->half_height = h * 0.5f;
 	return 1;
 }
-void gx_scene_begin(void)
+static void gx_scene_begin_now(const aa_capture *camera)       /* (camera: read as the view began; NULL: read now) */
 {
 	g_scene_on = 1; g_scene_color = NULL; g_scene_depth = NULL; g_scene_first_person = 0; g_scene_first_draw = g_draws + 1;
-	aa_scene_begin();
+	if (camera) aa_scene_begin_from(camera); else aa_scene_begin();
 }
 static unsigned g_scene_notes;              /* the first views, described in the log (where their 3D went) */
-void gx_scene_end(void)
+static void gx_scene_end_now(void)
 {
 	aa_view v;
 	if (g_scene_on && g_scene_notes < 4 && aa_mode() != AA_OFF)
@@ -4555,15 +5054,18 @@ void gx_scene_end(void)
 }
 /* the game's function_13680 (unknown_01cf50.cpp: void __fastcall function_13680(bool)) and the call that stands in it */
 extern void __fastcall h2n_real_13680(int enabled) __asm__("?function_13680@@YIX_N@Z");
+static int rt_recording(void);
+static void rt_scene(int begin);
 void __fastcall h2n_scene_13680(int enabled)
 {
-	gx_scene_begin();
+	if (rt_recording()) { rt_scene(1); h2n_real_13680(enabled & 0xff); rt_scene(0); return; }
+	gx_scene_begin_now(NULL);
 	h2n_real_13680(enabled & 0xff);
-	gx_scene_end();
+	gx_scene_end_now();
 }
 
 static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count, const unsigned short *indices, unsigned first);
-void gx_draw(const gx_state *s, unsigned primitive, unsigned count, const unsigned short *indices, unsigned first)
+static void gx_draw_now(const gx_state *s, unsigned primitive, unsigned count, const unsigned short *indices, unsigned first)
 {
 	gx_u64 t0 = tsc();
 	g_ct_at = t0; g_ct_nested = 0;
@@ -4598,6 +5100,18 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 	if (!set_targets(s)) { g_draws_skipped++; return; }
 	ct_mark(CT_TARGETS);
 	vs = vertex_shader_for(s->program, s->program_start);
+	static int vattr = -1;
+	if (vattr < 0) vattr = h2n_env_int("H2N_VATTR", 1) ? 1 : 0;     /* (H2N_VATTR=0: such draws as before, the values written into every vertex) */
+	if (vattr && vs->shader && vc_ready())          /* attributes with one value for all vertices: the variant that reads them from constants (see VR_ATTR) */
+	{
+		unsigned cm = 0;
+		for (a = 0; a < 16; a++) if ((vs->inputs & (1u << a)) && !s->attribute[a].data) cm |= 1u << a;
+		if (cm && cm != vs->inputs && __builtin_popcount(cm) <= VA_MOST)
+		{
+			vertex_shader *variant = vertex_shader_for_mask(s->program, s->program_start, cm);
+			if (variant->shader) vs = variant;
+		}
+	}
 	ct_mark(CT_SHADERS);
 	if (!vs->shader) { g_draws_skipped++; return; }
 
@@ -4652,7 +5166,7 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 	   the game's back buffer, where the view's 3D goes, or a surface it draws first with the same depth buffer; all of them are
 	   shifted by the same offset so that their depths agree). The view is the part of the back buffer its 3D was drawn into. */
 	scene3d = g_scene_on && s->z_enable == 2 && s->depth.memory && s->target.width == g_width && s->target.height == g_height && g_color_target;
-	{ static int told; if (s->z_enable && told < 30 && getenv("H2N_AADIAG")) { told++; h2n_log("       AADIAG: scene %d z %u depth %p target %p %ux%u (want %ux%u) colour %p presented %d\n", g_scene_on, (unsigned)s->z_enable, (void *)s->depth.memory, (void *)s->target.memory, (unsigned)s->target.width, (unsigned)s->target.height, (unsigned)g_width, (unsigned)g_height, (void *)g_color_target, presented(s->target.memory)); } }
+	{ static int told, diag = -1; if (diag < 0) diag = getenv("H2N_AADIAG") != NULL; if (s->z_enable && told < 30 && diag) {   /* (read once: getenv on every draw was most of "surfaces") */ told++; h2n_log("       AADIAG: scene %d z %u depth %p target %p %ux%u (want %ux%u) colour %p presented %d\n", g_scene_on, (unsigned)s->z_enable, (void *)s->depth.memory, (void *)s->target.memory, (unsigned)s->target.width, (unsigned)s->target.height, (unsigned)g_width, (unsigned)g_height, (void *)g_color_target, presented(s->target.memory)); } }
 	if (scene3d)
 	{
 		if (!g_scene_color && presented(s->target.memory))
@@ -4663,7 +5177,7 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 		}
 		/* the game draws the first-person arms and weapon between g_485a76 = 1 and 0 (unknown_0350e0.cpp, function_2bcd0): the depth
 		   as it is just before them tells their pixels apart afterwards (they move with the camera) */
-		if (!g_scene_first_person && (aa_mode() == AA_TAA || aa_mode() == AA_DLSS) && *(volatile const unsigned char *)H2N_VA(0x485a76, 0x492296) && g_scene_color && g_color_target == g_scene_color)
+		if (!g_scene_first_person && (aa_mode() == AA_TAA || aa_mode() == AA_DLSS) && rt_first_person() && g_scene_color && g_color_target == g_scene_color)
 		{
 			aa_view v;
 			g_scene_first_person = 1;
@@ -4695,6 +5209,8 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 	   converted and handed over, numbered in the order they first appear; what is drawn is the same */
 	g_range_vertices += vertices;
 	remap = use_indices && vertices > count + 64;
+	vc_entry *vc = vc_get(s, vs, low, high, indices, count, (int)remap);
+	if (vc) { remap = 0; low = vc->lo; }           /* (drawn from the vertex cache: indices relative to its first vertex) */
 	if (remap)
 	{
 		if (++g_remap_generation == 0) { memset(g_remap_stamp, 0, sizeof(g_remap_stamp)); g_remap_generation = 1; }
@@ -4710,6 +5226,8 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 		}
 		g_remapped_draws++;
 	}
+	if (!vc)
+	{
 	g_converted_vertices += vertices;
 	if (vertices * vs->stride / 4 > g_vertex_capacity) { g_vertex_capacity = vertices * vs->stride / 4 + 4096; g_vertices = realloc(g_vertices, g_vertex_capacity * sizeof(float)); }
 	for (a = 0; a < 16; a++)
@@ -4724,6 +5242,7 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 			for (i = 0; i < vertices; i++, out += vs->stride / 4) memcpy(out, attribute->data + (size_t)(remap ? g_remap_order[i] : low + i) * attribute->stride, 16);
 		else
 			for (i = 0; i < vertices; i++, out += vs->stride / 4) decode_attribute(out, attribute->data + (size_t)(remap ? g_remap_order[i] : low + i) * attribute->stride, attribute->type);
+	}
 	}
 
 	/* the primitives: quads become triangles, everything else has a Direct3D 9 equivalent */
@@ -4767,7 +5286,11 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 	ss_vs(vs->shader);
 	ss_declaration(vs->declaration);
 	ss_ps(ps->shader);
-	ss_constants(0, 0, &s->constants[0][0], 192);
+	/* (render thread) the game's thread copies the constants into the ring only when they change, each copy numbered: a
+	   draw with the copy the last upload came from has the same 192 registers, and comparing them again (192 compares a
+	   draw) is left out */
+	if (g_rt && g_rt_cur_cserial && g_rt_cur_cserial == g_ss.vc_serial) g_calls_saved++;
+	else { ss_constants(0, 0, &s->constants[0][0], 192); g_ss.vc_serial = g_rt ? g_rt_cur_cserial : 0; }
 	memset(pixel_constants, 0, sizeof(pixel_constants));
 	{
 		/* the program ends in the console's screen coordinates: x and y in pixels, z in the depth buffer's units, w as it was.
@@ -4813,6 +5336,13 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 		}
 		helper[4][0] = p; helper[4][1] = q; helper[4][2] = r; helper[4][3] = 1.0f / zmax;       /* .w: what turns w into a part of the depth buffer's range */
 		ss_constants(0, VC_SCALE, &helper[0][0], VC_HELPERS);
+		if (vs->const_mask)
+		{
+			float values[VA_MOST][4];
+			unsigned n = 0;
+			for (a = 0; a < 16; a++) if (vs->const_mask & (1u << a)) memcpy(values[n++], s->current[a], 16);
+			ss_constants(0, VC_ATTR, &values[0][0], n);
+		}
 		pixel_constants[PC_DEPTH][0] = 1.0f / zmax; pixel_constants[PC_DEPTH][1] = low_depth / zmax; pixel_constants[PC_DEPTH][2] = high_depth / zmax;
 		pixel_constants[PC_DEPTH][3] = s->offset_units / zmax;
 		pixel_constants[PC_DEPTH + 1][0] = s->offset_slope * (g_cur_sx > g_cur_sy ? g_cur_sx : g_cur_sy);   /* the slope is per pixel of the console */
@@ -4870,8 +5400,13 @@ static void gx_draw_inner(const gx_state *s, unsigned primitive, unsigned count,
 
 	if (FRAME_TRACE) read_before = read_target(0);
 	ct_mark(CT_STATE);
-	if (use_indices) hr = IDirect3DDevice9_DrawIndexedPrimitiveUP(g_device, type, 0, vertices, primitives, g_indices, D3DFMT_INDEX16, g_vertices, vs->stride);
-	else hr = IDirect3DDevice9_DrawPrimitiveUP(g_device, type, primitives, g_vertices, vs->stride);
+	if (vc) hr = vc_draw(vc, type, primitives, use_indices, g_indices, index_count, first - low);
+	else
+	{
+		if (use_indices) hr = IDirect3DDevice9_DrawIndexedPrimitiveUP(g_device, type, 0, vertices, primitives, g_indices, D3DFMT_INDEX16, g_vertices, vs->stride);
+		else hr = IDirect3DDevice9_DrawPrimitiveUP(g_device, type, primitives, g_vertices, vs->stride);
+		g_vc_bound_vb = NULL; g_vc_bound_ib = 0;   /* (the UP draws leave stream 0 and the indices unset) */
+	}
 	ct_mark(CT_DRAWCALL);
 	if (FAILED(hr)) { static int told; if (!told) { told = 1; note("a draw call was refused by Direct3D 9 (%08lx)", (unsigned long)hr); } g_draws_skipped++; }
 	if (g_depth_target)
@@ -4995,7 +5530,7 @@ static void clear_channels(unsigned channels, unsigned color, const D3DRECT *r, 
 }
 
 static void gx_clear_inner(const gx_state *s, unsigned flags, unsigned color, float z, unsigned stencil, const int *rectangle);
-void gx_clear(const gx_state *s, unsigned flags, unsigned color, float z, unsigned stencil, const int *rectangle)
+static void gx_clear_now(const gx_state *s, unsigned flags, unsigned color, float z, unsigned stencil, const int *rectangle)
 {
 	gx_u64 t0 = tsc(), spent;
 	g_ct_nested = 0;
@@ -5069,7 +5604,7 @@ static void query_put_back(IDirect3DQuery9 *q)
 	if (g_query_spares < 64) g_query_spare[g_query_spares++] = q; else IDirect3DQuery9_Release(q);
 }
 static void gx_visibility_begin_inner(void);
-void gx_visibility_begin(void)
+static void gx_visibility_begin_now(void)
 {
 	gx_u64 t0 = tsc(), spent;
 	gx_visibility_begin_inner();
@@ -5091,7 +5626,7 @@ static void gx_visibility_begin_inner(void)
 	if (FRAME_TRACE) h2n_log("       visibility test: begin\n");
 }
 static void gx_visibility_end_inner(unsigned index);
-void gx_visibility_end(unsigned index)
+static void gx_visibility_end_now(unsigned index)
 {
 	gx_u64 t0 = tsc(), spent;
 	gx_visibility_end_inner(index);
@@ -5108,7 +5643,7 @@ static void gx_visibility_end_inner(unsigned index)
 	g_query_open = NULL;
 }
 static int gx_visibility_result_inner(unsigned index, unsigned *pixels);
-int gx_visibility_result(unsigned index, unsigned *pixels)
+static int gx_visibility_result_now(unsigned index, unsigned *pixels)
 {
 	gx_u64 t0 = tsc(), spent;
 	int r = gx_visibility_result_inner(index, pixels);
@@ -5177,12 +5712,14 @@ void __cdecl h2n_gfx_hitch(double total, const char *parts)
 		for (i = 0; i < CT_COUNT; i++) d[i] = (double)(g_ct[i] >= ct0[i] ? g_ct[i] - ct0[i] : g_ct[i]) / per_ms;      /* (the 5 s report zeroes g_ct) */
 		logged++;
 		h2n_log("       hitch %u: frame %.1f ms (%s) | ours in the draw: GPU commands %.1f, surfaces %.1f, shaders %.1f (%u made), textures %.1f, vertices %.1f, state %.1f, draw calls %.1f, clears %.1f, visibility %.1f"
-			" | textures made %u (%.1f ms, slowest %.1f), uploaded %u (%.1f, slowest %.1f); HUD sheets upgraded %u (%.1f, slowest %.1f: %ux%u, %s), hi-res files read %u (%.1f, slowest %.1f), enlarged here %u (%.1f, slowest %.1f), on the GPU %u (%.1f, slowest %.1f); surfaces made %u; letters' page rebuilt %u (%.1f ms, slowest %.1f; %u whole, %u patched, %u letters drawn)\n",
+			" | textures made %u (%.1f ms, slowest %.1f), uploaded %u (%.1f, slowest %.1f); HUD sheets upgraded %u (%.1f, slowest %.1f: %ux%u, %s), hi-res files read %u (%.1f, slowest %.1f), enlarged here %u (%.1f, slowest %.1f), on the GPU %u (%.1f, slowest %.1f); surfaces made %u; letters' page rebuilt %u (%.1f ms, slowest %.1f; %u whole, %u patched, %u letters drawn); textures streamed: %ld queued, %ld done (%.1f ms on the worker), %ld at once (no free job)\n",
 			logged, total, parts, d[CT_PUSH], d[CT_TARGETS], d[CT_SHADERS], g_shaders_made - g_hx_shaders0, d[CT_TEXTURES], d[CT_VERTICES], d[CT_STATE], d[CT_DRAWCALL], d[CT_CLEAR], d[CT_QUERIES],
 			g_hx_create.n, g_hx_create.ms, g_hx_create.most, g_hx_upload.n, g_hx_upload.ms, g_hx_upload.most,
 			g_hx_upgrade.n, g_hx_upgrade.ms, g_hx_upgrade.most, g_hx_big_w, g_hx_big_h, g_hx_big_redrawn ? "4x" : "left 1x",
-			g_hx_bin.n, g_hx_bin.ms, g_hx_bin.most, g_hx_enlarge.n, g_hx_enlarge.ms, g_hx_enlarge.most, g_hx_gpu.n, g_hx_gpu.ms, g_hx_gpu.most, g_hx_targets, g_hx_text.n, g_hx_text.ms, g_hx_text.most, g_hx_text_full, g_hx_text_patched, g_hx_glyphs);
+			g_hx_bin.n, g_hx_bin.ms, g_hx_bin.most, g_hx_enlarge.n, g_hx_enlarge.ms, g_hx_enlarge.most, g_hx_gpu.n, g_hx_gpu.ms, g_hx_gpu.most, g_hx_targets, g_hx_text.n, g_hx_text.ms, g_hx_text.most, g_hx_text_full, g_hx_text_patched, g_hx_glyphs,
+			(long)g_tj_queued, (long)g_tj_done, g_tj_busy_us / 1000.0, (long)g_tj_sync);
 	}
+	InterlockedExchange(&g_tj_queued, 0); InterlockedExchange(&g_tj_done, 0); InterlockedExchange(&g_tj_sync, 0); InterlockedExchange(&g_tj_busy_us, 0);
 	memset(&g_hx_text, 0, sizeof(hx_ev)); memset(&g_hx_gpu, 0, sizeof(hx_ev)); g_hx_glyphs = 0; g_hx_text_full = 0; g_hx_text_patched = 0;
 	memcpy(ct0, g_ct, sizeof(ct0));
 	memset(&g_hx_upload, 0, sizeof(hx_ev)); memset(&g_hx_create, 0, sizeof(hx_ev)); memset(&g_hx_upgrade, 0, sizeof(hx_ev));
@@ -5210,6 +5747,14 @@ void __cdecl h2n_gfx_perf_report(unsigned frames, double draw_ms)
 		CT_MS(CT_VERTICES), CT_MS(CT_STATE), CT_MS(CT_DRAWCALL), CT_MS(CT_SELFREAD), CT_MS(CT_CLEAR), CT_MS(CT_QUERIES),
 		draw_ms > ours ? draw_ms - ours : 0.0, g_calls_made / n, g_calls_saved / n, g_cache_on ? "" : " (H2N_GFXCACHE=0: none left out)", g_converted_vertices / n, g_range_vertices / n, g_remapped_draws / n, g_targets_made / n);
 #undef CT_MS
+	if (g_vc_on > 0 && frames)
+		h2n_log("       vertex cache (a frame): %u draws from it (%u vertices), %u brought up to date, %u vertices decoded (%u entries made), %u draws the old way for changing data; %u entries, %.0f MB\n",
+			g_vc_hits / frames, g_vc_hit_vertices / frames, g_vc_updated / frames, g_vc_redecoded / frames, g_vc_built / frames, g_vc_dynamic / frames, g_vc_entries, g_vc_bytes / 1048576.0);
+	if (g_vc_on > 0 && frames)
+		h2n_log("       vertex cache, draws not from it (a frame; vertices): range %u (%u), inline vertices %u (%u), a value for all vertices %u (%u), changing %u (%u), no inputs %u (%u)\n",
+			g_vc_why[1] / frames, g_vc_why_v[1] / frames, g_vc_why[2] / frames, g_vc_why_v[2] / frames, g_vc_why[3] / frames, g_vc_why_v[3] / frames, g_vc_why[5] / frames, g_vc_why_v[5] / frames, g_vc_why[0] / frames, g_vc_why_v[0] / frames);
+	memset(g_vc_why, 0, sizeof(g_vc_why)); memset(g_vc_why_v, 0, sizeof(g_vc_why_v));
+	g_vc_hits = g_vc_hit_vertices = g_vc_updated = g_vc_redecoded = g_vc_built = g_vc_dynamic = g_vc_misses = 0;
 	memset(g_ct, 0, sizeof(g_ct)); g_calls_made = g_calls_saved = 0; g_remapped_draws = 0; g_converted_vertices = g_range_vertices = 0; g_targets_made = 0;
 }
 void gx_report(void)
@@ -5382,6 +5927,7 @@ void __cdecl gx_hud_live(void)
 }
 static HRESULT reset_device(void)
 {
+	vc_device_lost();
 	return g_ex ? IDirect3DDevice9Ex_ResetEx((IDirect3DDevice9Ex *)g_device, &g_pp, NULL) : IDirect3DDevice9_Reset(g_device, &g_pp);
 }
 /* (s10w) the picture made the window's size, and the surfaces made again for another render scale: the device is reset to
@@ -5522,10 +6068,12 @@ static void picture_follow(void)
 }
 
 
-void gx_present(const gx_surface *back)
+static void gx_present_now(const gx_surface *back, int tick)     /* (tick: the autotest's level tick as the frame was made) */
 {
 	static int began;
-	static unsigned shots[16], shot_count, shot_every;
+	static unsigned shots[16], shot_count, shot_every, shot_ticks;
+	int shot_tick = -1;
+	g_prof_tick = tick;
 	static int shots_read;
 	IDirect3DSurface9 *window_surface = NULL;
 	target_entry *source;
@@ -5541,6 +6089,7 @@ void gx_present(const gx_surface *back)
 		const char *list = getenv("H2N_SHOT");
 		shots_read = 1;
 		shot_every = (unsigned)h2n_env_int("H2N_SHOT_EVERY", 0);
+		shot_ticks = (unsigned)h2n_env_int("H2N_SHOT_TICKS", 0);
 		while (list && *list && shot_count < 16) { shots[shot_count++] = (unsigned)strtoul(list, (char **)&list, 10); while (*list == ',' || *list == ' ') list++; }
 	}
 	if (g_texture_sweep_wanted) { g_texture_sweep_wanted = 0; texture_sweep(); }
@@ -5551,6 +6100,19 @@ void gx_present(const gx_surface *back)
 	for (i = 0; i < shot_count; i++) { if (shots[i] == g_frame) shot = 1; if (shots[i] > g_frame && shots[i] <= g_frame + 3) soon = 1; }
 	if (shot_every && g_frame % shot_every == 0) shot = 1;
 	if (shot_every && (g_frame + 3) / shot_every != g_frame / shot_every) soon = 1;
+	shot_tick = -1;
+	if (shot_ticks)
+	{
+		/* (autotest) H2N_SHOT_TICKS=n: the first frame of every n-th tick of the autostarted level, named by the tick */
+		static int last = -1;
+		int t = tick;
+		static int from = -2;
+		if (from == -2) from = h2n_env_int("H2N_SHOT_FROM", 0);     /* (from this tick on only) */
+		if (t < from) t = -1;
+		if (t >= 0 && t != last && t % (int)shot_ticks == 0) { shot = 1; shot_tick = t; }
+		if (t >= 0 && t % (int)shot_ticks >= (int)shot_ticks - 2) soon = 1;
+		last = t;
+	}
 	if (g_lazy && g_shot_request)
 	{
 		/* a picture was asked for while frames are not being drawn: draw the next three (effects that build on the frame before need that) and save the third */
@@ -5568,6 +6130,7 @@ void gx_present(const gx_surface *back)
 			release_targets();
 			for (i = 0; i < 2; i++) { if (g_read_surface[i]) IDirect3DSurface9_Release(g_read_surface[i]); g_read_surface[i] = NULL; }
 			g_read_width = 0;
+			vc_device_lost();
 			if (SUCCEEDED(IDirect3DDevice9_Reset(g_device, &g_pp))) { g_lost = 0; began = 0; set_defaults(); h2n_log("       picture: the graphics device was lost and is back\n"); }
 		}
 		if (g_lost) { Sleep(10); return; }
@@ -5626,14 +6189,15 @@ void gx_present(const gx_surface *back)
 		if (shot)
 		{
 			char name[64];
-			snprintf(name, sizeof(name), "h2classic_frame_%05u.bmp", g_frame);
+			if (shot_tick >= 0) snprintf(name, sizeof(name), "h2classic_tick_%05d.bmp", shot_tick);
+			else snprintf(name, sizeof(name), "h2classic_frame_%05u.bmp", g_frame);
 			save_surface(window_surface, g_window_width, g_window_height, name);
 		}
 		IDirect3DSurface9_Release(window_surface);
 	}
 	IDirect3DDevice9_EndScene(g_device);
 	if (drawn) frame_limit_wait();               /* (s11a) Frame Limit */
-	h2n_perf(8);                                 /* (s9q: Direct3D 9's Present, timed) */
+	if (!g_rt) h2n_perf(8);                      /* (s9q: Direct3D 9's Present, timed; with the render thread: its wait, timed by gx_present) */
 	if (g_new_window && drawn)
 	{	/* (s10w) the picture is the window's size: shown pixel for pixel. Only while it is not - the frame in which the
 		   window changed size, a window too small to draw for, a size the device refused - is the game's picture fitted to
@@ -5652,7 +6216,7 @@ void gx_present(const gx_surface *back)
 		}
 	}
 	else hr = drawn ? IDirect3DDevice9_Present(g_device, NULL, NULL, NULL, NULL) : D3D_OK;
-	h2n_perf(9);
+	if (!g_rt) h2n_perf(9);
 	/* the next frame: is it one to describe (F11: the next two; H2N_GFXFRAME: that one), and, where only the frames that are saved are drawn, one to draw? */
 	if (g_trace_now && g_trace_left) g_trace_left--;
 	g_trace_now = (g_trace_frame && g_frame + 1 == g_trace_frame) || g_trace_left > 0;
@@ -5669,4 +6233,432 @@ void gx_present(const gx_surface *back)
 	shader_warm_step();                  /* shaders known from earlier runs, made ahead a few ms a frame */
 	IDirect3DDevice9_BeginScene(g_device);
 	began = 1;
+}
+
+/* ================================================================ the render thread (H2N_RENDERTHREAD=1) ====
+ * The console's graphics chip works through the push buffer behind the processor, and the game is written for that: it
+ * asks whether a resource is still in use (D3DResource_IsBusy) before it reuses its memory (its texture and geometry
+ * caches), waits for it (BlockUntilNotBusy, a Lock without D3DLOCK_NOOVERWRITE), and the console's Direct3D keeps in each
+ * resource's Lock field the push buffer's time of its last use. Here the gx_* calls are recorded in a ring on the game's
+ * thread and carried out on a thread of their own, which owns the window and the Direct3D 9 device; xd3d.cpp stamps the
+ * resources a draw uses with the draw's number, so the game's own waits keep the memory a recorded draw reads until it is
+ * done. What a recorded draw points at that is the layer's (its vertex constants and program, its inline vertices, its
+ * indices) is copied with it. The game's thread runs at most one frame ahead. */
+#define RT_RING (64u << 20)
+enum { RC_DATA = 1, RC_WRAP, RC_DRAW, RC_CLEAR, RC_PRESENT, RC_CHANGED, RC_FREE, RC_SQUEEZE, RC_VIS_BEGIN, RC_VIS_END, RC_SCENE_BEGIN, RC_SCENE_END, RC_GONE };
+typedef struct rc_head { unsigned type, bytes, pad[2]; } rc_head;
+typedef struct rc_draw { gx_state s; unsigned primitive, count, first; const unsigned short *indices; int hud, fp, copied; unsigned cserial; } rc_draw;
+typedef struct rc_clear { gx_state s; unsigned flags, color, stencil; float z; int rect[4], has_rect; } rc_clear;
+typedef struct rc_present { gx_surface back; int has_back, tick; } rc_present;
+typedef struct rc_squeeze { const unsigned char *target; float pivot, k; } rc_squeeze;
+typedef struct rc_vis { unsigned index; LONG gen; } rc_vis;
+typedef struct rc_open { unsigned width, height; int result; HANDLE done; } rc_open;
+
+static DWORD g_rt_tid;
+static unsigned char *g_rt_ring;
+static volatile LONG g_rt_put, g_rt_get, g_rt_free;      /* ring positions (bytes, counted on): published; carried out; reusable up to */
+static unsigned g_rt_put_local;                           /* (the game's thread) written so far */
+static volatile LONG g_rt_recorded, g_rt_executed;        /* commands */
+static volatile LONG g_rt_frames_recorded, g_rt_frames_done;
+static volatile LONG g_rt_sleeping, g_rt_main_waiting;
+static HANDLE g_rt_wake, g_rt_progress;
+static unsigned g_rt_constants_serial;                    /* (the game's thread) the number of the last copy of the constants */
+static const void *g_rt_constants, *g_rt_program;        /* (the game's thread) the last copies, this frame */
+static unsigned g_rt_constants_at, g_rt_program_at, g_rt_draw_at;   /* where they are in the ring; where the draw being recorded starts */
+static int g_rt_in_draw;
+static const unsigned char *g_rt_tr_base; static unsigned g_rt_tr_bytes;
+static struct { volatile LONG gen_req, gen_done, pixels; } g_rt_vis[VISIBILITY_SLOTS];
+static unsigned g_rt_vis_pending[1024]; static LONG g_rt_vis_pending_gen[1024]; static unsigned g_rt_vis_pending_n;
+static double g_rt_wait_ms[3]; static unsigned g_rt_waits[3];     /* the game's thread waited: for room, for a frame, for a resource */
+
+static int rt_recording(void) { return g_rt && GetCurrentThreadId() != g_rt_tid; }
+static void rt_wake(void) { if (InterlockedCompareExchange(&g_rt_sleeping, 0, 1) == 1) SetEvent(g_rt_wake); }
+static void rt_publish(void) { InterlockedExchange(&g_rt_put, (LONG)g_rt_put_local); rt_wake(); }
+static void rt_commit(void) { InterlockedIncrement(&g_rt_recorded); rt_publish(); }
+
+/* the game's thread waits for the render thread: kind 0 room in the ring, 1 a frame, 2 a command (a resource) */
+static int rt_done_upto(LONG n) { return (LONG)(g_rt_executed - n) >= 0; }
+static void rt_wait(int kind, LONG target)
+{
+	LARGE_INTEGER a, b, f;
+	int done = 0;
+	QueryPerformanceCounter(&a);
+	rt_publish();
+	while (!done)
+	{
+		InterlockedExchange(&g_rt_main_waiting, 1);
+		if (kind == 1) done = (LONG)(g_rt_frames_done - target) >= 0;
+		else if (kind == 2) done = rt_done_upto(target);
+		else done = (unsigned)g_rt_get != (unsigned)target;       /* (room: anything carried out; the caller looks again) */
+		if (!done) WaitForSingleObject(g_rt_progress, 20);
+	}
+	InterlockedExchange(&g_rt_main_waiting, 0);
+	QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f);
+	g_rt_wait_ms[kind] += (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart; g_rt_waits[kind]++;
+}
+static void rt_room(unsigned bytes)
+{
+	while ((unsigned)(g_rt_put_local + bytes - (unsigned)g_rt_free) > RT_RING)
+	{
+		if ((unsigned)g_rt_get == g_rt_put_local)
+		{
+			/* everything recorded is done: the ring is free but for what the draw being recorded, and the copies the
+			   next draws may still point at, are in */
+			unsigned oldest = g_rt_put_local, at[3] = { g_rt_constants ? g_rt_constants_at : g_rt_put_local, g_rt_program ? g_rt_program_at : g_rt_put_local, g_rt_in_draw ? g_rt_draw_at : g_rt_put_local };
+			int i;
+			for (i = 0; i < 3; i++) if (g_rt_put_local - at[i] > g_rt_put_local - oldest) oldest = at[i];
+			if ((unsigned)(g_rt_put_local + bytes - oldest) > RT_RING) { g_rt_constants = g_rt_program = NULL; oldest = g_rt_in_draw ? g_rt_draw_at : g_rt_put_local; }
+			InterlockedExchange(&g_rt_free, (LONG)oldest);
+			if ((unsigned)(g_rt_put_local + bytes - oldest) > RT_RING) { h2n_log("*** render thread: a draw's copies are larger than the ring\n"); ExitProcess(4); }
+			continue;
+		}
+		rt_wait(0, (LONG)g_rt_get);
+	}
+}
+static void *rt_alloc(unsigned type, unsigned payload, unsigned *at)
+{
+	unsigned bytes = (payload + (unsigned)sizeof(rc_head) + 15u) & ~15u, pos = g_rt_put_local % RT_RING;
+	rc_head *h;
+	if (pos + bytes > RT_RING)
+	{
+		rt_room(RT_RING - pos);
+		h = (rc_head *)(g_rt_ring + pos); h->type = RC_WRAP; h->bytes = RT_RING - pos;
+		g_rt_put_local += RT_RING - pos; pos = 0;
+	}
+	rt_room(bytes);
+	if (at) *at = g_rt_put_local;
+	h = (rc_head *)(g_rt_ring + pos); h->type = type; h->bytes = bytes;
+	g_rt_put_local += bytes;
+	return h + 1;
+}
+static const void *rt_copy(const void *from, unsigned bytes, unsigned *at)
+{
+	void *to = rt_alloc(RC_DATA, bytes, at);
+	memcpy(to, from, bytes);
+	return to;
+}
+/* a recorded state's pointers to the layer's own memory: the vertex constants and program, copied when they changed */
+static void rt_state_copies(const gx_state *s, const void **constants, const void **program)
+{
+	*constants = NULL; *program = NULL;
+	if (s->constants)
+	{
+		if (!g_rt_constants || memcmp(g_rt_constants, s->constants, 192 * 16)) { g_rt_constants = rt_copy(s->constants, 192 * 16, &g_rt_constants_at); if (!++g_rt_constants_serial) g_rt_constants_serial = 1; }
+		*constants = g_rt_constants;
+	}
+	if (s->program)
+	{
+		if (!g_rt_program || memcmp(g_rt_program, s->program, 136 * 16)) g_rt_program = rt_copy(s->program, 136 * 16, &g_rt_program_at);
+		*program = g_rt_program;
+	}
+}
+
+/* ---- the calls, recorded (the game's thread) or carried out (no render thread, or on it) ---- */
+void __cdecl gx_transient(const void *base, unsigned bytes) { g_rt_tr_base = (const unsigned char *)base; g_rt_tr_bytes = bytes; }
+void gx_draw(const gx_state *s, unsigned primitive, unsigned count, const unsigned short *indices, unsigned first)
+{
+	const void *constants, *program;
+	const unsigned short *copied = NULL;
+	const unsigned char *vertices = NULL;
+	rc_draw *d;
+	unsigned i;
+	if (!rt_recording()) { gx_draw_now(s, primitive, count, indices, first); return; }
+	g_rt_in_draw = 1; g_rt_draw_at = g_rt_put_local;
+	rt_state_copies(s, &constants, &program);
+	if (indices && count) copied = (const unsigned short *)rt_copy(indices, count * 2, NULL);
+	if (g_rt_tr_base && g_rt_tr_bytes) vertices = (const unsigned char *)rt_copy(g_rt_tr_base, g_rt_tr_bytes, NULL);
+	d = (rc_draw *)rt_alloc(RC_DRAW, sizeof(rc_draw), NULL);
+	memcpy(&d->s, s, sizeof(gx_state));
+	d->s.constants = (const float (*)[4])constants; d->s.program = (const unsigned (*)[4])program;
+	if (vertices)
+		for (i = 0; i < 16; i++)
+			if (d->s.attribute[i].data >= g_rt_tr_base && d->s.attribute[i].data < g_rt_tr_base + g_rt_tr_bytes)
+				d->s.attribute[i].data = vertices + (d->s.attribute[i].data - g_rt_tr_base);
+	d->primitive = primitive; d->count = count; d->first = first; d->indices = indices ? copied : NULL;
+	d->hud = h2n_hud_drawing(); d->fp = *(volatile const unsigned char *)H2N_VA(0x485a76, 0x492296); d->copied = vertices != NULL;
+	d->cserial = constants ? g_rt_constants_serial : 0;
+	g_rt_in_draw = 0;
+	rt_commit();
+}
+void gx_clear(const gx_state *s, unsigned flags, unsigned color, float z, unsigned stencil, const int *rectangle)
+{
+	const void *constants, *program;
+	rc_clear *c;
+	if (!rt_recording()) { gx_clear_now(s, flags, color, z, stencil, rectangle); return; }
+	g_rt_in_draw = 1; g_rt_draw_at = g_rt_put_local;
+	rt_state_copies(s, &constants, &program);
+	c = (rc_clear *)rt_alloc(RC_CLEAR, sizeof(rc_clear), NULL);
+	memcpy(&c->s, s, sizeof(gx_state));
+	c->s.constants = (const float (*)[4])constants; c->s.program = (const unsigned (*)[4])program;
+	c->flags = flags; c->color = color; c->z = z; c->stencil = stencil;
+	c->has_rect = rectangle != NULL;
+	if (rectangle) memcpy(c->rect, rectangle, sizeof(c->rect));
+	g_rt_in_draw = 0;
+	rt_commit();
+}
+void gx_present(const gx_surface *back)
+{
+	rc_present *p;
+	LONG frame;
+	if (!rt_recording()) { gx_present_now(back, h2n_autotest_tick()); return; }
+	p = (rc_present *)rt_alloc(RC_PRESENT, sizeof(rc_present), NULL);
+	memset(p, 0, sizeof(*p));
+	if (back) p->back = *back;
+	p->has_back = back != NULL; p->tick = h2n_autotest_tick();
+	g_rt_constants = g_rt_program = NULL;          /* (the ring is let go a frame at a time: the next frame's draws copy their own) */
+	frame = InterlockedIncrement(&g_rt_frames_recorded);
+	rt_commit();
+	h2n_perf(8);
+	if ((LONG)(g_rt_frames_done - (frame - 1)) < 0) rt_wait(1, frame - 1);    /* one frame ahead at most */
+	h2n_perf(9);
+}
+void gx_memory_changed(const unsigned char *memory)
+{
+	if (!rt_recording()) { gx_memory_changed_now(memory); return; }
+	*(const unsigned char **)rt_alloc(RC_CHANGED, sizeof(memory), NULL) = memory;
+	rt_commit();
+}
+void gx_memory_gone(const unsigned char *memory)
+{
+	if (!rt_recording()) { gx_memory_gone_now(memory); return; }
+	*(const unsigned char **)rt_alloc(RC_GONE, sizeof(memory), NULL) = memory;
+	rt_commit();
+}
+void __cdecl h2n_contig_free(void *address);
+void __cdecl gx_memory_free(void *memory)
+{
+	if (!rt_recording()) { gx_memory_gone_now((const unsigned char *)memory); h2n_contig_free(memory); return; }
+	*(void **)rt_alloc(RC_FREE, sizeof(memory), NULL) = memory;
+	rt_commit();
+}
+void __cdecl gx_squeeze(const unsigned char *target, float pivot, float k)
+{
+	rc_squeeze *q;
+	if (!rt_recording()) { gx_squeeze_now(target, pivot, k); return; }
+	q = (rc_squeeze *)rt_alloc(RC_SQUEEZE, sizeof(rc_squeeze), NULL);
+	q->target = target; q->pivot = pivot; q->k = k;
+	rt_commit();
+}
+static void rt_scene(int begin)
+{
+	if (begin) aa_scene_capture((aa_capture *)rt_alloc(RC_SCENE_BEGIN, sizeof(aa_capture), NULL));
+	else rt_alloc(RC_SCENE_END, 0, NULL);
+	rt_commit();
+}
+void gx_visibility_begin(void)
+{
+	if (!rt_recording()) { gx_visibility_begin_now(); return; }
+	rt_alloc(RC_VIS_BEGIN, 0, NULL);
+	rt_commit();
+}
+void gx_visibility_end(unsigned index)
+{
+	rc_vis *v;
+	if (!rt_recording()) { gx_visibility_end_now(index); return; }
+	v = (rc_vis *)rt_alloc(RC_VIS_END, sizeof(rc_vis), NULL);
+	v->index = index; v->gen = index < VISIBILITY_SLOTS ? InterlockedIncrement(&g_rt_vis[index].gen_req) : 0;
+	rt_commit();
+}
+int gx_visibility_result(unsigned index, unsigned *pixels)
+{
+	LONG want;
+	if (!rt_recording()) return gx_visibility_result_now(index, pixels);
+	*pixels = 0;
+	if (index >= VISIBILITY_SLOTS || !(want = g_rt_vis[index].gen_req)) return -1;
+	if (g_rt_vis[index].gen_done != want) return 0;                 /* (the render thread has not got that far, or the card) */
+	*pixels = (unsigned)g_rt_vis[index].pixels;
+	return 1;
+}
+/* the resources' stamps (xd3d.cpp) */
+unsigned __cdecl gx_rt_stamp(void) { return rt_recording() ? (unsigned)g_rt_recorded + 1u : 0u; }
+int __cdecl gx_rt_busy(unsigned stamp)
+{
+	if (!g_rt || !stamp || (LONG)(stamp - (unsigned)g_rt_recorded) > 0) return 0;      /* (not one of ours) */
+	return !rt_done_upto((LONG)stamp);
+}
+void __cdecl gx_rt_wait(unsigned stamp) { if (rt_recording() && gx_rt_busy(stamp)) rt_wait(2, (LONG)stamp); }
+int __cdecl gx_rt_device_busy(void) { return g_rt && g_rt_executed != g_rt_recorded; }
+
+/* ---- the render thread ---- */
+static void rt_poll_visibility(void)
+{
+	unsigned i, kept = 0, px;
+	for (i = 0; i < g_rt_vis_pending_n; i++)
+	{
+		unsigned index = g_rt_vis_pending[i];
+		int r = gx_visibility_result_now(index, &px);
+		if (r == 0) { g_rt_vis_pending[kept] = index; g_rt_vis_pending_gen[kept] = g_rt_vis_pending_gen[i]; kept++; continue; }
+		InterlockedExchange(&g_rt_vis[index].pixels, r > 0 ? (LONG)px : 0);
+		InterlockedExchange(&g_rt_vis[index].gen_done, g_rt_vis_pending_gen[i]);
+	}
+	g_rt_vis_pending_n = kept;
+}
+static void rt_execute(const rc_head *h)
+{
+	const void *p = h + 1;
+	switch (h->type)
+	{
+	case RC_DRAW:
+	{
+		const rc_draw *d = (const rc_draw *)p;
+		g_rt_cur_hud = d->hud; g_rt_cur_fp = d->fp; g_rt_cur_copied = d->copied; g_rt_cur_cserial = d->cserial;
+		gx_draw_now(&d->s, d->primitive, d->count, d->indices, d->first);
+		g_rt_cur_cserial = 0;
+		break;
+	}
+	case RC_CLEAR:
+	{
+		const rc_clear *c = (const rc_clear *)p;
+		gx_clear_now(&c->s, c->flags, c->color, c->z, c->stencil, c->has_rect ? c->rect : NULL);
+		break;
+	}
+	case RC_PRESENT:
+	{
+		const rc_present *r = (const rc_present *)p;
+		gx_present_now(r->has_back ? &r->back : NULL, r->tick);
+		rt_poll_visibility();
+		break;
+	}
+	case RC_CHANGED: gx_memory_changed_now(*(const unsigned char * const *)p); break;
+	case RC_GONE: gx_memory_gone_now(*(const unsigned char * const *)p); break;
+	case RC_FREE: gx_memory_gone_now(*(const unsigned char * const *)p); h2n_contig_free(*(void * const *)p); break;
+	case RC_SQUEEZE: { const rc_squeeze *q = (const rc_squeeze *)p; gx_squeeze_now(q->target, q->pivot, q->k); break; }
+	case RC_VIS_BEGIN: gx_visibility_begin_now(); break;
+	case RC_VIS_END:
+	{
+		const rc_vis *v = (const rc_vis *)p;
+		gx_visibility_end_now(v->index);
+		if (v->index < VISIBILITY_SLOTS)
+		{
+			unsigned i;
+			for (i = 0; i < g_rt_vis_pending_n && g_rt_vis_pending[i] != v->index; i++) { }
+			if (i == g_rt_vis_pending_n && g_rt_vis_pending_n < 1024) g_rt_vis_pending_n++;
+			if (i < 1024) { g_rt_vis_pending[i] = v->index; g_rt_vis_pending_gen[i] = v->gen; }
+		}
+		break;
+	}
+	case RC_SCENE_BEGIN: gx_scene_begin_now((const aa_capture *)p); break;
+	case RC_SCENE_END: gx_scene_end_now(); break;
+	}
+}
+static DWORD WINAPI rt_main(void *argument)
+{
+	rc_open *o = (rc_open *)argument;
+	o->result = gx_open_now(o->width, o->height);
+	SetEvent(o->done);
+	if (!o->result) return 0;
+	for (;;)
+	{
+		unsigned get = (unsigned)g_rt_get, spins;
+		const rc_head *h;
+		if (get == (unsigned)g_rt_put)
+		{
+			for (spins = 0; spins < 4000 && get == (unsigned)g_rt_put; spins++) YieldProcessor();
+			if (get == (unsigned)g_rt_put)
+			{
+				InterlockedExchange(&g_rt_sleeping, 1);
+				if (get == (unsigned)g_rt_put) MsgWaitForMultipleObjects(1, &g_rt_wake, FALSE, 50, QS_ALLINPUT);
+				InterlockedExchange(&g_rt_sleeping, 0);
+				pump();                                  /* (the window is this thread's) */
+			}
+			continue;
+		}
+		h = (const rc_head *)(g_rt_ring + get % RT_RING);
+		rt_execute(h);
+		InterlockedExchange(&g_rt_get, (LONG)(get + h->bytes));
+		if (h->type > RC_WRAP)
+		{
+			InterlockedIncrement(&g_rt_executed);
+			if (h->type == RC_PRESENT) { InterlockedExchange(&g_rt_free, (LONG)(get + h->bytes)); InterlockedIncrement(&g_rt_frames_done); }
+		}
+		if (g_rt_main_waiting) SetEvent(g_rt_progress);
+	}
+}
+/* ---- (test builds) H2N_PROFILE=<file>: where the game's thread and the render thread spend their time. A thread of its
+ * own stops each of them about 1,000 times a second, notes the instruction it was at and lets it go on; the file gets
+ * (thread, address) pairs of 32-bit words, thread 0 the game's, 1 the render thread. scripts/profile.py turns them into
+ * functions and lines (the build's PDB). Only from level tick H2N_PROFILE_TICK on (the autotest's ticks; 0: always).
+ * Off by default; nothing else changes. */
+static HANDLE g_prof_threads[2];
+static DWORD WINAPI prof_main(LPVOID arg)
+{
+	typedef DWORD (WINAPI *suspend_t)(HANDLE);
+	typedef BOOL (WINAPI *context_t)(HANDLE, LPCONTEXT);
+	typedef VOID (WINAPI *sleep_t)(DWORD);
+	HMODULE kernel = GetModuleHandleA("kernel32.dll");
+	suspend_t suspend = (suspend_t)GetProcAddress(kernel, "SuspendThread"), resume = (suspend_t)GetProcAddress(kernel, "ResumeThread");
+	context_t context = (context_t)GetProcAddress(kernel, "GetThreadContext");
+	sleep_t sleep = (sleep_t)GetProcAddress(kernel, "Sleep");
+	typedef UINT (WINAPI *period_t)(UINT);
+	HMODULE winmm = LoadLibraryA("winmm.dll");
+	period_t period = winmm ? (period_t)GetProcAddress(winmm, "timeBeginPeriod") : NULL;
+	FILE *f = (FILE *)arg;
+	static unsigned buf[8192];
+	unsigned n = 0;
+	int from = h2n_env_int("H2N_PROFILE_TICK", 0);
+	if (period) period(1);
+	for (;;)
+	{
+		int t;
+		sleep(1);
+		if (from > 0 && g_prof_tick < from) continue;
+		for (t = 0; t < 2; t++)
+		{
+			CONTEXT c;
+			if (!g_prof_threads[t] || suspend(g_prof_threads[t]) == (DWORD)-1) continue;
+			memset(&c, 0, sizeof(c));
+			c.ContextFlags = CONTEXT_CONTROL;
+			if (context(g_prof_threads[t], &c)) { buf[n++] = (unsigned)t; buf[n++] = (unsigned)c.Eip; }
+			resume(g_prof_threads[t]);
+		}
+		if (n >= 8190) { fwrite(buf, 4, n, f); fflush(f); n = 0; }
+	}
+	return 0;
+}
+static void prof_start(HANDLE render_thread)
+{
+	typedef HANDLE (WINAPI *create_thread)(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD);
+	const char *name = getenv("H2N_PROFILE");
+	create_thread create = (create_thread)GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateThread");
+	FILE *f;
+	HANDLE me = NULL, sampler;
+	if (!name || !*name || !create) return;
+	if (!(f = h2n_real_fopen(name, "wb"))) { h2n_log("       profile: %s could not be written\n", name); return; }
+	DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+	g_prof_threads[0] = me; g_prof_threads[1] = render_thread;
+	sampler = create(NULL, 0, prof_main, f, 0, NULL);
+	if (sampler) SetThreadPriority(sampler, THREAD_PRIORITY_TIME_CRITICAL);
+	h2n_log("       profile: the game's thread%s sampled about 1,000 times a second into %s (H2N_PROFILE)\n", render_thread ? " and the render thread" : "", name);
+}
+int gx_open(unsigned width, unsigned height)
+{
+	typedef HANDLE (WINAPI *create_thread)(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD);
+	typedef LPVOID (WINAPI *virtual_alloc)(LPVOID, SIZE_T, DWORD, DWORD);
+	typedef BOOL (WINAPI *virtual_free)(LPVOID, SIZE_T, DWORD);
+	HMODULE kernel = GetModuleHandleA("kernel32.dll");           /* (the layer has a CreateThread and a VirtualAlloc of its own, for the game's) */
+	create_thread create = (create_thread)GetProcAddress(kernel, "CreateThread");
+	virtual_alloc reserve = (virtual_alloc)GetProcAddress(kernel, "VirtualAlloc");
+	virtual_free release = (virtual_free)GetProcAddress(kernel, "VirtualFree");
+	rc_open o;
+	HANDLE thread;
+	if (g_device || g_rt) return 1;
+	if (!h2n_env_int("H2N_RENDERTHREAD", 0) || !create || !reserve || !release || !(g_rt_ring = (unsigned char *)reserve(NULL, RT_RING, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)))
+	{
+		int r = gx_open_now(width, height);
+		if (r) prof_start(NULL);
+		return r;
+	}
+	g_rt_wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+	g_rt_progress = CreateEventA(NULL, FALSE, FALSE, NULL);
+	o.width = width; o.height = height; o.result = 0; o.done = CreateEventA(NULL, TRUE, FALSE, NULL);
+	thread = create(NULL, 16u << 20, rt_main, &o, STACK_SIZE_PARAM_IS_A_RESERVATION, &g_rt_tid);
+	if (!thread) { release(g_rt_ring, 0, MEM_RELEASE); g_rt_ring = NULL; return gx_open_now(width, height); }
+	WaitForSingleObject(o.done, INFINITE);
+	CloseHandle(o.done);
+	if (!o.result) return 0;
+	SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+	g_rt = 1;
+	h2n_log("       picture: drawn on a thread of its own (H2N_RENDERTHREAD): the game's thread records, at most a frame ahead\n");
+	prof_start(thread);
+	return 1;
 }
