@@ -1,5 +1,8 @@
 """A recording's environment: the files of the game's own that change what a replay does, kept with the recording.
 
+Its settings (settings.ini: the field of view, the keyboard and mouse, the draw distance ...) are kept too: a value a
+replay's run sets itself (the window, the frame pacing - autotest's) still wins over the file, as for any run.
+
 The main menu copies into the cache partition the campaign map it guesses comes next - the one after the signed-in
 profile's last level - so a replay made after the profile had changed (a replay saves it too) loaded its level on
 another frame than the recording had. The profiles, the preferences and the saved games are therefore kept with a
@@ -21,7 +24,11 @@ RECORDINGS = os.path.join(LAUNCHER, "recordings")
 USER_KEPT = os.path.join(LAUNCHER, "autotest", "user_files.kept")
 
 # (relative to h2classic) what a recording's environment is made of
-PARTS = ("U", os.path.join("Z", "preferences.dat"), os.path.join("N", "savegame0.bin"), os.path.join("N", "savegame1.bin"), os.path.join("N", "sgf"))
+PARTS = ("settings.ini", "U", os.path.join("Z", "preferences.dat"), os.path.join("N", "savegame0.bin"), os.path.join("N", "savegame1.bin"), os.path.join("N", "sgf"))
+
+
+# (kept from before they were part of it: a recording's kept files without them leave the player's as they are)
+KEEP_IF_ABSENT = ("settings.ini",)
 
 
 def recording_path(name):
@@ -65,8 +72,10 @@ def put_back(src):
     """dst's files -> the game's (each part replaced whole; a part src has not is removed: it was not there)"""
     for part in PARTS:
         target = os.path.join(GAME, part)
-        _remove(target)
         kept = os.path.join(src, part)
+        if part in KEEP_IF_ABSENT and not os.path.exists(kept):
+            continue
+        _remove(target)
         if os.path.exists(kept):
             _copy(kept, target)
 
