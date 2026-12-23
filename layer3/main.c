@@ -343,6 +343,39 @@ static void __attribute__((thiscall)) main_menu_text(void *list_, void *item_, l
 	if (want != done[k].applied) main_menu_shift(item, (short)(want - done[k].applied));
 	done[k].applied = want; done[k].expect = MENU_BOUNDS(first)[0];
 }
+/* ---- fixes to the decompilation's code, made here so its source stays as it is ----
+   function_cfec0 (@retail 0xcfec0, unit_object_type.cpp) gives function_1e3370 a two-float array, and that function
+   writes a whole vector3f. In retail's frame the third float landed in spare room; in this build it lands on the
+   function's return address, and the game "returns" to a float (AI fights, Cairo). Its call goes through
+   cfec0_actor_vector instead, which gives the function room for three and hands back the two the caller has. */
+extern char g_unit_turn_start[] __asm__("?function_cfec0@@YIXJ@Z");
+extern char g_actor_vector[] __asm__("?function_1e3370@@YI_NJPAX@Z");
+static unsigned char __fastcall cfec0_actor_vector(long actor_index, float *out)
+{
+	float v[3];
+	unsigned char got;
+	v[0] = out[0]; v[1] = out[1]; v[2] = 0.0f;
+	got = ((unsigned char (__fastcall *)(long, float *))g_actor_vector)(actor_index, v);
+	out[0] = v[0]; out[1] = v[1];
+	return got;
+}
+static void decomp_fixes(void)
+{
+	unsigned i, found = 0;
+	for (i = 0; i < 0x100 && !found; i++)
+	{
+		unsigned char *call = (unsigned char *)g_unit_turn_start + i;
+		DWORD was;
+		if (call[0] != 0xe8 || call + 5 + *(long *)(call + 1) != (unsigned char *)g_actor_vector) continue;
+		if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &was)) break;
+		*(long *)(call + 1) = (long)((unsigned char *)cfec0_actor_vector - (call + 5));
+		VirtualProtect(call + 1, 4, was, &was);
+		FlushInstructionCache(GetCurrentProcess(), call, 5);
+		found = 1;
+	}
+	if (!found) h2n_log("decompilation fix: function_cfec0's call to function_1e3370 was not found; AI fights may crash (a float for a return address)\n");
+}
+
 static void main_menu_six(void)
 {
 	DWORD *list_table = (DWORD *)H2N_VA(0x458a70, 0x464c90), *screen_table = (DWORD *)H2N_VA(0x453828, 0x45f4f8);
@@ -443,6 +476,7 @@ static void load_retail_data(const char *xbe_path)
 	h2n_lods_retail();                      /* (s10l) Increased LODs in retail's code: the instances' fade, the objects' level of detail */
 	h2n_animation_retail();                 /* (s10m) the rocket launcher's animation fix in retail's code as well */
 	h2n_look_retail();                      /* (s10v) the mouse: retail's look and aim assist calls go through the layer */
+	decomp_fixes();                         /* the decompilation's bugs, fixed in its code from here (its source untouched) */
 	h2n_title_keys(xbe, (size_t)size);      /* the keys saved files are signed with come from the certificate in the XBE */
 	if (h2n_env_int("H2N_SKIPATTRACT", 0) && h2n_retail_code_loaded() && *(BYTE *)H2N_VA(0x223a21, 0x22a431) == 0x55)
 	{	/* s9w: no attract movie when the menu stands idle: retail's attract_mode_play_movie (0x223a21, called by 0x1479c3 when
