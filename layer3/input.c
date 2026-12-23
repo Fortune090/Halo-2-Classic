@@ -551,6 +551,11 @@ static void replay_load(const char *name)
 		g_rp_zoom = (s = strstr((char *)data, " zoom=")) ? (float)atof(s + 6) : 1.0f;
 		g_rp_invert = (s = strstr((char *)data, " invert=")) ? atoi(s + 8) : 0;
 		h2n_log("replay: %s (%s)\n", name, (char *)data);
+		if ((s = strstr((char *)data, " hz=")) && atoi(s + 4) > 0)     /* (made at another rate: each frame another share of a tick - it cannot keep step) */
+		{
+			const char *now = getenv("H2N_HZ");
+			if (!now || atoi(now) != atoi(s + 4)) h2n_log("replay: WARNING: recorded at %d vertical blanks a second, replayed at %s (H2N_HZ): it will not keep step\n", atoi(s + 4), now ? now : "the default");
+		}
 	}
 	p++;
 	{

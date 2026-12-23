@@ -13,7 +13,7 @@ trace whatever the speed or the load on the computer; the first tick and the fir
 
 Conditions (comma separated; a name may repeat; name:K=V;K=V makes one):
     fast        as fast as the computer goes (the default autotest settings)
-    realtime    60 frames a second (H2N_FPSLIMIT=60), the speed it was recorded at
+    realtime    the speed it was recorded at (H2N_FPSLIMIT = its rate: 60, or 120 for a 120 Hz recording)
     busy        as fast as it goes, with half the processor's cores kept busy by other processes
     window      a smaller window (960x540)
     nosound     no sound device (H2N_SOUND=off): the mixer still runs
@@ -82,8 +82,9 @@ def recording(name):
     fields = dict(x.split("=", 1) for x in head[2:] if "=" in x)
     env = {"H2N_REPLAY": path, "H2N_AUTOSTART": fields.get("map", "03b_newmombasa"), "H2N_AUTODIFF": fields.get("diff", "0"),
            "H2N_AUTOSEED": fields.get("seed", "1"), "H2N_INTERP": fields.get("interp", "1"),
+           "H2N_HZ": fields.get("hz", "60") if fields.get("hz", "60").isdigit() else "60",   # (the rate it was recorded at: a frame is 1/hz s of game time)
            "H2N_SECONDS": "0", "H2N_STOPFRAME": "0"}
-    minutes = os.path.getsize(path) / 39.0 / 60.0 / 60.0
+    minutes = os.path.getsize(path) / 39.0 / float(env["H2N_HZ"]) / 60.0      # (~39 bytes a frame)
     return path, fields, env, minutes
 
 
@@ -189,9 +190,11 @@ def run(exe, out_dir, rec_env, cond_name, cond_env, args, minutes, extra=None):
         os.remove(trace)
     env = dict(rec_env)
     env.update(cond_env)
+    if cond_name == "realtime" and "H2N_FPSLIMIT" not in (extra or {}):
+        env["H2N_FPSLIMIT"] = rec_env.get("H2N_HZ", "60")                   # (real speed: as many frames a second as it was recorded at)
     env.update(extra or {})
     env["H2N_REPLAY_TRACE"] = trace
-    targs = types.SimpleNamespace(keys=autotest.MENU_KEYS, stop=args.stop, shot_every=10 ** 8, replay=rec_env["H2N_REPLAY"],
+    targs = types.SimpleNamespace(keys=autotest.menu_keys(int(rec_env.get("H2N_HZ", "60"))), stop=args.stop, shot_every=10 ** 8, replay=rec_env["H2N_REPLAY"],
                                   keep_cache=False, timeout=max(args.timeout, int(minutes * 60 * 3) + 600))
     busy = burners(max(2, (os.cpu_count() or 4) // 2)) if cond_name == "busy" else []
     try:

@@ -408,7 +408,14 @@ static DWORD clock_read(void *from, int waits)          /* (whole milliseconds a
 	static void *last_from;
 	if (!waits) from = NULL;
 	if (from != last_from) { last_from = from; g_tc_spin = 0; }   /* (a wait on the clock reads it from one place, again and again: the main loop run many times in a blank while a map loads - as many as the disk's speed makes - reads it from many, and is no wait) */
-	if (g_tc_vblanks >= 0 && v > g_tc_vblanks) { g_tc_now += (DWORD)((v - g_tc_vblanks) * (1000 / hz)); g_tc_spin = 0; }
+	if (g_tc_vblanks >= 0 && v > g_tc_vblanks)
+	{	/* (at 60 a blank is 16 ms, as recordings made at 60 were; at another rate (H2N_HZ=120: 8.33) the fraction is carried, so
+		   the game's milliseconds keep up with its blanks) */
+		static unsigned __int64 frac;
+		if (hz == 60) g_tc_now += (DWORD)((v - g_tc_vblanks) * 16);
+		else { frac += (unsigned __int64)(v - g_tc_vblanks) * 1000u; g_tc_now += (DWORD)(frac / (unsigned)hz); frac %= (unsigned)hz; }
+		g_tc_spin = 0;
+	}
 	else if (waits && ++g_tc_spin > CLOCK_SPIN)
 	{	/* (a loop that waits on the clock within one blank: a millisecond a call, so it ends, after the same calls each time) */
 		static void *said[16]; static int n_said;
