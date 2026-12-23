@@ -46,6 +46,8 @@ static int g_live_shots;                    /* "name*N+shots": every frame of th
 static unsigned g_live_button;
 static volatile LONG g_mouse_tdx, g_mouse_tdy;  /* (tests) mouse counts from the key file: "mouse <dx> <dy>" */
 static int g_km_last, g_mouse_used;
+static int g_rec; static float g_rp_sens, g_rp_zoom; static int g_rp_invert; static unsigned char g_rp_flags_now(void);   /* (the recorder, at the end) */
+static void rec_pad(h2n_pad *pad); static void rec_mouse(long *dx, long *dy);
 static void apply_press(h2n_pad *pad, int *lx, int *ly, int *rx, int *ry)
 {
 	pad->buttons |= g_live_button;
@@ -236,9 +238,9 @@ static float env_float(const char *name, float otherwise, float low, float high)
 }
 /* the mouse's settings: degrees a count = 0.022 x Mouse Sensitivity (the scale many PC shooters use); Zoom Sensitivity
    multiplies that while zoomed, on top of the game's own rule there (1 = the game's rule alone); the mouse's own inversion */
-float __cdecl h2n_mouse_sensitivity(void) { if (g_mouse_sens < 0.0f) g_mouse_sens = env_float("H2N_MOUSE_SENS", 2.5f, 0.05f, 50.0f); return g_mouse_sens; }
-float __cdecl h2n_mouse_zoom(void) { if (g_mouse_zoom < 0.0f) g_mouse_zoom = env_float("H2N_MOUSE_ZOOM", 1.0f, 0.05f, 10.0f); return g_mouse_zoom; }
-int __cdecl h2n_mouse_invert(void) { if (g_mouse_invert < 0) { const char *v = getenv("H2N_MOUSE_INVERT"); g_mouse_invert = v && atoi(v) ? 1 : 0; } return g_mouse_invert; }
+float __cdecl h2n_mouse_sensitivity(void) { if (g_rec == 2) return g_rp_sens; if (g_mouse_sens < 0.0f) g_mouse_sens = env_float("H2N_MOUSE_SENS", 2.5f, 0.05f, 50.0f); return g_mouse_sens; }
+float __cdecl h2n_mouse_zoom(void) { if (g_rec == 2) return g_rp_zoom; if (g_mouse_zoom < 0.0f) g_mouse_zoom = env_float("H2N_MOUSE_ZOOM", 1.0f, 0.05f, 10.0f); return g_mouse_zoom; }
+int __cdecl h2n_mouse_invert(void) { if (g_rec == 2) return g_rp_invert; if (g_mouse_invert < 0) { const char *v = getenv("H2N_MOUSE_INVERT"); g_mouse_invert = v && atoi(v) ? 1 : 0; } return g_mouse_invert; }
 /* (settings changed while the game runs - main.c h2n_live_poll: the keys and the mouse's settings are read again) */
 void __cdecl h2n_input_live(void) { g_binds_read = 0; g_mouse_sens = g_mouse_zoom = -1.0f; g_mouse_invert = -1; g_kbm = -1; if (!h2n_kbm_on()) { g_km_last = 0; g_mouse_used = 0; } h2n_log("       controller: the keys and the mouse's settings were read again\n"); }
 /* gfx9.c: the mouse moved (raw input counts) or its wheel turned, while the game's window has the pointer */
@@ -251,9 +253,9 @@ void __cdecl h2n_mouse_raw(long dx, long dy)
 void __cdecl h2n_mouse_wheel(void) { g_wheel_tick = GetTickCount(); g_wheel_polls = 3; g_wheel_turned = 1; }
 void __cdecl h2n_mouse_captured(int on) { if (!on) { InterlockedExchange(&g_mouse_dx, 0); InterlockedExchange(&g_mouse_dy, 0); } InterlockedExchange(&g_mouse_capture, on); }
 /* interp.c: the counts since the last time, taken */
-void __cdecl h2n_mouse_take(long *dx, long *dy) { *dx = InterlockedExchange(&g_mouse_dx, 0) + InterlockedExchange(&g_mouse_tdx, 0); *dy = InterlockedExchange(&g_mouse_dy, 0) + InterlockedExchange(&g_mouse_tdy, 0); }
+void __cdecl h2n_mouse_take(long *dx, long *dy) { *dx = InterlockedExchange(&g_mouse_dx, 0) + InterlockedExchange(&g_mouse_tdx, 0); *dy = InterlockedExchange(&g_mouse_dy, 0) + InterlockedExchange(&g_mouse_tdy, 0); rec_mouse(dx, dy); }
 /* the player on port 1 is playing with the mouse now: the keyboard or mouse was used after the controller, and the mouse has moved */
-int __cdecl h2n_mouse_player(void) { return g_km_last && g_mouse_used; }
+int __cdecl h2n_mouse_player(void) { if (g_rec == 2) return g_rp_flags_now() & 1; return g_km_last && g_mouse_used; }
 /* gfx9.c: the keyboard or mouse is what port 1's player used last (a key, a mouse button, the wheel): the pointer may be
    held for the look. A player on a controller keeps a free pointer, as before this build. */
 int __cdecl h2n_km_player(void) { return h2n_kbm_on() && g_km_last; }
@@ -425,6 +427,7 @@ void h2n_pad_read(h2n_pad *pad)
 		}
 	pad->lx = (short)(lx > 32767 ? 32767 : lx < -32768 ? -32768 : lx); pad->ly = (short)(ly > 32767 ? 32767 : ly < -32768 ? -32768 : ly);
 	pad->rx = (short)(rx > 32767 ? 32767 : rx < -32768 ? -32768 : rx); pad->ry = (short)(ry > 32767 ? 32767 : ry < -32768 ? -32768 : ry);
+	rec_pad(pad);                    /* (autotest) recorded, or replaced by the recording (H2N_RECORD / H2N_REPLAY) */
 }
 
 /* s10l: the vibration. The game's rumble code sets the two motor speeds of each gamepad (function_124a40, 0 when the
@@ -480,4 +483,289 @@ void h2n_pad_rumble_stop(void)
 			g_pc_set_state(port, &v);
 			g_rumble_left[port] = g_rumble_right[port] = 0;
 		}
+}
+
+/* ---- (autotest) recording a mission's input and playing it back ----
+ * H2N_RECORD=<file>: port 1's controller as the game reads it - every reading, after the keyboard, the mouse's buttons and
+ * the controller are put together - and the mouse's look counts each time the look takes them (interp.c), from the moment
+ * the autostarted level runs (H2N_AUTOSTART; its ticks, h2n_autotest_tick, stamp each entry), until the level is over
+ * (no level tick for 5 seconds: the next level loading, or the menus) or the program closes. Every second (30 ticks) the
+ * player's position and facing go in too.
+ * H2N_REPLAY=<file>: the same readings handed to the game instead of the real ones, entry by entry at the same ticks, the
+ * mouse's settings as they were when it was recorded; the position and facing are compared with the recording's, and
+ * the first tick they differ at is logged ("out of step"). The run stops when the recording is over.
+ * Both want a fixed-step run (H2N_FIXEDSTEP=1, H2N_HZ=60) with the same seed: the game is the same from the same input
+ * only when each of its ticks is the same number of frames.
+ * The file: one line of text ("H2REC 1 map=... diff=... seed=... sens=... zoom=... invert=..."), then entries of
+ * 'P' tick flags pad (26 bytes), 'M' tick dx dy (13), 'C' tick x y z yaw pitch (25), 'E' tick (5). ---- */
+int __cdecl h2n_autotest_tick(void);
+int __cdecl h2n_player_check(float *v);                 /* interp.c: port 1's player's position and facing */
+static int g_rec = -1;                                  /* -1 not looked, 0 off, 1 recording, 2 replaying */
+static FILE *g_rec_file;
+static unsigned g_rec_entries, g_rec_idle_from, g_rec_seen, g_rec_last_check = ~0u, g_rec_last_tick;
+static float g_rp_sens, g_rp_zoom; static int g_rp_invert;
+typedef struct { int tick; unsigned char flags; h2n_pad pad; } rec_pad_entry;
+typedef struct { int tick; long dx, dy; } rec_mouse_entry;
+typedef struct { int tick; float v[5]; } rec_check_entry;
+static rec_pad_entry *g_rp_pads; static rec_mouse_entry *g_rp_mice; static rec_check_entry *g_rp_checks;
+static unsigned g_rp_pad_n, g_rp_mouse_n, g_rp_check_n, g_rp_pad_at, g_rp_mouse_at, g_rp_check_at, g_rp_end_tick;
+static rec_pad_entry g_rp_cur;
+static unsigned char g_rp_flags_now(void) { return g_rp_cur.flags; }
+static unsigned g_rp_skipped, g_rp_reused, g_rp_checked, g_rp_off, g_rp_over, g_rp_off_tick;
+static float g_rp_worst;
+static void put32(unsigned char *b, unsigned v) { memcpy(b, &v, 4); }
+static unsigned get32(const unsigned char *b) { unsigned v; memcpy(&v, b, 4); return v; }
+static void rec_write(const unsigned char *b, unsigned n)
+{
+	if (!g_rec_file) return;
+	fwrite(b, 1, n, g_rec_file);
+	if (++g_rec_entries % 64 == 0) fflush(g_rec_file);      /* (about twice a second: a crash loses little) */
+}
+static void rec_end(int tick, const char *why)
+{
+	unsigned char b[5];
+	if (!g_rec_file) return;
+	b[0] = 'E'; put32(b + 1, (unsigned)tick); rec_write(b, 5);
+	fclose(g_rec_file); g_rec_file = NULL;
+	h2n_log("recording: over at level tick %d (%s): %u entries\n", tick, why, g_rec_entries);
+}
+static void __cdecl rec_at_exit(void) { if (g_rec == 1) rec_end((int)g_rec_last_tick, "the program closed"); }
+FILE *h2n_real_fopen(const char *name, const char *mode);
+static void replay_load(const char *name)
+{
+	FILE *f = h2n_real_fopen(name, "rb");
+	long size;
+	unsigned char *data, *p, *end;
+	if (!f) { h2n_log("replay: %s cannot be opened; playing without it\n", name); return; }
+	fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, 0, SEEK_SET);
+	data = (unsigned char *)malloc(size > 0 ? (size_t)size : 1);
+	if (!data || fread(data, 1, (size_t)size, f) != (size_t)size) { fclose(f); free(data); h2n_log("replay: %s cannot be read\n", name); return; }
+	fclose(f);
+	end = data + size;
+	for (p = data; p < end && *p != '\n'; p++) {}
+	if (p >= end || size < 6 || memcmp(data, "H2REC 1", 7)) { free(data); h2n_log("replay: %s is not a recording of this build's kind\n", name); return; }
+	*p = 0;
+	{
+		const char *s;
+		g_rp_sens = (s = strstr((char *)data, " sens=")) ? (float)atof(s + 6) : 2.5f;
+		g_rp_zoom = (s = strstr((char *)data, " zoom=")) ? (float)atof(s + 6) : 1.0f;
+		g_rp_invert = (s = strstr((char *)data, " invert=")) ? atoi(s + 8) : 0;
+		h2n_log("replay: %s (%s)\n", name, (char *)data);
+	}
+	p++;
+	{
+		/* counted first, then filled */
+		unsigned pads = 0, mice = 0, checks = 0, pass;
+		for (pass = 0; pass < 2; pass++)
+		{
+			unsigned char *q = p;
+			unsigned a = 0, b = 0, c = 0;
+			if (pass)
+			{
+				g_rp_pads = (rec_pad_entry *)calloc(pads + 1, sizeof(rec_pad_entry));
+				g_rp_mice = (rec_mouse_entry *)calloc(mice + 1, sizeof(rec_mouse_entry));
+				g_rp_checks = (rec_check_entry *)calloc(checks + 1, sizeof(rec_check_entry));
+				if (!g_rp_pads || !g_rp_mice || !g_rp_checks) { free(data); h2n_log("replay: no memory for it\n"); return; }
+			}
+			while (q < end)
+			{
+				int tick = q + 5 <= end ? (int)get32(q + 1) : 0;
+				if (*q == 'P' && q + 26 <= end)
+				{
+					if (pass)
+					{
+						rec_pad_entry *e = &g_rp_pads[a];
+						e->tick = tick; e->flags = q[5]; e->pad.buttons = get32(q + 6); memcpy(e->pad.analog, q + 10, 8);
+						memcpy(&e->pad.lx, q + 18, 2); memcpy(&e->pad.ly, q + 20, 2); memcpy(&e->pad.rx, q + 22, 2); memcpy(&e->pad.ry, q + 24, 2);
+					}
+					a++; q += 26;
+				}
+				else if (*q == 'M' && q + 13 <= end) { if (pass) { g_rp_mice[b].tick = tick; g_rp_mice[b].dx = (long)get32(q + 5); g_rp_mice[b].dy = (long)get32(q + 9); } b++; q += 13; }
+				else if (*q == 'C' && q + 25 <= end) { if (pass) { g_rp_checks[c].tick = tick; memcpy(g_rp_checks[c].v, q + 5, 20); } c++; q += 25; }
+				else if (*q == 'E' && q + 5 <= end) { if (pass) g_rp_end_tick = (unsigned)tick; q += 5; }
+				else break;                                   /* (cut short: what was written before is used) */
+			}
+			pads = a; mice = b; checks = c;
+		}
+		g_rp_pad_n = pads; g_rp_mouse_n = mice; g_rp_check_n = checks;
+		if (!g_rp_end_tick && pads) g_rp_end_tick = (unsigned)g_rp_pads[pads - 1].tick;
+		h2n_log("replay: %u controller readings, %u mouse readings, %u position checks, up to level tick %u (%.1f minutes)\n", pads, mice, checks, g_rp_end_tick, g_rp_end_tick / 1800.0);
+	}
+	free(data);
+	g_rec = 2;
+}
+static void rec_init(void)
+{
+	const char *record = getenv("H2N_RECORD"), *replay = getenv("H2N_REPLAY");
+	g_rec = 0;
+	if (replay && *replay) replay_load(replay);
+	else if (record && *record)
+	{
+		const char *map = getenv("H2N_AUTOSTART"), *diff = getenv("H2N_AUTODIFF"), *seed = getenv("H2N_AUTOSEED"), *fixed = getenv("H2N_FIXEDSTEP");
+		g_rec_file = h2n_real_fopen(record, "wb");
+		if (!g_rec_file) { h2n_log("recording: %s cannot be written\n", record); return; }
+		fprintf(g_rec_file, "H2REC 1 map=%s diff=%s seed=%s sens=%g zoom=%g invert=%d hz=%s fixedstep=%s interp=%d\n", map ? map : "-", diff ? diff : "0", seed ? seed : "1",
+			h2n_mouse_sensitivity(), h2n_mouse_zoom(), h2n_mouse_invert(), getenv("H2N_HZ") ? getenv("H2N_HZ") : "-", fixed ? fixed : "0", getenv("H2N_INTERP") ? atoi(getenv("H2N_INTERP")) : 1);
+		g_rec = 1;
+		atexit(rec_at_exit);
+		h2n_log("recording: port 1's input to %s from when %s runs%s\n", record, map ? map : "(no H2N_AUTOSTART: nothing will be recorded)",
+			fixed && atoi(fixed) ? "" : " - WITHOUT a fixed step (H2N_FIXEDSTEP=1): it will not play back the same");
+	}
+}
+static void rec_check(int tick)
+{
+	float v[5];
+	unsigned char b[25];
+	unsigned i;
+	if ((unsigned)tick / 30 == g_rec_last_check) return;
+	g_rec_last_check = (unsigned)tick / 30;
+	if (g_rec == 1) { if (!h2n_player_check(v)) return; b[0] = 'C'; put32(b + 1, (unsigned)tick); memcpy(b + 5, v, 20); rec_write(b, 25); return; }
+	while (g_rp_check_at < g_rp_check_n && g_rp_checks[g_rp_check_at].tick < tick) g_rp_check_at++;
+	if (g_rp_check_at >= g_rp_check_n || g_rp_checks[g_rp_check_at].tick != tick) return;
+	{
+		const float *want = g_rp_checks[g_rp_check_at++].v;
+		float worst = 0.0f;
+		if (!h2n_player_check(v)) { g_rp_off++; if (g_rp_off == 1) { g_rp_off_tick = (unsigned)tick; h2n_log("replay: OUT OF STEP at level tick %d: no player now, where the recording has one at %.3f %.3f %.3f\n", tick, want[0], want[1], want[2]); } return; }
+		g_rp_checked++;
+		for (i = 0; i < 5; i++) { float d = v[i] - want[i]; if (d < 0) d = -d; if (d > worst) worst = d; }
+		if (worst > g_rp_worst) g_rp_worst = worst;
+		if (worst > 0.001f && g_rp_off++ == 0)
+		{
+			g_rp_off_tick = (unsigned)tick;
+			h2n_log("replay: OUT OF STEP at level tick %d (%.1f minutes in): position %.3f %.3f %.3f facing %.4f %.4f, recorded %.3f %.3f %.3f facing %.4f %.4f\n", tick, tick / 1800.0,
+				v[0], v[1], v[2], v[3], v[4], want[0], want[1], want[2], want[3], want[4]);
+		}
+		if (g_rp_checked % 60 == 0)
+			h2n_log("replay: level tick %d: %u checks, %s (largest difference %.4f); readings: %u passed over, %u held over\n", tick, g_rp_checked,
+				g_rp_off ? "out of step" : "in step", g_rp_worst, g_rp_skipped, g_rp_reused);
+	}
+}
+/* (H2N_REPLAY_TRACE=file) each tick of a replay: the game's seed, objects and their places' hash; H2N_REPLAY_DUMP=tick
+   also every object at that tick - two replays' files compared show the first tick they part */
+int __cdecl h2n_state_hash(unsigned *out, FILE *dump);
+static FILE *g_trace_file;
+static void rec_trace(int tick)
+{
+#define f g_trace_file
+	static int ready, last = -1, dump_at = -1;
+	unsigned v[5];
+	if (!ready)
+	{
+		const char *name = getenv("H2N_REPLAY_TRACE"), *d = getenv("H2N_REPLAY_DUMP");
+		ready = 1;
+		if (name && *name) f = h2n_real_fopen(name, "w");
+		if (d && *d) dump_at = atoi(d);
+	}
+	if (!f || tick == last) return;
+	last = tick;
+	if (!h2n_state_hash(v, NULL)) return;
+	fprintf(f, "%d seed %08x objects %u places %08x facing %08x %08x frame %u\n", tick, v[0], v[1], v[2], v[3], v[4], h2n_frames());
+	if (tick == dump_at)
+	{
+		char name[300];
+		FILE *m;
+		unsigned at;
+		h2n_state_hash(v, f);
+		snprintf(name, sizeof(name), "%s.mem", getenv("H2N_REPLAY_TRACE"));
+		if ((m = h2n_real_fopen(name, "wb")))                              /* (every writable page of the program's own image: two runs' globals compared) */
+		{
+			for (at = 0x11000; at < 0x1700000; at += 4096)
+			{
+				MEMORY_BASIC_INFORMATION mi;
+				if (!VirtualQuery((void *)at, &mi, sizeof(mi)) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) continue;
+				if (!(mi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) continue;
+				fwrite(&at, 4, 1, m); fwrite((void *)at, 4096, 1, m);
+			}
+			fclose(m);
+		}
+	}
+	if (dump_at >= 0 && tick >= dump_at - 1 && tick <= dump_at + 1)       /* (and the observer record of user 0 around it) */
+	{
+		const unsigned *o = (const unsigned *)0x4E9BD4u;
+		unsigned k;
+		fprintf(f, "  observer");
+		for (k = 0; k < 0x358 / 4; k++) fprintf(f, " %03x:%08x", k * 4, o[k]);
+		fprintf(f, "\n");
+	}
+	if (tick % 300 == 0) fflush(f);
+#undef f
+}
+/* (interp.c h2n_look_end, each frame's look) the frame's seconds and the game's own look, before the mouse */
+void __cdecl h2n_rec_trace_look(float dt, const float *out, const unsigned *sample, const float *extra)
+{
+	unsigned a, k;
+	const unsigned *o = (const unsigned *)out;
+	if (!g_trace_file) return;
+	memcpy(&a, &dt, 4);
+	fprintf(g_trace_file, "   look tick %d dt %08x out", h2n_autotest_tick(), a);
+	for (k = 0; k < 24; k++) fprintf(g_trace_file, " %08x", o[k]);
+	fprintf(g_trace_file, " sample");
+	for (k = 0; k < 20; k++) fprintf(g_trace_file, " %08x", sample[k]);
+	{ unsigned v[5]; if (h2n_state_hash(v, NULL)) fprintf(g_trace_file, " places %08x", v[2]); }
+	fprintf(g_trace_file, " camera");
+	for (k = 0; k < 8; k++) { unsigned w; memcpy(&w, extra + k, 4); fprintf(g_trace_file, " %08x", w); }
+	fprintf(g_trace_file, "\n");
+}
+/* the end of h2n_pad_read: what the game is given */
+static void rec_pad(h2n_pad *pad)
+{
+	int tick;
+	if (g_rec < 0) rec_init();
+	if (!g_rec) return;
+	tick = h2n_autotest_tick();
+	if (tick < 0) return;
+	g_rec_seen = 1; g_rec_idle_from = 0; g_rec_last_tick = (unsigned)tick;
+	if (g_rec == 1)
+	{
+		unsigned char b[26];
+		if (!g_rec_file) return;
+		b[0] = 'P'; put32(b + 1, (unsigned)tick); b[5] = (unsigned char)(g_km_last && g_mouse_used);
+		put32(b + 6, pad->buttons); memcpy(b + 10, pad->analog, 8);
+		memcpy(b + 18, &pad->lx, 2); memcpy(b + 20, &pad->ly, 2); memcpy(b + 22, &pad->rx, 2); memcpy(b + 24, &pad->ry, 2);
+		rec_check(tick);
+		rec_write(b, 26);
+		rec_trace(tick);                                    /* (H2N_REPLAY_TRACE while recording too: a recording's trace against its replay's) */
+		return;
+	}
+	while (g_rp_pad_at < g_rp_pad_n && g_rp_pads[g_rp_pad_at].tick < tick) { g_rp_pad_at++; g_rp_skipped++; }
+	if (g_rp_pad_at < g_rp_pad_n && g_rp_pads[g_rp_pad_at].tick == tick) g_rp_cur = g_rp_pads[g_rp_pad_at++];
+	else g_rp_reused++;                                     /* (more readings in this tick than when it was recorded: the last one again) */
+	*pad = g_rp_cur.pad;
+	rec_check(tick);
+	rec_trace(tick);
+}
+/* (h2n_mouse_take) the look's counts: recorded, or the recording's instead of the real ones */
+static void rec_mouse(long *dx, long *dy)
+{
+	int tick;
+	if (g_rec < 0) rec_init();
+	if (!g_rec || (tick = h2n_autotest_tick()) < 0) return;
+	if (g_rec == 1)
+	{
+		unsigned char b[13];
+		b[0] = 'M'; put32(b + 1, (unsigned)tick); put32(b + 5, (unsigned)*dx); put32(b + 9, (unsigned)*dy);
+		rec_write(b, 13);
+		return;
+	}
+	*dx = *dy = 0;
+	while (g_rp_mouse_at < g_rp_mouse_n && g_rp_mice[g_rp_mouse_at].tick < tick) g_rp_mouse_at++;
+	if (g_rp_mouse_at < g_rp_mouse_n && g_rp_mice[g_rp_mouse_at].tick == tick) { *dx = g_rp_mice[g_rp_mouse_at].dx; *dy = g_rp_mice[g_rp_mouse_at].dy; g_rp_mouse_at++; }
+}
+/* (timing.c, every frame) the level over: the recording closed; a replay played to its end: 1 = stop the run */
+int __cdecl h2n_record_frame(void)
+{
+	int tick;
+	if (g_rec <= 0 || g_rp_over) return g_rp_over;
+	tick = h2n_autotest_tick();
+	if (tick >= 0) { if (g_rec == 2 && g_rp_pad_at >= g_rp_pad_n && (unsigned)tick > g_rp_end_tick + 30) goto over; return 0; }
+	if (!g_rec_seen) return 0;
+	if (!g_rec_idle_from) g_rec_idle_from = h2n_frames();
+	if (h2n_frames() - g_rec_idle_from < 300) return 0;
+	if (g_rec == 1) { rec_end((int)g_rec_last_tick, "no level tick for 5 seconds: the level is over"); g_rec = 0; return 0; }
+over:
+	g_rp_over = 1;
+	h2n_log("replay: over at level tick %u of %u: %u position checks, %s (largest difference %.4f%s); readings: %u passed over, %u held over\n",
+		g_rec_last_tick, g_rp_end_tick, g_rp_checked, g_rp_off ? "OUT OF STEP" : "in step all the way", g_rp_worst, g_rp_off ? ", first at the tick above" : "", g_rp_skipped, g_rp_reused);
+	if (g_rp_off) h2n_log("replay: first out of step at level tick %u\n", g_rp_off_tick);
+	return 1;
 }

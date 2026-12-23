@@ -28,6 +28,7 @@ import autotest_img as img  # noqa: E402
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 LAUNCHER = os.path.join(ROOT, "launcher")
 ROUTE = "start@f900,a@f1300,a@f1700,forward@t2350*1900"   # menus by frame; the level by its own ticks (30 a second; gameplay from tick 2021)
+MENU_KEYS = "start@f900,a@f1300,a@f1700"                  # signing in at the main menu (what a replay needs before its level)
 CUTSCENE_END = 2021           # level ticks before this are the opening cutscene (the game restarts its tick there)
 GAMEPLAY_FROM = 2350          # the walk starts here; between the two the player stands at the tank
 
@@ -58,6 +59,9 @@ def run_once(exe, out_dir, extra, args):
     for f in glob.glob(os.path.join(LAUNCHER, "h2classic_frame_*.bmp")) + glob.glob(os.path.join(LAUNCHER, "h2classic_tick_*.bmp")):
         os.remove(f)
     os.makedirs(out_dir, exist_ok=True)
+    if args.replay and not args.keep_cache:   # the game's cache partition copies (rebuilt by the game): each run starts from none, the way a recording does
+        for f in glob.glob(os.path.join(LAUNCHER, "h2classic", "N", "cache0*.map")):
+            os.remove(f)
     env = dict(os.environ)
     env.update(BASE_ENV)
     env.update({"H2N_KEYS": args.keys, "H2N_STOPTICK": str(args.stop), "H2N_STOPFRAME": "40000", "H2N_SHOT_TICKS": str(args.shot_every),
@@ -111,7 +115,7 @@ def log_facts(path):
         return ["(no log)"]
     with open(path, errors="replace") as f:
         for line in f:
-            if any(k in line for k in ("autotest: starting", "stopping", "level is running", "fixed step:", "*** ", "no frame presented", "error")):
+            if any(k in line for k in ("autotest: starting", "stopping", "replay:", "recording:", "level is running", "fixed step:", "*** ", "no frame presented", "error")):
                 facts.append(line.strip()[:200])
     return facts
 
@@ -123,14 +127,39 @@ def main():
     ap.add_argument("--b-exe", default=None, help="B's exe (default: the same as A)")
     ap.add_argument("--a", nargs="*", default=[], help="A's settings, NAME=value")
     ap.add_argument("--b", nargs="*", default=[], help="B's settings, NAME=value")
-    ap.add_argument("--keys", default=ROUTE)
-    ap.add_argument("--stop", type=int, default=4250, help="the level tick to stop at")
-    ap.add_argument("--shot-every", type=int, default=150, help="a picture every this many level ticks")
+    ap.add_argument("--keys", default=None, help="scripted presses (default: the bridge route; with --replay only the menu's)")
+    ap.add_argument("--stop", type=int, default=None, help="the level tick to stop at (default 4250; with --replay the recording's end)")
+    ap.add_argument("--shot-every", type=int, default=None, help="a picture every this many level ticks (default 150; with --replay 1800, a minute)")
+    ap.add_argument("--keep-cache", action="store_true", help="with --replay: leave the cache partition's map copies (h2classic\\N\\cache0*.map) as they are; by default they are cleared before each run")
+    ap.add_argument("--replay", default=None, help="a recording (record.cmd; a name in launcher\\recordings or a path): both runs play it back")
     ap.add_argument("--threshold", type=float, default=3.0, help="percent of pixels that may differ before a frame counts as different (A against itself: up to ~2.5%%, the gun's sway and particles)")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--compare-only", action="store_true", help="compare runs already in the folder")
     ap.add_argument("--only-a", action="store_true", help="run A alone (to look at a route)")
     args = ap.parse_args()
+    replay_env = {}
+    if args.replay:
+        path = args.replay
+        if not os.path.exists(path):
+            path = os.path.join(LAUNCHER, "recordings", args.replay if args.replay.endswith(".rec") else args.replay + ".rec")
+        path = os.path.abspath(path)
+        with open(path, "rb") as f:
+            head = f.readline().decode("latin-1").split()
+        if head[:2] != ["H2REC", "1"]:
+            sys.exit("%s is not a recording" % path)
+        fields = dict(x.split("=", 1) for x in head[2:] if "=" in x)
+        replay_env = {"H2N_REPLAY": path, "H2N_AUTOSTART": fields.get("map", "03b_newmombasa"), "H2N_AUTODIFF": fields.get("diff", "0"),
+                      "H2N_AUTOSEED": fields.get("seed", "1"), "H2N_INTERP": fields.get("interp", "1"),          # (smoothing as it was recorded: it changes what the game does)
+                      "H2N_SECONDS": "0", "H2N_STOPFRAME": "0"}                    # (it stops itself at the recording's end)
+        minutes = os.path.getsize(path) / 39.0 / 60.0 / 60.0                      # (~39 bytes a frame, 60 frames a second)
+        args.timeout = max(args.timeout, int(minutes * 60 * 1.3) + 600)
+        print("replay: %s (%s, about %.1f minutes)" % (path, " ".join(head[2:]), minutes))
+    if args.keys is None:
+        args.keys = MENU_KEYS if args.replay else ROUTE
+    if args.stop is None:
+        args.stop = 0 if args.replay else 4250
+    if args.shot_every is None:
+        args.shot_every = 1800 if args.replay else 150
 
     out = os.path.join(LAUNCHER, "autotest", args.name)
     dirs = {"A": os.path.join(out, "A"), "B": os.path.join(out, "B")}
@@ -145,7 +174,7 @@ def main():
         try:
             if os.path.exists(out):
                 shutil.rmtree(out)
-            for which, exe, extra in (("A", args.exe, parse_env(args.a)), ("B", args.b_exe or args.exe, parse_env(args.b)))[:1 if args.only_a else 2]:
+            for which, exe, extra in (("A", args.exe, dict(replay_env, **parse_env(args.a))), ("B", args.b_exe or args.exe, dict(replay_env, **parse_env(args.b))))[:1 if args.only_a else 2]:
                 print("run %s: %s %s" % (which, exe, " ".join("%s=%s" % kv for kv in extra.items())))
                 took = run_once(exe, dirs[which], extra, args)
                 print("  %.0f s" % took)
@@ -194,7 +223,8 @@ def main():
         skip.add(f)
     say("")
     say("frame times (ms, by level tick; ticks with a screenshot left out):")
-    for label, lo, hi in (("walking", GAMEPLAY_FROM, args.stop + 1), ("standing", CUTSCENE_END, GAMEPLAY_FROM), ("cutscene", 0, CUTSCENE_END), ("all", 0, args.stop + 1)):
+    groups = (("all", 0, 10 ** 9),) if args.replay else (("walking", GAMEPLAY_FROM, args.stop + 1), ("standing", CUTSCENE_END, GAMEPLAY_FROM), ("cutscene", 0, CUTSCENE_END), ("all", 0, args.stop + 1))
+    for label, lo, hi in groups:
         line = "  %-9s" % label
         sums = {}
         for which in "AB":

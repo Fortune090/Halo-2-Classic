@@ -969,6 +969,7 @@ extern char g_fetch_d1680[] __asm__("?function_d1680@@YIPAUD3DTexture@@PAUs_bitm
  * resident; when the cache has no room, function_13d370 finds no block and nothing is waited for). Many new textures
  * in one frame add up, so the waiting has a budget: 6 ms a frame (the cache's own frame count, g_4e6488). Past it,
  * the rest of that frame's fetches still ask for their load, without waiting - drawn a moment later, but asked for. */
+int h2n_async_step(void);
 extern long g_texture_frame __asm__("?g_4e6488@@3JA");
 #define STREAMING_BUDGET_MS 6.0
 static int g_streaming = -1;
@@ -995,7 +996,7 @@ static D3DTexture *PC_FASTCALL pc_texture_fetch(void *bitmap, DWORD flags, float
 		if (g_streaming_spent >= STREAMING_BUDGET_MS && g_streaming_over <= 3) h2n_log("Texture Streaming: a frame's waiting reached its budget (%.1f ms); the rest were asked for without waiting\n", g_streaming_spent);
 		g_streaming_frame = g_texture_frame; g_streaming_spent = 0.0;
 	}
-	if (g_streaming_spent >= STREAMING_BUDGET_MS) return g_texture_fetch(bitmap, flags | 2, bias);
+	if (g_streaming_spent >= STREAMING_BUDGET_MS && !h2n_async_step()) return g_texture_fetch(bitmap, flags | 2, bias);   /* (record/replay: always wait - a time budget is not the same twice) */
 	bitmap_flags = (unsigned short *)((unsigned char *)bitmap + 0xe);
 	kept = *bitmap_flags & 0x80;
 	*bitmap_flags |= 0x80;

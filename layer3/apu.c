@@ -821,6 +821,50 @@ static void render(short *pcm, int frames)
 	}
 }
 
+/* ------------------------------------------------------------------ (record / replay) the sound on the game's clock
+ * The mix normally runs as fast as the audio device takes it, and what the game sees of its voices (one finished, a
+ * slot free) follows: so how far the sound had got on a given game tick depended on the real time, and two runs of one
+ * recording came apart. With H2N_FIXEDSTEP and a recording or replay (H2N_RECORD / H2N_REPLAY; H2N_SOUNDCLOCK=game or
+ * =device forces it), the mix is made by the vertical blanks instead - 1/60 s of it for each (timing.c,
+ * apu_game_vblank) - into a ring the output thread only plays from: at the recording's 60 frames a second that is real
+ * time; a replay faster than that is heard skipping, and the game sees the same sound either way. */
+static int g_gameclock;
+#define RING 48000                                   /* sample frames (1 s) */
+static short g_ring[RING * 6];
+static volatile LONG g_ring_w, g_ring_r;             /* sample frames written / read, ever */
+static double g_gameclock_acc;
+void __cdecl apu_game_vblank(double seconds)
+{
+	static short tmp[64 * FRAME * 6];
+	int frames, ch = g_output_channels, i;
+	if (!g_gameclock || !g_started) return;
+	g_gameclock_acc += 48000.0 * seconds;
+	frames = (int)(g_gameclock_acc / FRAME);
+	if (frames > 64) frames = 64;
+	g_gameclock_acc -= frames * FRAME;
+	if (frames <= 0) return;
+	render(tmp, frames);
+	for (i = 0; i < frames * FRAME; i++)
+	{
+		LONG w = g_ring_w;
+		memcpy(&g_ring[(w % RING) * ch], &tmp[i * ch], (size_t)ch * 2);
+		InterlockedExchange(&g_ring_w, w + 1);
+	}
+	if (g_ring_w - g_ring_r > RING - 4096) InterlockedExchange(&g_ring_r, g_ring_w - 4096);     /* (nobody playing it fast enough: the oldest go) */
+}
+static void ring_play(short *out, int samples)
+{
+	int ch = g_output_channels, i;
+	LONG r = g_ring_r, w = g_ring_w;
+	if (w - r > 48000 / 4) r = w - BLOCK_FRAMES * FRAME * 3;     /* (more than 1/4 s behind - a fast replay: catch up) */
+	for (i = 0; i < samples; i++)
+	{
+		if (r < w) { memcpy(&out[i * ch], &g_ring[(r % RING) * ch], (size_t)ch * 2); r++; }
+		else memset(&out[i * ch], 0, (size_t)ch * 2);
+	}
+	InterlockedExchange(&g_ring_r, r);
+}
+
 /* ------------------------------------------------------------------ output thread */
 typedef MMRESULT (WINAPI *wo_open_t)(LPHWAVEOUT, UINT, LPCWAVEFORMATEX, DWORD_PTR, DWORD_PTR, DWORD);
 typedef MMRESULT (WINAPI *wo_hdr_t)(HWAVEOUT, LPWAVEHDR, UINT);
@@ -883,6 +927,7 @@ static DWORD WINAPI audio_thread(LPVOID unused)
 		memset(hdr, 0, sizeof(hdr));
 		for (k = 0; k < NBUF; k++)
 		{
+			if (g_gameclock) ring_play(bufs[k], BLOCK_FRAMES * FRAME); else
 			render(bufs[k], BLOCK_FRAMES);
 			hdr[k].lpData = (LPSTR)bufs[k]; hdr[k].dwBufferLength = BLOCK_FRAMES * FRAME * g_output_channels * 2;
 			p_waveOutPrepareHeader(wo, &hdr[k], sizeof(WAVEHDR));
@@ -897,6 +942,7 @@ static DWORD WINAPI audio_thread(LPVOID unused)
 			for (k = 0; k < NBUF; k++)
 				if (hdr[k].dwFlags & WHDR_DONE)
 				{
+					if (g_gameclock) ring_play(bufs[k], BLOCK_FRAMES * FRAME); else
 					render(bufs[k], BLOCK_FRAMES);
 					hdr[k].dwFlags &= ~WHDR_DONE;
 					p_waveOutWrite(wo, &hdr[k], sizeof(WAVEHDR));
@@ -916,6 +962,7 @@ static DWORD WINAPI audio_thread(LPVOID unused)
 			t = (double)(now.QuadPart - start.QuadPart) / (double)g_freq.QuadPart;
 			if (t * 48000.0 - done * FRAME >= BLOCK_FRAMES * FRAME)
 			{
+				if (g_gameclock) ring_play(bufs[0], BLOCK_FRAMES * FRAME); else
 				render(bufs[0], BLOCK_FRAMES);
 				done += BLOCK_FRAMES;
 			}
@@ -938,6 +985,12 @@ int __cdecl apu_start(void)
 	g_no_gp = fx && !strcmp(fx, "0");
 	g_meters = getenv("H2N_SOUNDLOG") != NULL;
 	if (sur && atoi(sur)) g_output_channels = 6;
+	{
+		const char *clock = getenv("H2N_SOUNDCLOCK"), *fixed = getenv("H2N_FIXEDSTEP");
+		g_gameclock = clock && *clock ? !strcmp(clock, "game") || !strcmp(clock, "1")
+			: fixed && atoi(fixed) && ((getenv("H2N_RECORD") && *getenv("H2N_RECORD")) || (getenv("H2N_REPLAY") && *getenv("H2N_REPLAY")));
+		if (g_gameclock) h2n_log("sound: on the game's clock (1/60 s of mix for each vertical blank), for a recording or replay\n");
+	}
 	{
 		const char *vol = getenv("H2N_VOLUME");
 		if (vol && *vol) { g_volume = (float)atof(vol); if (g_volume < 0.0f) g_volume = 0.0f; if (g_volume > 4.0f) g_volume = 4.0f; }

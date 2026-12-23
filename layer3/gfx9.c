@@ -3918,7 +3918,7 @@ static void upload_streamed(texture_entry *e, const gx_texture *t)
 	EnterCriticalSection(&g_tj_lock);
 	g_tj_queue[g_tj_tail % TEX_JOBS] = slot; g_tj_tail++;
 	LeaveCriticalSection(&g_tj_lock);
-	ReleaseSemaphore(g_tj_sem, 1, NULL);
+	{ BOOL __stdcall layer_release(HANDLE, LONG, LONG *) __asm__("_ReleaseSemaphore@12"); layer_release(g_tj_sem, 1, NULL); }   /* (timing.c's stand-in: Windows' own for this one) */
 	InterlockedIncrement(&g_tj_queued);
 }
 
@@ -5715,6 +5715,7 @@ static void gx_visibility_end_inner(unsigned index)
 	g_visibility[index].query = g_query_open; g_visibility[index].state = 1;
 	g_query_open = NULL;
 }
+int h2n_async_step(void);
 static int gx_visibility_result_inner(unsigned index, unsigned *pixels);
 static int gx_visibility_result_now(unsigned index, unsigned *pixels)
 {
@@ -5732,6 +5733,14 @@ static int gx_visibility_result_inner(unsigned index, unsigned *pixels)
 	if (g_visibility[index].state == 1)
 	{
 		hr = g_visibility[index].query ? IDirect3DQuery9_GetData(g_visibility[index].query, &count, sizeof(count), D3DGETDATA_FLUSH) : E_FAIL;
+		if (hr == S_FALSE && h2n_async_step())               /* (record/replay: the answer waited for - when it comes may not change what the game does) */
+		{
+			static unsigned late;
+			LARGE_INTEGER f, now, until;
+			QueryPerformanceFrequency(&f); QueryPerformanceCounter(&until); until.QuadPart += f.QuadPart / 10;     /* (at most 100 ms) */
+			while (hr == S_FALSE && QueryPerformanceCounter(&now) && now.QuadPart < until.QuadPart) { YieldProcessor(); hr = IDirect3DQuery9_GetData(g_visibility[index].query, &count, sizeof(count), D3DGETDATA_FLUSH); }
+			if (hr == S_FALSE && late++ < 5) h2n_log("       visibility test: number %u still not answered after 100 ms of waiting (a replay may part here)\n", index);
+		}
 		if (hr == S_FALSE) return 0;                         /* the graphics card has not got that far */
 		if (FAILED(hr)) count = 0;
 		if (g_visibility[index].query) { query_put_back(g_visibility[index].query); g_visibility[index].query = NULL; }

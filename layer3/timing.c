@@ -323,6 +323,7 @@ static void h2n_watch(void)
 /* (autotest) H2N_FIXEDSTEP=1: the vertical blanks come from the frames, not the clock - h2n_present makes exactly the ones a
  * frame waits for, at once - so each frame is exactly as much game time (1/60 s with H2N_HZ=60 and H2N_UNLOCK), however
  * long it really took: two runs of one script see the same game on the same frame, and their pictures can be compared. */
+BOOL __stdcall h2n_SwitchToThread(void) __asm__("_SwitchToThread@0");
 static int g_fixed_step = -1;
 static int fixed_step(void) { if (g_fixed_step < 0) g_fixed_step = h2n_env_int("H2N_FIXEDSTEP", 0) ? 1 : 0; return g_fixed_step; }
 static void vblank_fire(void)
@@ -333,6 +334,169 @@ static void vblank_fire(void)
 	if (g_swaps_shown != g_swaps_asked) { g_swaps_shown = g_swaps_asked; data.flags = 1; }   /* D3DVBLANK_SWAPDONE */
 	data.swap = (DWORD)g_swaps_shown;
 	if (g_callback) g_callback(&data);
+	{ void __cdecl apu_game_vblank(double seconds); apu_game_vblank(1.0 / (h2n_refresh > 0 ? h2n_refresh : 60)); }   /* (record / replay: the sound on the game's clock, apu.c) */
+}
+/* (fixed step) a frame late by more than 250 ms gets a vertical blank from the clock only while the game's main thread is
+ * waiting for one (in main_time_wait_for_vblank's spin): a frame that is only busy (loading part of the level) gets none.
+ * Before, each 250 ms of a load added a vertical blank - 1/60 s of game time - so how long a load took on this PC changed
+ * the game from there on, and a recording (H2N_RECORD) played back out of step after the first load. After 3 seconds one
+ * is given whatever the thread does (it may be waiting some other way). */
+extern void __fastcall h2n_wait_vblank_fn(void) __asm__("?main_time_wait_for_vblank@@YIXXZ");
+extern int __fastcall h2n_wait_vblank_next(void) __asm__("?function_12b3c0@@YI_NXZ");     /* (the function after it) */
+static int main_busy_not_waiting(LONG late_ms)
+{
+	CONTEXT c;
+	BOOL ok;
+	static unsigned told;
+	if (!g_main_thread || late_ms > 3000) return 0;
+	memset(&c, 0, sizeof(c));
+	c.ContextFlags = CONTEXT_CONTROL;
+	if (SuspendThread(g_main_thread) == (DWORD)-1) return 0;
+	ok = GetThreadContext(g_main_thread, &c);
+	ResumeThread(g_main_thread);
+	if (!ok || (c.Eip >= (DWORD)(ULONG_PTR)h2n_wait_vblank_fn && c.Eip < (DWORD)(ULONG_PTR)h2n_wait_vblank_next)) return 0;
+	if (told++ < 8) h2n_log("       fixed step: no frame for %ld ms, but the game is busy (at %08lx), not waiting for a vertical blank: none given\n", late_ms, (unsigned long)c.Eip);
+	return 1;
+}
+
+/* ---- (record / replay) the game's own loader thread in step with the frames ----
+ * The game loads through a worker thread of its own (async.cpp: a work list, a semaphore that wakes the worker); the
+ * main thread asks for work and looks for it done later, or waits for it (function_120d50: SwitchToThread until done),
+ * or sits in a loading loop (draw, main_time_wait_for_vblank, look again) until it is. How far the worker got by the time
+ * the main thread looks depends on the disk, so two runs of one recording came apart at the first load in a level.
+ * With H2N_FIXEDSTEP and a recording or replay (H2N_RECORD / H2N_REPLAY; H2N_ASYNCSTEP=1/0 forces it on/off), the
+ * worker is woken only at fixed points - each frame's end, a wait of the main thread for its work, a vertical blank a
+ * loading loop waits for - and runs until its work list is empty before the game goes on. A loading loop is given
+ * exactly the vertical blanks its wait asks for, not one each 250 ms. 1.0 only (the addresses below). */
+#define ASYNC_THREAD    (*(HANDLE volatile *)0x4E0354u)              /* async_globals.thread */
+#define ASYNC_SEMAPHORE (*(HANDLE volatile *)0x4E0360u)              /* async_globals.work_semaphore */
+#define ASYNC_WORK_LIST (*(void *volatile *)0x4E28ECu)               /* async_globals.work_list (after 150 nodes of 0x40 bytes) */
+#define GAME_VBLANKS    (*(volatile __int64 *)0x485AB0u)             /* main_time's VBLANK_COUNT */
+#define GAME_LAST_FRAME (*(volatile __int64 *)0x4E6398u)             /* main_time's LAST_FRAME_VBLANK_COUNT */
+static int g_async_step = -1;
+static volatile LONG g_async_pending, g_async_flushes, g_async_timeouts;
+static DWORD g_async_worker_tid, g_main_tid;
+static BOOL (WINAPI *g_real_release)(HANDLE, LONG, LONG *);
+static BOOL (WINAPI *g_real_switch)(void);
+extern int h2n_v15;
+/* (record/replay) the controllers' clock. function_124950 (the game's controller update, once a frame) times each held
+   button with GetTickCount - the milliseconds a button has been down (its "held" counts, which the game reads to tell a
+   tap from a hold) - so a replay saw a press held longer or shorter by the computer's speed. Its call is pointed here:
+   the milliseconds of the vertical blanks the game has had, the same each time. */
+extern char g_controller_update[] __asm__("?function_124950@@YIXXZ");
+extern char g_get_tick_count_thunk[] __asm__("_GetTickCount@0");
+static __int64 g_tc_vblanks = -1;
+static DWORD g_tc_now = 0x10000000;
+static DWORD __stdcall game_tick_count(void)            /* (whole milliseconds a blank since the last call: the same steps however many blanks came before) */
+{
+	int hz = h2n_refresh > 0 ? h2n_refresh : 60;
+	__int64 v = GAME_VBLANKS;
+	if (g_tc_vblanks >= 0 && v > g_tc_vblanks) g_tc_now += (DWORD)((v - g_tc_vblanks) * (1000 / hz));
+	g_tc_vblanks = v;
+	return g_tc_now;
+}
+static void controller_clock_install(void)
+{
+	unsigned i;
+	for (i = 0; i < 0x30; i++)
+	{
+		unsigned char *call = (unsigned char *)g_controller_update + i;
+		DWORD was;
+		if (call[0] != 0xe8 || call + 5 + *(long *)(call + 1) != (unsigned char *)g_get_tick_count_thunk) continue;
+		if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &was)) break;
+		*(long *)(call + 1) = (long)((unsigned char *)game_tick_count - (call + 5));
+		VirtualProtect(call + 1, 4, was, &was);
+		FlushInstructionCache(GetCurrentProcess(), call, 5);
+		g_tc_vblanks = GAME_VBLANKS;
+		*(volatile DWORD *)0x4E61BCu = g_tc_now;    /* (its last update's time, on the same clock) */
+		h2n_log("       fixed step: the controllers' held times count by the vertical blanks\n");
+		return;
+	}
+	h2n_log("       fixed step: the controllers' clock call was not found; held times stay on the computer's clock\n");
+}
+/* (record/replay) the game's second seed (g_4e7408 +4: seeded from the time, drawn by the camera's shake, the draw's filters,
+   the wind) set again at each frame's end from the game's own seed, its tick and the frame in that tick: what draws from
+   it in the next frame draws the same numbers in a replay */
+static void local_seed_reset(void)
+{
+	static DWORD last_tick = 0xffffffffu, frame;
+	DWORD g = *(volatile DWORD *)0x4E7408u, t = *(volatile DWORD *)0x510C54u, tick, h;
+	if (g < 0x10000u || t < 0x10000u) return;
+	tick = *(volatile DWORD *)(t + 8);
+	if (tick != last_tick) { last_tick = tick; frame = 0; }
+	h = (*(volatile DWORD *)g ^ 0x9E3779B9u) * 0x85EBCA6Bu;
+	h = (h ^ tick) * 0xC2B2AE35u;
+	h = (h ^ (frame++ << 20)) * 0x27D4EB2Fu;
+	*(volatile DWORD *)(g + 4) = h ^ (h >> 15);
+}
+static int async_step(void)
+{
+	if (g_async_step < 0)
+	{
+		const char *force = getenv("H2N_ASYNCSTEP");
+		HMODULE k = GetModuleHandleA("kernel32.dll");
+		g_real_release = (void *)GetProcAddress(k, "ReleaseSemaphore");
+		g_real_switch = (void *)GetProcAddress(k, "SwitchToThread");
+		g_async_step = force && *force ? atoi(force) != 0 : fixed_step() && (getenv("H2N_RECORD") || getenv("H2N_REPLAY"));
+		if (h2n_v15 || !g_real_release || !g_real_switch) g_async_step = 0;
+		if (g_async_step) h2n_log("       fixed step: the game's loader thread works only at fixed points (each frame's end, the game's waits for it)\n");
+		if (g_async_step) controller_clock_install();
+	}
+	return g_async_step;
+}
+int h2n_async_step(void) { return async_step(); }
+static void async_flush(void)
+{
+	LONG n = InterlockedExchange(&g_async_pending, 0);
+	DWORD start = GetTickCount();
+	HANDLE semaphore = ASYNC_SEMAPHORE;
+	if (n && semaphore) g_real_release(semaphore, n, NULL);
+	if (!ASYNC_WORK_LIST) return;
+	InterlockedIncrement(&g_async_flushes);
+	while (ASYNC_WORK_LIST)
+	{
+		if (GetTickCount() - start > 3000)
+		{
+			if (InterlockedIncrement(&g_async_timeouts) <= 5) h2n_log("       fixed step: the game's loader still had work after 3 s; going on (the run may not repeat exactly)\n");
+			return;
+		}
+		g_real_switch();
+	}
+}
+BOOL __stdcall h2n_ReleaseSemaphore(HANDLE h, LONG count, LONG *previous) __asm__("_ReleaseSemaphore@12");
+BOOL __stdcall h2n_ReleaseSemaphore(HANDLE h, LONG count, LONG *previous)
+{
+	if (async_step() && h && h == ASYNC_SEMAPHORE)
+	{
+		if (!g_async_worker_tid && ASYNC_THREAD) g_async_worker_tid = GetThreadId(ASYNC_THREAD);
+		if (GetCurrentThreadId() != g_async_worker_tid)                        /* (the worker putting work back: at once) */
+		{
+			if (previous) *previous = 0;
+			InterlockedExchangeAdd(&g_async_pending, count);
+			return TRUE;
+		}
+	}
+	if (!g_real_release) g_real_release = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "ReleaseSemaphore");
+	return g_real_release(h, count, previous);
+}
+BOOL __stdcall h2n_SwitchToThread(void) __asm__("_SwitchToThread@0");
+BOOL __stdcall h2n_SwitchToThread(void)
+{
+	if (g_async_step < 0) async_step();
+	if (g_async_step && g_async_pending && GetCurrentThreadId() == g_main_tid) async_flush();   /* (the main thread waits for its work: function_120d50) */
+	return g_real_switch();
+}
+static int main_in_vblank_wait(void)
+{
+	CONTEXT c;
+	BOOL ok;
+	if (!g_main_thread) return 0;
+	memset(&c, 0, sizeof(c));
+	c.ContextFlags = CONTEXT_CONTROL;
+	if (SuspendThread(g_main_thread) == (DWORD)-1) return 0;
+	ok = GetThreadContext(g_main_thread, &c);
+	ResumeThread(g_main_thread);
+	return ok && c.Eip >= (DWORD)(ULONG_PTR)h2n_wait_vblank_fn && c.Eip < (DWORD)(ULONG_PTR)h2n_wait_vblank_next;
 }
 static DWORD WINAPI vblank_thread(void *unused)
 {
@@ -350,7 +514,7 @@ static DWORD WINAPI vblank_thread(void *unused)
 		{
 			QueryPerformanceCounter(&now);
 			if (now.QuadPart >= next) break;
-			if ((next - now.QuadPart) * 1000 / g_frequency.QuadPart > 2) Sleep(1); else SwitchToThread();
+			if ((next - now.QuadPart) * 1000 / g_frequency.QuadPart > 2) Sleep(1); else h2n_SwitchToThread();
 		}
 		next += period;
 		if (now.QuadPart - next > period * 4) next = now.QuadPart + period;      /* fell far behind (a debugger, a stall): start over */
@@ -358,7 +522,20 @@ static DWORD WINAPI vblank_thread(void *unused)
 		{
 			static DWORD ticks, fired;
 			data.vblank = ++ticks;                          /* (only paces the watchdog below) */
-			if (g_last_frame_ms && (LONG)GetTickCount() - g_last_frame_ms > 250 && (ticks % 15) == 0)
+			if (async_step())
+			{
+				/* (record / replay) a loading loop waiting for a vertical blank: its loader's work done, then exactly the blanks it waits for */
+				LONG late = (LONG)GetTickCount() - g_last_frame_ms;
+				if (g_last_frame_ms && late > 30 && (GAME_VBLANKS < GAME_LAST_FRAME - 1 || late > 5000) && (main_in_vblank_wait() || late > 5000))
+				{
+					async_flush();
+					if (fired++ < 8 || (fired % 500) == 0) h2n_log("       fixed step: a loading wait; vertical blank %lu given (%lu so far)%s\n", (unsigned long)g_vblanks + 1, (unsigned long)fired, late > 5000 ? " - after 5 s without a frame" : "");
+					vblank_fire();
+					SetEvent(g_tick);
+				}
+				goto watchdog;
+			}
+			if (g_last_frame_ms && (LONG)GetTickCount() - g_last_frame_ms > 250 && (ticks % 15) == 0 && !main_busy_not_waiting((LONG)GetTickCount() - g_last_frame_ms))
 			{
 				/* a frame that waits for a vertical blank without presenting one would wait for ever: give it one */
 				if (fired++ < 8 || (fired % 100) == 0) h2n_log("       fixed step: no frame for %ld ms; vertical blank %lu given by the clock (%lu so far)\n", (LONG)GetTickCount() - g_last_frame_ms, (unsigned long)g_vblanks + 1, (unsigned long)fired);
@@ -663,6 +840,7 @@ unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsign
 	{
 		static int told;
 		if (!told++) h2n_log("       fixed step (H2N_FIXEDSTEP): every frame is %u vertical blank(s) of game time, whatever it took\n", waits ? waits : 1);
+		if (async_step()) { if (!g_main_tid) g_main_tid = GetCurrentThreadId(); async_flush(); local_seed_reset(); }   /* (record / replay) the frame's end: the loader's work done */
 		for (unsigned i = 0; i < (waits ? waits : 1u); i++) vblank_fire();
 	}
 	else
@@ -702,6 +880,10 @@ unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsign
 			static int stop_tick = -1;  /* (autotest) H2N_STOPTICK=n: stop at the autostarted level's tick n */
 			if (stop_tick < 0) stop_tick = h2n_env_int("H2N_STOPTICK", 0);
 			if (stop_tick > 0 && h2n_autotest_tick() >= stop_tick) { at_frame = 1; if (!stop_frame) stop_frame = (int)g_frames; }
+		}
+		{
+			int __cdecl h2n_record_frame(void);     /* (autotest) a replay played to its end (H2N_REPLAY, input.c) */
+			if (h2n_record_frame()) { at_frame = 1; if (!stop_frame) stop_frame = (int)g_frames; }
 		}
 		if (limit || at_frame || (g_run_seconds && !stop_frame && now >= QUIET_AFTER && quiet >= QUIET_FOR))
 		{

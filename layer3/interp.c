@@ -31,6 +31,7 @@ extern int h2n_v15;                     /* main.c: 0 = game version 1.0 (the dis
 #define H2N_VA2(v10, v15) { (v10), (v15) }   /* in a table: both, picked with [h2n_v15] */
 #endif
 #include <string.h>
+#include <stdio.h>
 #include "h2n.h"
 
 int h2n_unlock_wanted(void);
@@ -614,24 +615,44 @@ static void fx_blend(const float *p, const float *c, float a, float *o)   /* as 
 	}
 }
 typedef void (__attribute__((stdcall)) *view_effects_fn)(long user, void *matrix);
+/* (record/replay) the view's shake draws from the game's second seed, the one seeded from the time and drawn by the draw's
+   own filters and the wind too: a replay's camera shook another way, and the aim assist, which scores its targets from the
+   camera's place, then turned the player another way. In a recording or a replay each call has a seed of its own, made of
+   the game's seed, the tick and the call, and the second seed is put back after it. */
+int h2n_async_step(void);
+static void fx_call(view_effects_fn fn, long user, void *matrix)
+{
+	static DWORD last_tick = 0xffffffffu, calls;
+	DWORD g = U32(0x4E7408u), time = U32(GAME_TIME), tick, kept, h;
+	if (h2n_v15 || !h2n_async_step() || !pointer(g) || !pointer(time)) { fn(user, matrix); return; }
+	tick = U32(time + 8);
+	if (tick != last_tick) { last_tick = tick; calls = 0; }
+	h = (U32(g) ^ 0x9E3779B9u) * 0x85EBCA6Bu;
+	h = (h ^ tick) * 0xC2B2AE35u;
+	h = (h ^ ((DWORD)user << 16) ^ calls++) * 0x27D4EB2Fu;
+	kept = U32(g + 4);
+	U32(g + 4) = h ^ (h >> 15);
+	fn(user, matrix);
+	U32(g + 4) = kept;
+}
 void __cdecl h2n_view_effects(long user, void *matrix, void *game)
 {
 	view_effects_fn fn = (view_effects_fn)game;
 	DWORD time = U32(GAME_TIME), tick;
 	float e[13], v[13], r[13], id[13];
 	int k;
-	if (user < 0 || user > 3) { fn(user, matrix); return; }
+	if (user < 0 || user > 3) { fx_call(fn, user, matrix); return; }
 	/* (the mod's v2.0.31) a cutscene's camera is kept here, before its effects: the observer's record (0x358 a user, the
 	 * camera at +0xb8 - the record the view is built from) holds the frame's camera as the scripted camera made it */
 	if (h2n_unlock_wanted() && interp_wanted()) cine_sample((int)user, H2N_VA(0x4E9C8Cu, 0x4f655cu) + (DWORD)user * 0x358u);
-	if (!g_frame_blended || !ip_on() || !pointer(time)) { g_fx_have[user] = 0; fn(user, matrix); return; }   /* not between ticks: the game's own */
+	if (!g_frame_blended || !ip_on() || !pointer(time)) { g_fx_have[user] = 0; fx_call(fn, user, matrix); return; }   /* not between ticks: the game's own */
 	tick = U32(time + 8);
 	if (!g_fx_have[user] || tick != g_fx_tick[user])                         /* the first frame after a tick: this tick's effects, once */
 	{
 		int prev = g_fx_have[user] && tick == g_fx_tick[user] + 1;
 		if (prev) memcpy(g_fx_e[user][0], g_fx_e[user][1], sizeof(g_fx_e[user][0]));
 		for (k = 0; k < 13; k++) id[k] = k == 0 || k == 1 || k == 5 || k == 9 ? 1.0f : 0.0f;   /* an identity */
-		fn(user, id);
+		fx_call(fn, user, id);
 		g_fx_calls++;
 		memcpy(g_fx_e[user][1], id, sizeof(id));
 		g_fx_tick[user] = tick; g_fx_have[user] = prev ? 2 : 1;
@@ -1727,6 +1748,7 @@ void __cdecl h2n_draw_distance(void *view)
  * at 240 - shorter than an ordinary click. With H2N_UNLOCK the count is written each frame from the clock instead,
  * before the player control runs: thirtieths of a second since the press, so a hold is half a second at every rate. */
 #define PLAYER_CONTROL H2N_VA(0x4ED284u, 0x4f9b54u)     /* -> the player control: each local player's record at +0x14 + 0x94 x index */
+int h2n_async_step(void);
 static double g_zh_t0[4];
 void __cdecl h2n_zoom_hold(void)
 {
@@ -1736,7 +1758,7 @@ void __cdecl h2n_zoom_hold(void)
 	if (!h2n_unlock_wanted() || h2n_pace_clamp) { g_zh_t0[0] = g_zh_t0[1] = g_zh_t0[2] = g_zh_t0[3] = 0.0; return; }
 	pc = U32(PLAYER_CONTROL);
 	if (!pointer(pc) || !pointer(pc + 0x14 + 4 * 0x94)) return;
-	now = h2n_seconds();
+	now = h2n_async_step() ? (double)h2n_frames() / 60.0 : h2n_seconds();   /* (record/replay: by the frames, the same each time) */
 	for (i = 0; i < 4; i++)
 	{
 		DWORD rec = pc + 0x14 + i * 0x94, n;
@@ -2118,6 +2140,7 @@ void __cdecl h2n_unlock_changed(void)
 #define GAME_GLOBALS       H2N_VA(0x4E034Cu, 0x4ecc1cu)    /* -> the game globals; +0x134 -> the block whose +0x7c scales a unit's stun */
 #define INPUT_SAMPLES      H2N_VA(0x51EA18u, 0x52d4a8u)    /* the controllers' preferences (0x1c bytes each: the look speeds first) and, at +0x70, their sampled input (0x50 bytes each: the look stick at +0x40, +0x44, the game's look inversion already in it) */
 void __cdecl h2n_mouse_take(long *dx, long *dy);           /* input.c */
+void __cdecl h2n_rec_trace_look(float dt, const float *out, const unsigned *sample, const float *extra);   /* input.c: the replay trace */
 int __cdecl h2n_mouse_player(void);
 float __cdecl h2n_mouse_sensitivity(void);
 float __cdecl h2n_mouse_zoom(void);
@@ -2139,6 +2162,8 @@ void __cdecl h2n_look_end(float *out, float dt)
 	(void)dt;
 	h2n_mouse_no_assist = 0;
 	if (g_look.controller != 0 || !out) return;
+	{ float x[8]; DWORD gtp = U32(GAME_TIME); x[0] = F32(0x4E9C8Cu); x[1] = F32(0x4E9C90u); x[2] = F32(0x4E9C94u); x[3] = F32(0x4E9C8Cu + 0x20); x[4] = F32(0x4E9C8Cu + 0x24); x[5] = F32(0x4E9C8Cu + 0x28); x[6] = pointer(gtp) ? F32(gtp + 0x10) : -1.0f; x[7] = g_alpha;
+	  h2n_rec_trace_look(dt, out, (const unsigned *)(INPUT_SAMPLES + 0x70), x); }
 	h2n_mouse_take(&dx, &dy);                                /* (taken every time: what moved while the game did not look is not kept) */
 	g_look.calls++;
 	g_look.stamp = h2n_seconds(); g_look.frame = h2n_frames();
@@ -2261,4 +2286,44 @@ void __cdecl h2n_test_face_sun(void)
 		if (U8(fd + 0x28) & 1) { F32(rec + 0x10) = heading; F32(rec + 0x14) = elevation > 1.4f ? 1.4f : elevation; return; }
 	}
 	h2n_log("       test: \"sun\": none of the sky's %ld lights is a sun\n", count);
+}
+
+/* (autotest, input.c's recorder) port 1's player's position and facing: compared between a recording and its replay */
+int __cdecl h2n_player_check(float *v)
+{
+	DWORD parent, unit = local_unit(0, &parent), obj, pc;
+	if (unit == 0xffffffffu || !(obj = object_of(unit))) return 0;
+	pc = U32(PLAYER_CONTROL);
+	if (!pointer(pc)) return 0;
+	v[0] = F32(obj + 0x64); v[1] = F32(obj + 0x68); v[2] = F32(obj + 0x6C);
+	v[3] = F32(pc + 0x14 + 0x10); v[4] = F32(pc + 0x14 + 0x14);
+	return 1;
+}
+
+/* (replay trace, H2N_REPLAY_TRACE) the game's state in a few numbers: the random seed, the live objects and a hash of
+   their places - two replays that part show it here first. dump: one line per object. */
+#define GAME_GLOBALS_RANDOM H2N_VA(0x4E7408u, 0u)    /* -> +0 the game's random seed (game_random_seed_stir) */
+int __cdecl h2n_state_hash(unsigned *out, FILE *dump)
+{
+	DWORD pool = U32(OBJECTS), data, count, size, i, g;
+	unsigned h = 2166136261u, live = 0;
+	out[0] = out[1] = out[2] = out[3] = out[4] = 0;
+	if ((g = GAME_GLOBALS_RANDOM) && pointer(U32(g))) out[0] = U32(U32(g));
+	if (!pointer(pool)) return 0;
+	data = U32(pool + 0x44); count = U32(pool + 0x20); size = U32(pool + 0x24);
+	if (!pointer(data) || count > 8192 || size < 12) return 0;
+	for (i = 0; i < count; i++)
+	{
+		DWORD e = data + i * size, salt = U16(e), obj, k;
+		if (!salt || !pointer(obj = U32(e + 8))) continue;
+		live++;
+		{
+			DWORD w[5] = { i, salt, U32(obj + 0x64), U32(obj + 0x68), U32(obj + 0x6C) };
+			for (k = 0; k < 5; k++) { h ^= w[k]; h *= 16777619u; }
+			if (dump) fprintf(dump, "  obj %4lu salt %04lx tag %08lx at %08lx %08lx %08lx (%.4f %.4f %.4f)\n", i, salt, U32(obj), w[2], w[3], w[4], F32(obj + 0x64), F32(obj + 0x68), F32(obj + 0x6C));
+		}
+	}
+	out[1] = live; out[2] = h;
+	{ DWORD pc = U32(PLAYER_CONTROL); out[3] = pointer(pc) ? U32(pc + 0x14 + 0x10) : 0; out[4] = pointer(pc) ? U32(pc + 0x14 + 0x14) : 0; }
+	return 1;
 }
