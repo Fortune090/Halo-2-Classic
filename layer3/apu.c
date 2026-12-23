@@ -777,6 +777,7 @@ static short clip16(float s)
 /* 'frames' 32-sample frames into 16-bit interleaved output. The GP works on frame n on its own thread while the VP
    makes frame n + 1 here; the speakers of frame n go out after both, and the effect returns of frame n + 2 read the GP
    output of frame n (one frame later than the console's, 0.7 ms). */
+void h2n_report_thread(HANDLE thread, const char *why);   /* main.c */
 static void render(short *pcm, int frames)
 {
 	int f, i;
@@ -789,7 +790,12 @@ static void render(short *pcm, int frames)
 		frame_vp();
 		LeaveCriticalSection(&g_lock);
 		QueryPerformanceCounter(&t1);
-		WaitForSingleObject(g_gp_done, INFINITE);
+		{
+			/* (the effects thread not done in 2 s: where it is, a few times - a stall the game's clocked mixing waits on) */
+			static int said;
+			while (WaitForSingleObject(g_gp_done, 2000) == WAIT_TIMEOUT)
+				if (said < 6) { said++; h2n_report_thread(g_gp_thread, "sound: the effects thread has not finished a frame in 2 s; it is here"); }
+		}
 		QueryPerformanceCounter(&t2);
 		g_vp_seconds += (double)(t1.QuadPart - t0.QuadPart) / (double)g_freq.QuadPart;
 		g_gp_seconds += (double)(t2.QuadPart - t0.QuadPart) / (double)g_freq.QuadPart;
@@ -833,7 +839,18 @@ static int g_gameclock;
 static short g_ring[RING * 6];
 static volatile LONG g_ring_w, g_ring_r;             /* sample frames written / read, ever */
 static double g_gameclock_acc;
+static void game_vblank_locked(double seconds);
 void __cdecl apu_game_vblank(double seconds)
+{
+	/* (one at a time: vblank_fire calls this from the main thread's present and from the timer thread's watchdog blanks;
+	   two renders at once lost the effects thread's start signal - it and the main thread then each waited for the other
+	   until the next watchdog blank, 5 s later, every frame) */
+	static SRWLOCK lock = SRWLOCK_INIT;
+	AcquireSRWLockExclusive(&lock);
+	game_vblank_locked(seconds);
+	ReleaseSRWLockExclusive(&lock);
+}
+static void game_vblank_locked(double seconds)
 {
 	static short tmp[64 * FRAME * 6];
 	int frames, ch = g_output_channels, i;

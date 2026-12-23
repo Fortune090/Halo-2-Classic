@@ -24,6 +24,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autotest_img as img  # noqa: E402
+import recenv  # noqa: E402
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 LAUNCHER = os.path.join(ROOT, "launcher")
@@ -62,6 +63,8 @@ def run_once(exe, out_dir, extra, args):
     if args.replay and not args.keep_cache:   # the game's cache partition copies (rebuilt by the game): each run starts from none, the way a recording does
         for f in glob.glob(os.path.join(LAUNCHER, "h2classic", "N", "cache0*.map")):
             os.remove(f)
+    if args.replay:                            # the profile and saved games as they were when it was recorded (recenv.py)
+        print("  " + recenv.restore_for(args.replay))
     env = dict(os.environ)
     env.update(BASE_ENV)
     env.update({"H2N_KEYS": args.keys, "H2N_STOPTICK": str(args.stop), "H2N_STOPFRAME": "40000", "H2N_SHOT_TICKS": str(args.shot_every),
@@ -73,6 +76,10 @@ def run_once(exe, out_dir, extra, args):
         p.wait(timeout=args.timeout)
     except subprocess.TimeoutExpired:
         p.kill()
+        try:
+            p.wait(timeout=60)      # (gone before the next run clears the cache partition: it holds those files open)
+        except subprocess.TimeoutExpired:
+            pass
         print("  timed out; stopped it")
     for f in glob.glob(os.path.join(LAUNCHER, "h2classic_tick_*.bmp")):
         shutil.move(f, os.path.join(out_dir, os.path.basename(f)))
@@ -171,6 +178,9 @@ def main():
         backup = os.path.join(LAUNCHER, "autotest", "settings.ini.bak")
         os.makedirs(os.path.dirname(backup), exist_ok=True)
         shutil.copy(settings, backup)
+        kept = recenv.UserFilesKept() if args.replay else None
+        if kept:
+            kept.__enter__()
         try:
             if os.path.exists(out):
                 shutil.rmtree(out)
@@ -180,6 +190,8 @@ def main():
                 print("  %.0f s" % took)
         finally:
             shutil.copy(backup, settings)
+            if kept:
+                kept.__exit__(None, None, None)
         if args.only_a:
             return
 

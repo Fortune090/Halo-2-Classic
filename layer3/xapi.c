@@ -199,13 +199,18 @@ void h2n_files_report(void)
 	if (used) h2n_log("%s", lines);
 }
 void h2n_ww_open(void *p, unsigned bytes, OVERLAPPED *in_flight);
+volatile LONG h2n_last_read_ms;        /* (when the game last read a file: the fixed step's watchdog tells a load from a hang by it) */
 BOOL __stdcall h2n_ReadFile(HANDLE h, void *buffer, DWORD size, DWORD *got, OVERLAPPED *where) __asm__("_ReadFile@20");
 BOOL __stdcall h2n_ReadFile(HANDLE h, void *buffer, DWORD size, DWORD *got, OVERLAPPED *where)
 {
 	static BOOL (WINAPI *read)(HANDLE, void *, DWORD, DWORD *, OVERLAPPED *);
+	static int slow = -1;
 	BOOL ok;
 	DWORD error;
 	if (!read) read = (void *)real("ReadFile");
+	if (slow < 0) { const char *v = getenv("H2N_SLOWREAD"); slow = v && *v ? atoi(v) : 0; }   /* (a test: each read this many ms late, a slow or cold disk) */
+	if (slow > 0) Sleep((DWORD)slow);
+	InterlockedExchange(&h2n_last_read_ms, (LONG)GetTickCount());
 	{
 		/* a file inside a disc image: the handle is on the image, and the game must stay inside the file's own bytes */
 		ULONGLONG base; DWORD file_size;

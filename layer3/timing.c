@@ -386,39 +386,236 @@ extern int h2n_v15;
 extern char g_controller_update[] __asm__("?function_124950@@YIXXZ");
 extern char g_get_tick_count_thunk[] __asm__("_GetTickCount@0");
 static __int64 g_tc_vblanks = -1;
-static DWORD g_tc_now = 0x10000000;
-static DWORD __stdcall game_tick_count(void)            /* (whole milliseconds a blank since the last call: the same steps however many blanks came before) */
+static DWORD g_tc_now = 0x10000000, g_tc_start = 0x10000000;
+static volatile DWORD g_tc_extra;                       /* (milliseconds given to waits: see game_tick_count) */
+static DWORD g_tc_spin, g_clock_tid;
+#define CLOCK_SPIN 4000                                 /* (calls in one vertical blank before the clock moves by itself) */
+static void clock_note_other_thread(void *from);
+static DWORD clock_read(void *from, int waits);
+static DWORD __stdcall game_tick_count(void) { return clock_read(__builtin_return_address(0), 1); }
+static DWORD __stdcall pump_tick_count(void) { return clock_read(__builtin_return_address(0), 0); }   /* (the sound's pump, run again and again while a load is waited for - as often as the disk's speed makes: never a wait on the clock) */
+static DWORD clock_read(void *from, int waits)          /* (whole milliseconds a blank since the last call: the same steps however many blanks came before) */
 {
 	int hz = h2n_refresh > 0 ? h2n_refresh : 60;
-	__int64 v = GAME_VBLANKS;
-	if (g_tc_vblanks >= 0 && v > g_tc_vblanks) g_tc_now += (DWORD)((v - g_tc_vblanks) * (1000 / hz));
+	__int64 v;
+	if (g_clock_tid && GetCurrentThreadId() != g_clock_tid)
+	{	/* (another thread: the main thread's clock as it stands, never moved from here - what it reads depends on its timing) */
+		clock_note_other_thread(from);
+		return g_tc_now + g_tc_extra;
+	}
+	v = GAME_VBLANKS;
+	{
+	static void *last_from;
+	if (!waits) from = NULL;
+	if (from != last_from) { last_from = from; g_tc_spin = 0; }   /* (a wait on the clock reads it from one place, again and again: the main loop run many times in a blank while a map loads - as many as the disk's speed makes - reads it from many, and is no wait) */
+	if (g_tc_vblanks >= 0 && v > g_tc_vblanks) { g_tc_now += (DWORD)((v - g_tc_vblanks) * (1000 / hz)); g_tc_spin = 0; }
+	else if (waits && ++g_tc_spin > CLOCK_SPIN)
+	{	/* (a loop that waits on the clock within one blank: a millisecond a call, so it ends, after the same calls each time) */
+		static void *said[16]; static int n_said;
+		int k;
+		g_tc_extra++;
+		for (k = 0; k < n_said && said[k] != from; k++) {}
+		if (k == n_said && n_said < 16) { said[n_said++] = from; h2n_log("       fixed step: a loop waits on the game's clock within one blank, at %08lx (vblank %lu): it moves a millisecond a call\n", (unsigned long)(ULONG_PTR)from, (unsigned long)v); }
+	}
+	}
 	g_tc_vblanks = v;
-	return g_tc_now;
+	return g_tc_now + g_tc_extra;
 }
-static void controller_clock_install(void)
+/* (record/replay) the sound system's clock too: sound_system_update_time (once a frame) moves the sound's time - what the
+   fades, a looping sound's end and so the freeing of its slot run on - by GetTickCount, so a fast replay heard a sound
+   end a tick sooner than the recording had, and the cosmetic random stream that the next sounds and particles draw from
+   came apart. Its calls (and those of the functions that set the clock's base: the sound's start, unpause) are pointed
+   at the same vertical-blank clock as the controllers'. */
+extern char g_sound_update_time[] __asm__("?sound_system_update_time@@YIXXZ");
+extern char g_sound_start[] __asm__("?function_125690@@YIXXZ");
+extern char g_sound_set_pause[] __asm__("?function_125a90@@YIXJ@Z");
+extern char g_sound_unpause[] __asm__("?function_125b40@@YIXXZ");
+extern char g_sound_reset[] __asm__("?function_1264c0@@YGXK@Z");          /* (a map or zone load's reset: base = the clock, time = 0) */
+extern char g_sound_pump[] __asm__("?function_125d60@@YIXXZ");            /* (the sound's work while the game waits) */
+extern char g_sound_stop[] __asm__("?function_1257b0@@YIXXZ");            /* (the sound stopped: 300 ms of the clock waited for the fades) */
+extern char g_player_zone_timer[] __asm__("?function_14f0f0@@YIXJ@Z");    /* (a player's starting place's cluster asked for every 250 ms) */
+static DWORD g_tc_wait;
+static DWORD __stdcall wait_tick_count(void)           /* (a wait on the clock: a millisecond a call, so it ends the same each time) */
+{
+	return game_tick_count() + ++g_tc_wait;
+}
+static int tick_calls_to(char *code, unsigned size, void *to);
+static int tick_calls_install(char *code, unsigned size) { return tick_calls_to(code, size, (void *)game_tick_count); }
+static int tick_calls_to(char *code, unsigned size, void *to)   /* the GetTickCount calls in [code, code + size): how many were pointed */
 {
 	unsigned i;
-	for (i = 0; i < 0x30; i++)
+	int n = 0;
+	for (i = 0; i + 5 <= size; i++)
 	{
-		unsigned char *call = (unsigned char *)g_controller_update + i;
+		unsigned char *call = (unsigned char *)code + i;
 		DWORD was;
 		if (call[0] != 0xe8 || call + 5 + *(long *)(call + 1) != (unsigned char *)g_get_tick_count_thunk) continue;
 		if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &was)) break;
-		*(long *)(call + 1) = (long)((unsigned char *)game_tick_count - (call + 5));
+		*(long *)(call + 1) = (long)((unsigned char *)to - (call + 5));
 		VirtualProtect(call + 1, 4, was, &was);
 		FlushInstructionCache(GetCurrentProcess(), call, 5);
-		g_tc_vblanks = GAME_VBLANKS;
+		n++; i += 4;
+	}
+	return n;
+}
+/* (record / replay) every clock the game's own code reads, on the game's time. The calls above were the ones found
+   to matter one at a time; the rest of the game (the caches' least-recently-used times, the streaming budgets, the
+   loading screen, the menus' timers, the network's, the stats' and the cache partition's file times, time() for seeds)
+   read the computer's clocks too, and any of them can make a replay part from its recording. So every call in the
+   game's code (0x596000 up to the layer's own: main.o's first function) to GetTickCount, _time32,
+   GetSystemTimeAsFileTime or GetLocalTime is pointed at the vertical-blank clock: the wall clock is a fixed day
+   (2026-01-01 00:00 UTC) plus the game's milliseconds. H2N_REPLAYCLOCK=0: only the calls above.
+   (Not here: the XBE's own code's KeTickCount - the sound library's - and the performance counter, read once to
+   measure the processor's speed.) */
+extern char g_layer_code_start[] __asm__("_h2n_scrub_stack");
+extern char g_time32_thunk[] __asm__("__time32");
+extern char g_time32_imp[] __asm__("__imp___time32");
+extern char g_filetime_thunk[] __asm__("_GetSystemTimeAsFileTime@4");
+extern char g_filetime_imp[] __asm__("__imp__GetSystemTimeAsFileTime@4");
+extern char g_localtime_thunk[] __asm__("_GetLocalTime@4");
+extern char g_localtime_imp[] __asm__("__imp__GetLocalTime@4");
+extern char g_tick_count_imp[] __asm__("__imp__GetTickCount@0");
+#define WALL_EPOCH_UNIX 1767225600u                     /* (2026-01-01 00:00:00 UTC) */
+static ULONGLONG game_wall_filetime(void)
+{
+	DWORD ms = clock_read(NULL, 0) - g_tc_start;
+	return ((ULONGLONG)WALL_EPOCH_UNIX + 11644473600ull) * 10000000ull + (ULONGLONG)ms * 10000ull;
+}
+static long __cdecl game_time32(long *out)
+{
+	long t = (long)(WALL_EPOCH_UNIX + (clock_read(NULL, 0) - g_tc_start) / 1000u);
+	if (out) *out = t;
+	return t;
+}
+static void __stdcall game_filetime(FILETIME *f)
+{
+	ULONGLONG t = game_wall_filetime();
+	f->dwLowDateTime = (DWORD)t; f->dwHighDateTime = (DWORD)(t >> 32);
+}
+static void __stdcall game_localtime(SYSTEMTIME *st)
+{
+	FILETIME f;
+	game_filetime(&f);
+	if (!FileTimeToSystemTime(&f, st)) memset(st, 0, sizeof(*st));
+}
+static struct { void *from; LONG calls; } g_other_clock[16];
+static volatile LONG g_other_clock_n;
+static void clock_note_other_thread(void *from)       /* (the first 16 places other threads read the game's clock from: logged once each) */
+{
+	LONG i, n = g_other_clock_n;
+	for (i = 0; i < n && i < 16; i++) if (g_other_clock[i].from == from) { InterlockedIncrement(&g_other_clock[i].calls); return; }
+	if (n >= 16) return;
+	i = InterlockedIncrement(&g_other_clock_n) - 1;
+	if (i >= 16) return;
+	g_other_clock[i].from = from; g_other_clock[i].calls = 1;
+	h2n_log("       fixed step: the game's clock read by thread %lu from %08lx (another thread than the game's: it gets the game's time as it stands)\n", GetCurrentThreadId(), (unsigned long)(ULONG_PTR)from);
+}
+static int clock_calls_to(char *code, unsigned size, char *thunk, char *imp, void *to)   /* calls to thunk (E8) or through imp (FF 15) in [code, code + size), pointed at to */
+{
+	unsigned char *at = (unsigned char *)code, *end = at + size;
+	int n = 0;
+	DWORD was;
+	if (!VirtualProtect(code, size, PAGE_EXECUTE_READWRITE, &was)) return 0;
+	for (; at + 6 <= end; at++)
+	{
+		if (at[0] == 0xe8 && at + 5 + *(long *)(at + 1) == (unsigned char *)thunk)
+		{ *(long *)(at + 1) = (long)((unsigned char *)to - (at + 5)); n++; at += 4; }
+		else if (imp && at[0] == 0xff && at[1] == 0x15 && *(DWORD *)(at + 2) == (DWORD)(ULONG_PTR)imp)
+		{ at[0] = 0xe8; *(long *)(at + 1) = (long)((unsigned char *)to - (at + 5)); at[5] = 0x90; n++; at += 5; }
+	}
+	VirtualProtect(code, size, was, &was);
+	FlushInstructionCache(GetCurrentProcess(), code, size);
+	return n;
+}
+static void game_clocks_install(void)
+{
+	const char *v = getenv("H2N_REPLAYCLOCK");
+	char *from = (char *)0x596000u, *to = g_layer_code_start;
+	unsigned size;
+	int ticks, times, files, locals;
+	if (v && *v && !atoi(v)) { h2n_log("       fixed step: H2N_REPLAYCLOCK=0: the rest of the game's clocks stay the computer's\n"); return; }
+	if (to <= from || to - from > 0x800000 || (char *)g_sound_update_time < from || (char *)g_sound_update_time >= to || (char *)game_tick_count < to)
+	{ h2n_log("       fixed step: the game's code was not where it was looked for (%p..%p): its other clocks stay the computer's\n", from, to); return; }
+	size = (unsigned)(to - from);
+	ticks = clock_calls_to(from, size, g_get_tick_count_thunk, g_tick_count_imp, (void *)game_tick_count);
+	times = clock_calls_to(from, size, g_time32_thunk, g_time32_imp, (void *)game_time32);
+	files = clock_calls_to(from, size, g_filetime_thunk, g_filetime_imp, (void *)game_filetime);
+	locals = clock_calls_to(from, size, g_localtime_thunk, g_localtime_imp, (void *)game_localtime);
+	h2n_log("       fixed step: every clock of the game's code on the game's time: %d GetTickCount, %d time(), %d file-time, %d local-time calls (the day: 2026-01-01 + the game's time)\n", ticks, times, files, locals);
+}
+extern volatile LONG h2n_last_read_ms;
+static int io_stall_rule(void)          /* (H2N_IOSTALL=0: the watchdog's old rule, blanks given while the game waits on the disk) */
+{
+	static int on = -1;
+	if (on < 0) { const char *v = getenv("H2N_IOSTALL"); on = !(v && *v && !atoi(v)); }
+	return on;
+}
+static void controller_clock_install(void)
+{
+	int n;
+	g_tc_vblanks = GAME_VBLANKS;
+	if (tick_calls_install(g_controller_update, 0x30))
+	{
 		*(volatile DWORD *)0x4E61BCu = g_tc_now;    /* (its last update's time, on the same clock) */
 		h2n_log("       fixed step: the controllers' held times count by the vertical blanks\n");
-		return;
 	}
-	h2n_log("       fixed step: the controllers' clock call was not found; held times stay on the computer's clock\n");
+	else h2n_log("       fixed step: the controllers' clock call was not found; held times stay on the computer's clock\n");
+	n = tick_calls_install(g_sound_update_time, 0x200) + tick_calls_install(g_sound_start, 0x1a0) +
+		tick_calls_install(g_sound_set_pause, 0xc0) + tick_calls_install(g_sound_unpause, 0x220) +
+		tick_calls_install(g_sound_reset, 0x1c0) + tick_calls_to(g_sound_pump, 0x90, (void *)pump_tick_count) + tick_calls_to(g_sound_stop, 0x1a0, (void *)wait_tick_count) +
+		tick_calls_install(g_player_zone_timer, 0xa0);
+	{
+		DWORD sound = *(volatile DWORD *)0x4E6380u;   /* (the sound system: its clock's last reading, +0x80, on the same clock) */
+		if (sound >= 0x10000u) *(volatile DWORD *)(sound + 0x80) = g_tc_now;
+	}
+	h2n_log("       fixed step: the sound's clock counts by the vertical blanks (%d calls)\n", n);
+	g_tc_start = g_tc_now;
+	game_clocks_install();
 }
 /* (record/replay) the game's second seed (g_4e7408 +4: seeded from the time, drawn by the camera's shake, the draw's filters,
    the wind) set again at each frame's end from the game's own seed, its tick and the frame in that tick: what draws from
    it in the next frame draws the same numbers in a replay */
+/* (record/replay) the game state's modules (g_46e320, called around a load) come to name the XBE's own copy of the sound reset
+   (0x1264c0: its clock's base = the computer's GetTickCount, so a zone's load put the sound's time out by the computer's
+   uptime): the compiled one (its clock call pointed at the blanks, controller_clock_install) instead - looked at each frame */
+static void sound_reset_module_fix(void)
+{
+	volatile DWORD *mod = (volatile DWORD *)0x46E320u;
+	int k;
+	for (k = 0; k < 30; k++)
+		if (mod[k] == 0x1264C0u)
+		{
+			DWORD was;
+			if (VirtualProtect((void *)&mod[k], 4, PAGE_READWRITE, &was)) { mod[k] = (DWORD)g_sound_reset; VirtualProtect((void *)&mod[k], 4, was, &was); }
+			h2n_log("       fixed step: the game state's module %d named the XBE's sound reset; the compiled one now\n", k);
+		}
+}
+static void copy_trace(void)       /* (record / replay, H2N_COPYTRACE=1) the map copy into the cache partition: its steps, by frame */
+{
+	static int on = -1;
+	static LONG last_state = -1, last_buffer = -1, last_mb = -1;
+	static char last_map[64], last_queued[64];
+	const unsigned char *g = (const unsigned char *)0x55B4F0u;
+	LONG state, buffer, done, mb;
+	const char *map, *queued;
+	if (on < 0) { const char *v = getenv("H2N_COPYTRACE"); on = v && atoi(v); }
+	if (!on) return;
+	state = *(volatile LONG *)(g + 0x814); done = g[0x81c]; buffer = *(volatile LONG *)(g + 0x828) != 0;
+	mb = *(volatile LONG *)(g + 0x808) >> 24;      /* (each 16 MB copied) */
+	map = (const char *)g + 0x934; queued = (const char *)g + 0xa38;
+	if ((state != last_state && !(state >= 11 && state <= 15 && last_state >= 11 && last_state <= 15)) || buffer != last_buffer || mb != last_mb ||
+		strncmp(map, last_map, 63) || strncmp(queued, last_queued, 63))
+	{
+		h2n_log("       copy: frame %u vblank %lu state %ld done %ld buffer %ld copied %ld of %lu map '%.60s' queued '%.60s'\n", h2n_frames(), (unsigned long)GAME_VBLANKS,
+			state, done, buffer, *(volatile LONG *)(g + 0x808), (unsigned long)*(volatile DWORD *)(g + 0x80c), map, queued);
+		last_state = state; last_buffer = buffer; last_mb = mb;
+		strncpy(last_map, map, 63); strncpy(last_queued, queued, 63);
+	}
+}
 static void local_seed_reset(void)
 {
+	copy_trace();
+	sound_reset_module_fix();
 	static DWORD last_tick = 0xffffffffu, frame;
 	DWORD g = *(volatile DWORD *)0x4E7408u, t = *(volatile DWORD *)0x510C54u, tick, h;
 	if (g < 0x10000u || t < 0x10000u) return;
@@ -498,6 +695,31 @@ static int main_in_vblank_wait(void)
 	ResumeThread(g_main_thread);
 	return ok && c.Eip >= (DWORD)(ULONG_PTR)h2n_wait_vblank_fn && c.Eip < (DWORD)(ULONG_PTR)h2n_wait_vblank_next;
 }
+static DWORD main_eip(void)
+{
+	CONTEXT c;
+	BOOL ok;
+	if (!g_main_thread) return 0;
+	memset(&c, 0, sizeof(c));
+	c.ContextFlags = CONTEXT_CONTROL;
+	if (SuspendThread(g_main_thread) == (DWORD)-1) return 0;
+	ok = GetThreadContext(g_main_thread, &c);
+	ResumeThread(g_main_thread);
+	return ok ? c.Eip : 0;
+}
+/* (record / replay) the cache copy's wait for its buffer: it spins until the loader thread has finished with it, and the
+   loader works only at fixed points - this spin is one (its work done at once, no vertical blank given) */
+extern char g_cache_copy_reclaim[] __asm__("?cache_copy_buffer_reclaim@@YGXJJ@Z");
+static int main_in_loader_spin(DWORD eip)
+{
+	return eip >= (DWORD)(ULONG_PTR)g_cache_copy_reclaim && eip < (DWORD)(ULONG_PTR)g_cache_copy_reclaim + 0x40;
+}
+static unsigned __int64 main_cpu(void)                 /* (100 ns units the game's main thread has run) */
+{
+	FILETIME c, e, k, u;
+	if (!g_main_thread || !GetThreadTimes(g_main_thread, &c, &e, &k, &u)) return 0;
+	return (((unsigned __int64)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((unsigned __int64)u.dwHighDateTime << 32) | u.dwLowDateTime);
+}
 static DWORD WINAPI vblank_thread(void *unused)
 {
 	LARGE_INTEGER now;
@@ -526,10 +748,46 @@ static DWORD WINAPI vblank_thread(void *unused)
 			{
 				/* (record / replay) a loading loop waiting for a vertical blank: its loader's work done, then exactly the blanks it waits for */
 				LONG late = (LONG)GetTickCount() - g_last_frame_ms;
-				if (g_last_frame_ms && late > 30 && (GAME_VBLANKS < GAME_LAST_FRAME - 1 || late > 5000) && (main_in_vblank_wait() || late > 5000))
+				/* After 5 s without a frame a blank is given whatever the game waits in - but only while its main thread is
+				   idle (it ran less than half of the last second): a long busy stretch (the level's load copying the map
+				   into the cache partition, cache_copy_buffer_reclaim) took one blank each 5 s, as many as this PC's speed
+				   made, and the level then started on another frame than in the recording. After 60 s, one regardless. */
+				static unsigned __int64 cpu_mark;
+				static DWORD mark_at;
+				static int stalled;
+				if (late <= 30 || !mark_at) { cpu_mark = main_cpu(); mark_at = GetTickCount(); stalled = 0; }
+				if (late > 30 && (g_async_pending || ASYNC_WORK_LIST) && main_in_loader_spin(main_eip()))
+				{
+					static unsigned spins;
+					if (spins++ < 4) h2n_log("       fixed step: the game waits for the loader's cache copy: its work done (no blank given)\n");
+					if (spins <= 8 && getenv("H2N_SPINSTACK") && atoi(getenv("H2N_SPINSTACK")))
+					{	/* (who asked for the copy's buffer back: the main thread's calls, and where the copy and the frames stood) */
+						char why[160];
+						snprintf(why, sizeof(why), "loader spin %u at vertical blank %lu (game %lu, last frame %lu); the main thread is here", spins,
+							(unsigned long)g_vblanks, (unsigned long)GAME_VBLANKS, (unsigned long)GAME_LAST_FRAME);
+						h2n_report_thread(g_main_thread, why);
+					}
+					async_flush();
+				}
+				else if (late > 5000 && GetTickCount() - mark_at >= 1000)
+				{
+					unsigned __int64 cpu = main_cpu();
+					DWORD span = GetTickCount() - mark_at;
+					stalled = cpu - cpu_mark < (unsigned __int64)span * 10000 / 2 || late > 60000;
+					if (stalled && late <= 60000 && io_stall_rule() && (LONG)GetTickCount() - h2n_last_read_ms < 5000)
+					{	/* (idle, but reading the disk: a load from a slow or cold disk, not a wait for a blank - the blanks it
+						   was given made the level start on a later blank, by the disk's speed) */
+						static unsigned said;
+						if (said++ < 4) h2n_log("       fixed step: %ld ms without a frame, the game waiting on the disk: no blank given\n", late);
+						stalled = 0;
+					}
+					if (!stalled && fired < 40 && (late / 1000) % 5 == 0) h2n_log("       fixed step: %ld ms without a frame, the game busy (at %08lx): no blank given\n", late, (unsigned long)main_eip());
+					cpu_mark = cpu; mark_at = GetTickCount();
+				}
+				if (g_last_frame_ms && late > 30 && (GAME_VBLANKS < GAME_LAST_FRAME - 1 || (late > 5000 && stalled)) && (main_in_vblank_wait() || (late > 5000 && stalled)))
 				{
 					async_flush();
-					if (fired++ < 8 || (fired % 500) == 0) h2n_log("       fixed step: a loading wait; vertical blank %lu given (%lu so far)%s\n", (unsigned long)g_vblanks + 1, (unsigned long)fired, late > 5000 ? " - after 5 s without a frame" : "");
+					if (fired++ < 8 || (fired % 500) == 0) h2n_log("       fixed step: a loading wait; vertical blank %lu given (%lu so far)%s\n", (unsigned long)g_vblanks + 1, (unsigned long)fired, late > 5000 ? " - after 5 s without a frame, the game idle" : "");
 					vblank_fire();
 					SetEvent(g_tick);
 				}
@@ -840,7 +1098,7 @@ unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsign
 	{
 		static int told;
 		if (!told++) h2n_log("       fixed step (H2N_FIXEDSTEP): every frame is %u vertical blank(s) of game time, whatever it took\n", waits ? waits : 1);
-		if (async_step()) { if (!g_main_tid) g_main_tid = GetCurrentThreadId(); async_flush(); local_seed_reset(); }   /* (record / replay) the frame's end: the loader's work done */
+		if (async_step()) { if (!g_main_tid) g_main_tid = g_clock_tid = GetCurrentThreadId(); async_flush(); local_seed_reset(); }   /* (record / replay) the frame's end: the loader's work done */
 		for (unsigned i = 0; i < (waits ? waits : 1u); i++) vblank_fire();
 	}
 	else

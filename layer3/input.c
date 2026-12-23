@@ -644,6 +644,127 @@ static void rec_check(int tick)
    also every object at that tick - two replays' files compared show the first tick they part */
 int __cdecl h2n_state_hash(unsigned *out, FILE *dump);
 static FILE *g_trace_file;
+static int h2n_env_tick(const char *name, int otherwise) { const char *v = getenv(name); return v && *v ? atoi(v) : otherwise; }
+/* (trace) a hash of each of the game state's data arrays (objects, effects, particles, ... - found by their signature
+   0x64407440 at +0x2c of the header): two replays' lines compared name the first array that parts, and the tick */
+static void trace_pools(FILE *out, int tick)
+{
+	const char *want = getenv("H2N_REPLAY_POOLDUMP");          /* (and these arrays' every word, ticks H2N_REPLAY_POOLDUMP_FROM..TO) */
+	int from = h2n_env_tick("H2N_REPLAY_POOLDUMP_FROM", 0), to = h2n_env_tick("H2N_REPLAY_POOLDUMP_TO", 1 << 30);
+	DWORD base = *(volatile DWORD *)(0x4e3b60u + 0x2520), size = *(volatile DWORD *)(0x4e3b60u + 0x2524), at;
+	if (base < 0x10000u || !size || size > 0x4000000u) return;
+	fprintf(out, "  pools");
+	for (at = base + 0x2c; at + 4 <= base + size; at += 4)
+	{
+		const unsigned char *h;
+		char name[33];
+		DWORD max, each, data, bytes, k, hash = 2166136261u;
+		if (*(const DWORD *)(ULONG_PTR)at != 0x64407440u) continue;
+		h = (const unsigned char *)(ULONG_PTR)(at - 0x2c);
+		memcpy(name, h, 32); name[32] = 0;
+		max = *(const DWORD *)(h + 0x20); each = *(const DWORD *)(h + 0x24); data = *(const DWORD *)(h + 0x44);
+		if (!name[0] || max > 65536 || !each || each > 0x10000 || data < base || data >= base + size) continue;
+		bytes = max * each;
+		if (data + bytes > base + size) bytes = base + size - data;
+		for (k = 0; k + 4 <= bytes; k += 4) { hash ^= *(const DWORD *)(ULONG_PTR)(data + k); hash *= 16777619u; }
+		for (k = 0; name[k]; k++) if (name[k] == ' ') name[k] = '_';
+		fprintf(out, " %s=%08lx", name, (unsigned long)hash);
+		if (want && strstr(want, name) && tick >= from && tick <= to)
+		{
+			fprintf(out, "\n  pool %s each %lu:", name, (unsigned long)each);
+			for (k = 0; k + 4 <= bytes; k += 4) fprintf(out, " %08lx", (unsigned long)*(const DWORD *)(ULONG_PTR)(data + k));
+			fprintf(out, "\n  pools");
+		}
+	}
+	fprintf(out, "\n");
+}
+/* (trace, H2N_REPLAY_SEEDWATCH=from,to) a hardware breakpoint on the second seed (g_4e7408 +4) over those ticks: each
+   write's code address, the seed after it and the code addresses on the stack - two replays' lists compared name the
+   code that drew a different number of times */
+#define SW_MAX 20000
+static struct { int tick; DWORD eip, value, stack[6], stime, vb; } g_sw[SW_MAX];
+static volatile LONG g_sw_n;
+static DWORD g_sw_addr, g_sw_main;
+static int g_sw_tick;
+static LONG CALLBACK sw_handler(EXCEPTION_POINTERS *e)
+{
+	CONTEXT *c = e->ContextRecord;
+	if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(c->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
+	c->Dr6 = 0;
+	{
+		LONG n = g_sw_n;
+		if (n < SW_MAX)
+		{
+			DWORD *sp = (DWORD *)c->Esp;
+			int k = 0, i;
+			g_sw[n].tick = g_sw_tick; g_sw[n].eip = (DWORD)e->ExceptionRecord->ExceptionAddress; g_sw[n].value = *(DWORD *)g_sw_addr;
+			for (i = 0; i < 256 && k < 6; i++) { DWORD v = sp[i]; if (v >= 0x401000u && v < 0x1700000u) g_sw[n].stack[k++] = v; }
+			while (k < 6) g_sw[n].stack[k++] = 0;
+			{ DWORD snd = *(volatile DWORD *)0x4E6380u; g_sw[n].stime = snd >= 0x10000u ? *(DWORD *)(snd + 0x84) : 0; }
+			g_sw[n].vb = (DWORD)*(volatile __int64 *)0x485AB0u;
+			g_sw_n = n + 1;
+		}
+	}
+	return EXCEPTION_CONTINUE_EXECUTION;
+}
+static DWORD WINAPI sw_set(LPVOID on)
+{
+	HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, g_sw_main);
+	CONTEXT c;
+	if (!t) return 0;
+	SuspendThread(t);
+	memset(&c, 0, sizeof(c)); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+	GetThreadContext(t, &c);
+	if (on) { c.Dr0 = g_sw_addr; c.Dr7 = (c.Dr7 & ~0x000f0003u) | 1u | (1u << 16) | (3u << 18); }   /* (local, on write, 4 bytes) */
+	else { c.Dr0 = 0; c.Dr7 &= ~0x000f0003u; }
+	SetThreadContext(t, &c);
+	ResumeThread(t);
+	CloseHandle(t);
+	return 0;
+}
+typedef HANDLE (WINAPI *sw_create_t)(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD);
+static HANDLE sw_thread(LPVOID on)
+{
+	sw_create_t create = (sw_create_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateThread");
+	return create ? create(NULL, 0, sw_set, on, 0, NULL) : NULL;
+}
+static void seed_watch(FILE *out, int tick)
+{
+	static int from = -2, to, armed;
+	if (from == -2)
+	{
+		const char *v = getenv("H2N_REPLAY_SEEDWATCH");
+		from = -1;
+		if (v && *v && sscanf(v, "%d,%d", &from, &to) != 2) from = -1;
+		if (from >= 0) AddVectoredExceptionHandler(1, sw_handler);
+	}
+	if (from < 0) return;
+	{
+		LONG i, n = g_sw_n;
+		for (i = 0; i < n; i++)
+			fprintf(out, "  seedw %d t%lu v%lu %08lx -> %08lx  %08lx %08lx %08lx %08lx %08lx %08lx\n", g_sw[i].tick, (unsigned long)g_sw[i].stime, (unsigned long)g_sw[i].vb, (unsigned long)g_sw[i].eip, (unsigned long)g_sw[i].value,
+				(unsigned long)g_sw[i].stack[0], (unsigned long)g_sw[i].stack[1], (unsigned long)g_sw[i].stack[2], (unsigned long)g_sw[i].stack[3], (unsigned long)g_sw[i].stack[4], (unsigned long)g_sw[i].stack[5]);
+		g_sw_n = 0;
+	}
+	g_sw_tick = tick;
+	if (!armed && tick >= from && tick <= to)
+	{
+		DWORD g = *(volatile DWORD *)0x4E7408u;
+		HANDLE h;
+		if (g < 0x10000u) return;
+		g_sw_addr = g + 4; g_sw_main = GetCurrentThreadId();
+		{ const char *w = getenv("H2N_REPLAY_WATCHSOUND"); DWORD snd = *(volatile DWORD *)0x4E6380u; if (w && atoi(w) && snd >= 0x10000u) g_sw_addr = snd + 0x80; }   /* (or the sound clock's base) */
+		if ((h = sw_thread((LPVOID)1))) { WaitForSingleObject(h, INFINITE); CloseHandle(h); }
+		armed = 1;
+		fprintf(out, "  seedw armed at %08lx\n", (unsigned long)g_sw_addr);
+	}
+	else if (armed == 1 && tick > to)
+	{
+		HANDLE h;
+		if ((h = sw_thread((LPVOID)0))) { WaitForSingleObject(h, INFINITE); CloseHandle(h); }
+		armed = 2;
+	}
+}
 static void rec_trace(int tick)
 {
 #define f g_trace_file
@@ -660,6 +781,9 @@ static void rec_trace(int tick)
 	last = tick;
 	if (!h2n_state_hash(v, NULL)) return;
 	fprintf(f, "%d seed %08x objects %u places %08x facing %08x %08x frame %u\n", tick, v[0], v[1], v[2], v[3], v[4], h2n_frames());
+	{ const char *pools = getenv("H2N_REPLAY_POOLS"); if (!pools || atoi(pools)) trace_pools(f, tick); }
+	seed_watch(f, tick);
+	{ DWORD snd = *(volatile DWORD *)0x4E6380u; if (snd >= 0x10000u) fprintf(f, "  sclock vb %lu last %lu time %lu base %lu elapsed %08lx\n", (unsigned long)*(volatile __int64 *)0x485AB0u, (unsigned long)*(volatile __int64 *)0x4E6398u, (unsigned long)*(DWORD *)(snd + 0x84), (unsigned long)*(DWORD *)(snd + 0x80), (unsigned long)*(DWORD *)(snd + 0x84 + 4 * 0)); }
 	if (tick == dump_at)
 	{
 		char name[300];
@@ -675,6 +799,11 @@ static void rec_trace(int tick)
 				if (!VirtualQuery((void *)at, &mi, sizeof(mi)) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) continue;
 				if (!(mi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) continue;
 				fwrite(&at, 4, 1, m); fwrite((void *)at, 4096, 1, m);
+			}
+			{	/* (and the game state: objects, players, the game's own heaps - game_state_globals at 0x4e3b60: +0x2520 base, +0x2524 size) */
+				DWORD base = *(volatile DWORD *)(0x4e3b60u + 0x2520), size = *(volatile DWORD *)(0x4e3b60u + 0x2524);
+				if (base >= 0x10000u && size && size < 0x4000000u)
+					for (at = base; at < base + size; at += 4096) { fwrite(&at, 4, 1, m); fwrite((void *)at, 4096, 1, m); }
 			}
 			fclose(m);
 		}
