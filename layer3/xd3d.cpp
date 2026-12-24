@@ -272,6 +272,7 @@ static const gx_state *current_state()
 	s->shadow_func = r[D3DRS_SHADOWFUNC];                 /* (s10k) a light's shadow map: the compare of a stage that reads a depth buffer */
 	s->offset_on = r[r[D3DRS_FILLMODE] == D3DFILL_POINT ? D3DRS_POINTOFFSETENABLE : r[D3DRS_FILLMODE] == D3DFILL_WIREFRAME ? D3DRS_WIREFRAMEOFFSETENABLE : D3DRS_SOLIDOFFSETENABLE];
 	memcpy(&s->offset_slope, &r[D3DRS_POLYGONOFFSETZSLOPESCALE], 4); memcpy(&s->offset_units, &r[D3DRS_POLYGONOFFSETZOFFSET], 4);
+	s->logic_op = r[D3DRS_LOGICOP];
 	s->stencil = r[D3DRS_STENCILENABLE]; s->stencil_func = r[D3DRS_STENCILFUNC]; s->stencil_ref = r[D3DRS_STENCILREF]; s->stencil_mask = r[D3DRS_STENCILMASK];
 	s->stencil_write_mask = r[D3DRS_STENCILWRITEMASK]; s->stencil_fail = r[D3DRS_STENCILFAIL]; s->stencil_zfail = r[D3DRS_STENCILZFAIL]; s->stencil_pass = r[D3DRS_STENCILPASS];
 	s->cull = r[D3DRS_CULLMODE]; s->front_face = r[D3DRS_FRONTFACE]; s->fill = r[D3DRS_FILLMODE]; s->shade = r[D3DRS_SHADEMODE];
@@ -850,6 +851,32 @@ D3DPalette *WINAPI D3DDevice_CreatePalette2(D3DPALETTESIZE Size)
 	return (D3DPalette *)p;
 }
 D3DCOLOR *WINAPI D3DPalette_Lock2(D3DPalette *pThis, DWORD Flags) { g_counters[C_LOCK]++; return (D3DCOLOR *)resource_memory(pThis); }
+/* (st2, the decompilation of 28 Nov 2026) Two console calls the game's source now makes by name; before, its drafts
+ * had them written another way, so the layer never had to answer them - and a call the layer does not answer is a
+ * stand-in that does nothing.
+ * XGSetPaletteHeader: the game makes its 32 palettes (the bump maps' and lightmaps' colour tables, g_484dd0) itself,
+ *   in memory of its own, at 0x15b70 - retail has the library's routine built in there, and the draft had its three
+ *   stores written out: the colour table's address, the header word (a palette, one reference: 0x30001 for 256
+ *   colours) and no lock. With the stand-in no palette got its address, every 8-bit texture was unpacked without
+ *   colours, and whatever is lit through a bump map came out black. The same three stores, for any palette size.
+ * D3DDevice_SetShaderConstantMode: once, at the renderer's start (0x12560): 192 vertex shader constants, none of them
+ *   reserved (the draft had this call down as SetVertexShader(0x11)). The layer has always kept the 192 the game
+ *   numbers that way (set_constants) and reserves none, so there is nothing to switch; another mode is said in the
+ *   log, since nothing here is built for it. */
+VOID WINAPI XGSetPaletteHeader(D3DPALETTESIZE Size, D3DPalette *pPalette, UINT Data)
+{
+	if (!pPalette) return;
+	pPalette->Data = Data;
+	pPalette->Common = D3DCOMMON_TYPE_PALETTE | 1 | ((DWORD)Size << D3DPALETTE_COMMON_PALETTESIZE_SHIFT);
+	((D3DResource *)pPalette)->Lock = 0;
+}
+void WINAPI D3DDevice_SetShaderConstantMode(D3DSHADERCONSTANTMODE Mode)
+{
+	sync();
+	TRACE(("  d3d SetShaderConstantMode %#lx\n", (DWORD)Mode));
+	if ((DWORD)Mode != (D3DSCM_192CONSTANTS | D3DSCM_NORESERVEDCONSTANTS))
+		h2n_log("Direct3D: the game asked for vertex shader constant mode %#lx; the layer keeps 192 constants, none reserved (0x11)\n", (DWORD)Mode);
+}
 
 static void lock_level(D3DPixelContainer *p, DWORD face, DWORD level, D3DLOCKED_RECT *locked, CONST RECT *rect)
 {
@@ -971,7 +998,7 @@ void WINAPI D3DResource_Register(D3DResource *pThis, void *pBase)
  * own screen mapping (gx_squeeze), so the letters have their 4:3 width too and no kind of drawing is left out. The texture
  * coordinates are the game's. H2N_WIDEFIX=0 leaves the HUD as the game draws it. ---- */
 extern "C" float __cdecl h2n_ws_factor(void);     /* xapi.c (s9y): 4/3, or 16/9 for 21:9 */
-extern "C++" unsigned char __fastcall function_016a90(void);     /* the game's (?function_016a90@@YIEXZ) */
+extern "C++" unsigned char __fastcall render_is_widescreen(void);     /* the game's (?render_is_widescreen@@YIEXZ) */
 static int g_widefix = -1;
 static int widefix_on() { if (g_widefix < 0) g_widefix = h2n_env_int("H2N_WIDEFIX", 1); return g_widefix; }
 static int hud_widescreen()
@@ -979,7 +1006,7 @@ static int hud_widescreen()
 	DWORD options = *(DWORD *)H2N_VA(0x4E6948, 0x4f3218);              /* the game options (s_game_options_view): +8 1 campaign, 2 multiplayer */
 	if (!options) return 0;
 	DWORD state = *(DWORD *)(options + 8);
-	return (state == 1 || state == 2) && (function_016a90() & 0xff);
+	return (state == 1 || state == 2) && (render_is_widescreen() & 0xff);
 }
 /* What is narrowed now: a HUD element about its anchor; the tracker's quad about the safe frame's left; or - the menus, the
  * mod's v2.0.15 - v2.0.22 and v2.0.37 - what the game's windows and the panels drawn like them (the score panel, the help
@@ -1024,14 +1051,14 @@ extern "C" void __cdecl h2n_hud_anchor(const float *anchor)                     
 extern "C" void __cdecl h2n_hud_tracker(int on) { g_trk_on = on && widefix_on() && hud_widescreen(); squeeze_now(); }   /* around the tracker's quad */
 /* (s10f) Text the HUD fix never reached, narrowed as Spooky Ghost does it (the mod's mod_text_sq: v2.0.5, v2.0.17 - the
  * pick-up prompt and the HUD's other messages, v2.0.38 - the chapter titles):
- * - the HUD's messages (function_24cf66, compiled from src/unknown_24c7c1.cpp): the pick-up and vehicle prompt, the
+ * - the HUD's messages (hud_draw_player_messages, compiled from src/unknown_24c7c1.cpp): the pick-up and vehicle prompt, the
  *   messages under it (Checkpoint... done) and the status lines at the bottom middle (WELCOME!, GAME OVER) - each drawn
- *   by the string-in-a-box routine function_1fa30 (the text, its rectangle {top, left, bottom, right}, viewport-
+ *   by the string-in-a-box routine text_draw_string_in_bounds (the text, its rectangle {top, left, bottom, right}, viewport-
  *   relative); its calls there (retail's 0x24d2f3, 0x24d4e3, 0x24d632, 0x24d6bb, the mod's prompt_box_hook) go through
  *   that file's h2n_text_box. (s10f patched those calls in the XBE's copy of 0x24cf66, which never runs - the game
- *   calls the compiled function_24cf66 - so nothing changed for these texts in build28; s10g hooks the source.)
+ *   calls the compiled hud_draw_player_messages - so nothing changed for these texts in build28; s10g hooks the source.)
  * - the chapter titles: the cinematic titles' one call to the text drawer (0x13ca42 -> 0x1fa50, the mod's
- *   title_text_hook), in function_13c780 (src/unknown_13cf00.cpp).
+ *   title_text_hook), in cutscene_draw_overlay (src/unknown_13cf00.cpp).
  * None of these is a HUD element's drawer or in the game's windows: at 21:9 and 32:9 they came out 16/9 and 8/3 as wide
  * as on a 4:3 picture (the user's screenshots), where every other text is 4/3 (the 16:9 look). As the mod: wider than
  * 16:9 only, the letters are pulled toward the point the game places the text from - its rectangle's left edge, right
@@ -1043,7 +1070,7 @@ extern "C" void __cdecl h2n_hud_tracker(int on) { g_trk_on = on && widefix_on() 
 static void text_sq(const short *rect)
 {
 	g_txt_on = 0;
-	if (!rect || !widefix_on() || !((function_016a90() & 0xff) || *(BYTE *)H2N_VA(0x485AC2, 0x4922e2))) return;
+	if (!rect || !widefix_on() || !((render_is_widescreen() & 0xff) || *(BYTE *)H2N_VA(0x485AC2, 0x4922e2))) return;
 	float m = h2n_ws_factor(), rel = m > 1.3335f ? m * 0.75f : 1.0f;   /* the mod's ws_rel: how much wider than 16:9 */
 	if (!(rel > 1.0005f)) return;
 	long justification = *(volatile long *)(H2N_VA(0x4E73A0, 0x4f3c70) + 0x0C);
@@ -1052,7 +1079,7 @@ static void text_sq(const short *rect)
 	g_txt_cx = view + (justification == 0 ? left : justification == 1 ? right : 0.5f * (left + right));
 	g_txt_on = g_txt_cx > -4096.0f && g_txt_cx < 4096.0f;
 }
-extern "C" void __cdecl h2n_hud_text_box(int on, const short *rect)   /* around function_24cf66's text boxes (h2n_text_box) */
+extern "C" void __cdecl h2n_hud_text_box(int on, const short *rect)   /* around hud_draw_player_messages's text boxes (h2n_text_box) */
 {
 	if (on) text_sq(rect); else g_txt_on = 0;
 	squeeze_now();
@@ -1063,7 +1090,7 @@ extern "C" void __cdecl h2n_title_text(const short *rect)              /* a chap
 	squeeze_now();
 }
 /* (s10t) A player's name above the head (the user: "player names above their heads are getting stretched in 16:9+").
- * function_159250 (src/unknown_157450.cpp) takes the unit's head marker to a point on the screen and function_15e530
+ * player_name_draw_above_unit (src/unknown_157450.cpp) takes the unit's head marker to a point on the screen and player_name_draw_label
  * draws the name centred on it: a rectangle 300 to each side of the point, justification 2, one call to the text drawer
  * (0x15e6e2 -> 0x1fa50). It is neither a HUD element's drawer nor one of text_sq's texts (Spooky Ghost does not reach it
  * either), so the name came out as wide as the picture is stretched: 4/3 at 16:9, 16/9 at 21:9, 8/3 at 32:9. It is
@@ -1293,6 +1320,10 @@ namespace D3D
 	void CDevice::LazySetStateVB(DWORD value) { }
 	DWORD volatile *WINAPI MakeRequestedSpace(DWORD fallback_size, DWORD requested_size) { TRACE(("  d3d MakeRequestedSpace %lu %lu (put %#lx)\n", fallback_size, requested_size, g_device_block[0] - (DWORD)g_push_buffer)); g_counters[C_PUSH]++; push_restart(); return g_push_buffer; }
 	DWORD WINAPI SetFence(DWORD flags) { return 0; }
+	/* (build 70) the game's own code waits here for the graphics chip to be done with a resource before it reads or writes
+	   its memory (0x13d80, matched in the 7 Dec decompilation). The layer's resources are never busy (D3DResource_IsBusy is
+	   FALSE and D3DResource_BlockUntilNotBusy does nothing): nothing to wait for. */
+	void __stdcall BlockOnResource(D3DResource *resource) { }
 	namespace PixelJar
 	{
 		void __stdcall FindSurfaceWithinTexture(D3DPixelContainer *container, D3DCUBEMAP_FACES face, unsigned int level,
@@ -1312,20 +1343,20 @@ namespace D3D
 extern "C" const char *const h2n_d3d_counter_names = g_counter_names;
 
 /* s10v: two of the game's own functions for the mouse's look (interp.c h2n_look_end), called here because this file
- * is compiled as the game's code is: the zoom's magnification (function_c8880: function_185be0 divides the stick's
- * look by it) and "a menu has this controller" (function_186ab0 throws the look away when function_148fff says so
- * for the controller or function_12be90 says so for the game). */
-extern "C++" float __fastcall function_c8880(long, short);             /* ?function_c8880@@YIMJF@Z */
-extern "C++" bool __stdcall function_148fff(long);                     /* ?function_148fff@@YG_NJ@Z */
-extern "C++" bool __fastcall function_12be90(void);                    /* ?function_12be90@@YI_NXZ */
-extern "C" float __cdecl h2n_zoom_magnification(long unit, long zoom) { return function_c8880(unit, (short)zoom); }
-extern "C" int __cdecl h2n_menu_has_controller(long controller) { return (function_148fff(controller) ? 1 : 0) | (function_12be90() ? 1 : 0); }
+ * is compiled as the game's code is: the zoom's magnification (unit_zoom_level_scale: player_control_read_gamepad divides the stick's
+ * look by it) and "a menu has this controller" (player_control_build_action throws the look away when window_manager_is_input_captured says so
+ * for the controller or main_has_pending_request says so for the game). */
+extern "C++" float __fastcall unit_zoom_level_scale(long, short);             /* ?unit_zoom_level_scale@@YIMJF@Z */
+extern "C++" bool __stdcall window_manager_is_input_captured(long);                     /* ?window_manager_is_input_captured@@YG_NJ@Z */
+extern "C++" bool __fastcall main_has_pending_request(void);                    /* ?main_has_pending_request@@YI_NXZ */
+extern "C" float __cdecl h2n_zoom_magnification(long unit, long zoom) { return unit_zoom_level_scale(unit, (short)zoom); }
+extern "C" int __cdecl h2n_menu_has_controller(long controller) { return (window_manager_is_input_captured(controller) ? 1 : 0) | (main_has_pending_request() ? 1 : 0); }
 
 /* s10w: the sun's glow in widescreen (the user: "sun appears stretched in the sky on 16:9+").
- * The game draws the glow of a sky's sun (a lens flare with the "sun" flag: function_2e9e0 notes it, function_2df00 then
- * calls function_46ea0 for each) in screen pixels, square: 64 across and up, then sixteen copies each 5 pixels larger each
+ * The game draws the glow of a sky's sun (a lens flare with the "sun" flag: lens_flare_render notes it, lens_flares_render_additive then
+ * calls lens_flare_draw_glow for each) in screen pixels, square: 64 across and up, then sixteen copies each 5 pixels larger each
  * way. In the game's widescreen the 640x480 picture is shown 4/3 as wide (16/9 at 21:9, 8/3 at 32:9), and so was the
- * glow - the flare's rings, which go through the projection (function_480a0), stay round. function_46ea0
+ * glow - the flare's rings, which go through the projection (sprite_draw), stay round. lens_flare_draw_glow
  * (src/unknown_01cf50.cpp) takes its measures across times this: 1 / the widescreen factor with the Widescreen Fix on
  * while the game's widescreen setting is on (the byte the console's setting is kept in), exactly 1 otherwise. */
 extern "C" float __cdecl h2n_sun_glow_k(void)

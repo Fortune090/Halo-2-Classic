@@ -57,7 +57,8 @@ unsigned char h2n_pace_clamp = 1;
 static int g_vsync_off = -1, g_unlock_on = -1;    /* (s10u: outside the functions - both can change while the game runs, h2n_pacing_live) */
 static int vsync_off(void) { if (g_vsync_off < 0) { const char *v = getenv("H2N_VSYNC"); g_vsync_off = v && (!_stricmp(v, "off") || !strcmp(v, "0")); } return g_vsync_off; }
 int h2n_unlock_wanted(void) { if (g_unlock_on < 0) g_unlock_on = h2n_env_int("H2N_UNLOCK", 0) || vsync_off() ? 1 : 0; return g_unlock_on; }
-static int game_pointer(DWORD p) { return p >= 0x80000000u && p < 0x88000000u && !(p & 3); }
+unsigned h2n_phys_size(void);
+static int game_pointer(DWORD p) { return p >= 0x80000000u && p - 0x80000000u < h2n_phys_size() && !(p & 3); }
 /* ---- H2N_UNLOCK: the vertical blank at the PC display's own refresh rate (s9o) ----
  * The console's picture refreshes 59.94 times a second and the game keeps time in refreshes: a frame's seconds are the
  * vblanks it took / the refresh rate it holds at 0x485ac0 (60, a figure it never measures). Unlocked, a frame is shown at

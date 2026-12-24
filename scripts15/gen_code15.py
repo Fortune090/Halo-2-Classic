@@ -164,7 +164,7 @@ MANUAL = {
 # (s10r) file-local copies of a boundary function (syms15.py's STATIC_COPY gives each its own name): what our copy's
 # callers pass, read off the copy's compiled body. The adapter keeps every register but the result - the compiler knew
 # the copy's body when it compiled its callers.
-#   unknown_29f5b0.obj's player_slot_get: cmp eax, -1 / imul eax, eax, 0xc70 / add eax, offset g_54e8e0 - the index in eax
+#   hs_game_evaluators.obj's player_slot_get: cmp eax, -1 / imul eax, eax, 0xc70 / add eax, offset g_54e8e0 - the index in eax
 STATIC_COPIES = {'?player_slot_geT@@YIPAUs_player_slot_view@@J@Z': dict(of='?player_slot_get@@YIPAUs_player_slot_view@@J@Z', ours={0: 'eax'})}
 copies = []
 imm_first = [0]

@@ -91,7 +91,7 @@ DWORD WINAPI XInputGetState(HANDLE hDevice, PXINPUT_STATE pState)
  * ERROR_DEVICE_NOT_CONNECTED in the header and as the result; otherwise the motor speeds go to the controller, the header
  * holds the transfer's state (ERROR_IO_PENDING until the controller has them, then ERROR_SUCCESS) and the call returns
  * what the header holds. Here the speeds are with the PC's controller (input.c) before the call returns, so the header
- * holds ERROR_SUCCESS at once. The game sends again only once its header reads ERROR_SUCCESS (function_124ee0) and gives
+ * holds ERROR_SUCCESS at once. The game sends again only once its header reads ERROR_SUCCESS (input_send_rumble) and gives
  * no event to set. */
 DWORD WINAPI XInputSetState(HANDLE hDevice, PXINPUT_FEEDBACK pFeedback)
 {

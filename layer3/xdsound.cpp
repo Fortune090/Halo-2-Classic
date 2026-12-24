@@ -516,6 +516,11 @@ static void start_device(void)
 		g_speaker_config ? "5.1" : "stereo", g_retail3d ? "" : "; no 3D (retail code is not loaded)");
 }
 
+/* (build 70) the game's own code now asks for the light 4-channel HRTF itself (0x21e4b0, matched in the 7 Dec
+   decompilation). The layer gives it at every start (start_device runs the XBE's own setter, RETAIL_SET_LIGHT_HRTF4, and
+   copies its table), so there is nothing more to do here. */
+extern "C" void WINAPI DirectSoundUseLightHRTF4Channel(void) { }
+
 STDAPI DirectSoundCreate(LPGUID pguidDeviceId, LPDIRECTSOUND *ppDirectSound, LPUNKNOWN pUnkOuter)
 {
 	if (!g_created) start_device();
