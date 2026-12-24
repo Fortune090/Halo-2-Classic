@@ -2,7 +2,7 @@
 """h2native, anti-aliasing: point function_2ba10's call of function_13680 at the layer's h2n_scene_13680 (gfx9.c), which
 runs the same call between gx_scene_begin and gx_scene_end (the view's 3D, before its HUD).
 
-function_2ba10 (unknown_023540.cpp) is the only code in unknown_023540.obj that calls ?function_13680@@YIX_N@Z (one
+function_2ba10 (unknown_023540.cpp) is the only code in unknown_023540.obj that calls ?render_view_draw_scene@@YIX_N@Z (one
 REL32 relocation; the script checks). Renaming that external symbol in this one object makes the call land on
 @h2n_scene_13680@4 (void __fastcall h2n_scene_13680(int)); function_13680 itself (unknown_01cf50.obj) is untouched and is
 what the layer then calls. The same as this source change to function_2ba10, without recompiling the object:
@@ -11,7 +11,7 @@ what the layer then calls. The same as this source change to function_2ba10, wit
 Usage: scene_hook.py <obj in> <obj out>      (in place when both are the same file)"""
 import struct, sys
 
-OLD = b'?function_13680@@YIX_N@Z'
+OLD = b'?render_view_draw_scene@@YIX_N@Z'
 NEW = b'@h2n_scene_13680@4'
 
 def main(src, dst):
