@@ -34,6 +34,8 @@ extern int h2n_v15;                     /* main.c: 0 = game version 1.0 (the dis
 #include "h2n.h"
 
 int h2n_unlock_wanted(void);
+unsigned h2n_phys_size(void);        /* physmem.c */
+void sg_tick_before(void); void sg_draw_before(void); void sg_fp_before(void); void sg_fp_after(void);   /* sg/spooky.c: the Spooky Ghost Menu's work at these places */
 int h2n_env_int(const char *name, int otherwise);
 double h2n_seconds(void);
 void *h2n_calloc(unsigned size);
@@ -50,10 +52,10 @@ extern unsigned char h2n_pace_clamp;
 #define CAM_SCRIPT     H2N_VA(0x510C6Cu, 0x51df6cu)     /* -> the scripted camera's state: +2 its mode (1 point, 2 pan, 3 animation, 4 first person) */
 #define CINEMATIC      H2N_VA(0x510C50u, 0x51df50u)     /* -> the cinematic globals: +5 a cutscene is playing (up on the main menu's views too) */
 #define TAG_INSTANCES  H2N_VA(0x4E3B44u, 0x4f0414u)     /* -> the tag instances, 16 bytes each: group +0, data +8 */
-extern char scripted_camera[] __asm__("?function_16c840@@YGXJJPAUs_observer_command@@@Z");   /* (our 0x16c840: the scripted camera) */
+extern char scripted_camera[] __asm__("?camera_scripting_on_director_update@@YGXJJPAUs_observer_command@@@Z");   /* (our 0x16c840: the scripted camera) */
 /* the game's own quaternion-to-matrix (0x1421f0) and transform product (0x142a60), as its draw builds render-only nodes */
-extern void __attribute__((stdcall)) game_orientation_matrix(void *out, const void *orientation) __asm__("?function_1421f0@@YGXPAUtransform4x3f@@PBUrigid_transform_scaled@@@Z");
-extern int __attribute__((fastcall)) game_transform_product(const void *a, const void *b, void *result) __asm__("?function_142a60@@YIHPBUtransform4x3f@@0PAU1@@Z");
+extern void __attribute__((stdcall)) game_orientation_matrix(void *out, const void *orientation) __asm__("?matrix4x3_to@@YGXPAUtransform4x3f@@PBUrigid_transform_scaled@@@Z");
+extern int __attribute__((fastcall)) game_transform_product(const void *a, const void *b, void *result) __asm__("?matrix4x3_concatenate@@YIHPBUtransform4x3f@@0PAU1@@Z");
 
 static int interp_wanted(void) { static int on = -1; if (on < 0) on = h2n_env_int("H2N_INTERP", 1) ? 1 : 0; return on; }
 /* a pointer the game's tables can hold. On the console everything is in its memory (0x80000000 - 0x88000000, the mod's
@@ -68,7 +70,7 @@ static int pointer(DWORD p)
 	MEMORY_BASIC_INFORMATION m;
 	int i;
 	if (p & 3) return 0;
-	if (p >= 0x80000000u && p < 0x88000000u) return 1;
+	if (p >= 0x80000000u && p - 0x80000000u < h2n_phys_size()) return 1;
 	if (p < 0x10000u) return 0;
 	for (i = 0; i < g_region_n; i++) if (p - g_regions[i].base < g_regions[i].end - g_regions[i].base) return 1;
 	if (!VirtualQuery((void *)(ULONG_PTR)p, &m, sizeof(m)) || m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(m.Protect & 0xff)) return 0;
@@ -81,9 +83,14 @@ static int pointer(DWORD p)
 #define U8(a) (*(volatile BYTE *)(DWORD)(a))
 #define F32(a) (*(volatile float *)(DWORD)(a))
 
+/* (st1) SPARTAN Time Mod (sg/spooky.c) sets this while it has the game slowed: fewer ticks than frames then even at the
+   game's own 30 frames a second, so the frames between two ticks are drawn between them without Unlock performance too
+   (the Spooky Ghost mod's own rule for a slowed game: "below 1.0, not paused"). Clear, nothing here is changed. */
+unsigned char h2n_ip_force;
 static int ip_on(void)          /* s9o: the main menu and cutscenes too (the mod's own rule is in a game only - see timing.c) */
 {
-	if (!h2n_unlock_wanted() || !interp_wanted() || h2n_pace_clamp) return 0;
+	if (!interp_wanted()) return 0;
+	if (!h2n_ip_force && (!h2n_unlock_wanted() || h2n_pace_clamp)) return 0;
 	return pointer(U32(OPTIONS));
 }
 static BYTE *pool_get(DWORD pool_global, DWORD datum)          /* a data array's entry by its datum, if it is that one */
@@ -487,7 +494,9 @@ static void fp_render_only_ticked(DWORD obj, DWORD m, DWORD n, const DWORD *pv, 
 		for (q = 0; q < 13; q++) F32(nd + 4 * q) = A[q] + (B[q] - A[q]) * a;
 	}
 }
-void __cdecl h2n_fp_before(void)             /* before the first-person setup (0x3d2c0): the legs turned to the view */
+static void fp_before_layer(void);
+void __cdecl h2n_fp_before(void) { fp_before_layer(); sg_fp_before(); }   /* (sg1) then the Spooky Ghost Menu's (its tp_fp_hook: after the legs' turn) */
+static void fp_before_layer(void)            /* before the first-person setup (0x3d2c0): the legs turned to the view */
 {
 	int u = (int)U32(VIEW_USER), ei;
 	DWORD parent, unit, obj, n, noff, m, k;
@@ -574,7 +583,9 @@ void __cdecl h2n_fp_before(void)             /* before the first-person setup (0
 		if (nlines++ < 4000) h2n_log("       legs nodes at %.3f:%s\n", g_alpha, line);
 	}
 }
-void __cdecl h2n_fp_after(void)              /* after the first-person setup: the nodes back as they were */
+static void fp_after_layer(void);
+void __cdecl h2n_fp_after(void) { fp_after_layer(); sg_fp_after(); }      /* (sg1) then the Spooky Ghost Menu's */
+static void fp_after_layer(void)             /* after the first-person setup: the nodes back as they were */
 {
 	DWORD k;
 	if (!g_fp_n) return;
@@ -726,11 +737,43 @@ static int keep(DWORD datum, DWORD src, DWORD n, DWORD weapon)
 	g_nodes += (int)n; g_ent_n++;
 	return 1;
 }
+static void leg_log(void)
+{
+	/* H2N_LEGLOG=<ticks>: every so many ticks, the animation the first player's body is in (for a report of legs that
+	   keep a walking pose): the unit's animation state (its offset is the word at +0x12A of the object) - the names it
+	   holds at +0x70 and the start of its first two channels - and the pose itself, in numbers that do not change when
+	   the body moves or turns as a whole: how far its nodes lie from the first one, added up; how far the lowest lies
+	   below it; and, of the nodes below it, how far the hindmost and the foremost lie along the body's forward line */
+	static int every = -1;
+	if (every < 0) every = h2n_env_int("H2N_LEGLOG", 0);
+	if (every > 0)
+	{
+		DWORD parent, unit = local_unit(0, &parent), obj = unit != 0xffffffffu ? object_of(unit) : 0, tick = U32(U32(GAME_TIME) + 8);
+		if (obj && !(tick % (DWORD)every))
+		{
+			DWORD st = obj + (DWORD)(int)*(const short *)(ULONG_PTR)(obj + 0x12A);
+			DWORD n = U16(obj + 0x114) / 0x34u, m = obj + U16(obj + 0x116), k;
+			float spread = 0.0f, lowest = 0.0f, back = 0.0f, front = 0.0f, fx = F32(obj + 0x70), fy = F32(obj + 0x74);
+			for (k = 1; k < n && n < 256; k++)
+			{
+				float dx = F32(m + k * 0x34u + 0x28) - F32(m + 0x28), dy = F32(m + k * 0x34u + 0x2C) - F32(m + 0x2C), dz = F32(m + k * 0x34u + 0x30) - F32(m + 0x30), along = dx * fx + dy * fy;
+				spread += __builtin_sqrtf(dx * dx + dy * dy + dz * dz);
+				if (dz < lowest) lowest = dz;
+				if (dz < -0.02f) { if (along < back) back = along; if (along > front) front = along; }
+			}
+			h2n_log("       legs: tick %u at %.3f %.3f %.3f; names %08x %08x %08x %08x; channels %08x %08x %08x %08x | %08x %08x %08x %08x; pose of %u nodes: spread %.4f, lowest %.4f, legs from %.4f to %.4f; object flags %08x\n",
+				(unsigned)tick, F32(obj + 0x64), F32(obj + 0x68), F32(obj + 0x6C), (unsigned)U32(st + 0x70), (unsigned)U32(st + 0x74), (unsigned)U32(st + 0x78), (unsigned)U32(st + 0x7C),
+				(unsigned)U32(st), (unsigned)U32(st + 4), (unsigned)U32(st + 8), (unsigned)U32(st + 12), (unsigned)U32(st + 0x20), (unsigned)U32(st + 0x24), (unsigned)U32(st + 0x28), (unsigned)U32(st + 0x2C),
+				(unsigned)n, spread, lowest, back, front, (unsigned)U32(obj + 4));
+		}
+	}
+}
 static void snapshot(void)
 {
 	DWORD time = U32(GAME_TIME), pool = U32(OBJECTS), data, count, i, fp, ud[4], up[4];
 	int u, pass, cine;
 	g_valid = 0;
+	if (pointer(time) && pointer(pool)) leg_log();
 	if (!ip_on() || !pointer(time) || !pointer(pool)) return;
 	if (!g_prev)
 	{
@@ -1036,7 +1079,7 @@ static void trace_vehicles(void)        /* every 10 s: each vehicle's Havok comp
 	}
 }
 extern _Bool __attribute__((fastcall)) game_periodic_layer_active(long object) __asm__("?unit_animation_periodic_layer_active@@YI_NJ@Z");
-extern _Bool __attribute__((fastcall)) game_function_10edd0(long object) __asm__("?function_10edd0@@YI_NJ@Z");
+extern _Bool __attribute__((fastcall)) game_function_10edd0(long object) __asm__("?unit_animation_channel_blend_active@@YI_NJ@Z");
 static void trace_render_only(void)     /* (H2N_INTERP=3) once per biped or creature: its render-only nodes and the draw's overlay paths */
 {
 	static DWORD seen[64];
@@ -1266,7 +1309,7 @@ static void trace_frame(void)
 #define PARTICLE_SYSTEMS H2N_VA(0x510C74u, 0x51df74u)  /* -> the particle systems (0x54 each: +0x18 its effect, +0x30 its first location, +0x48 the system it rides) */
 #define PARTICLE_PLACES H2N_VA(0x51EC8Cu, 0x52d71cu)   /* -> the particle locations (0x34 each: +2 first person, +4 first emitter, +0xC next, +0x10 position) */
 #define EMITTERS        H2N_VA(0x51EC88u, 0x52d718u)   /* -> the particle emitters (0x4C each: +8 next, +0x10 forward, left, up, +0x34 position) */
-extern char first_person_camera[] __asm__("?function_23c110@@YGXPAX0PAUs_observer_command@@@Z");   /* (our 0x23c110) */
+extern char first_person_camera[] __asm__("?camera_apply_player_look@@YGXPAX0PAUs_observer_command@@@Z");   /* (our 0x23c110) */
 #define CA_LOG_WORDS 3072
 #define CA_ENTRY(w) ((w) + 4u)           /* a block of w words in the log: its owner, the owner's first word, the address, the words, the count */
 #define CA_YOURS 0x8000u                 /* in the slot map: the entry is yours */
@@ -1634,6 +1677,7 @@ static void trace_particles(void)        /* (H2N_INTERP=3, test) in a cutscene, 
  * s10l: the instances' fade and the objects' level of detail run as retail's code (0x133520 is routed to retail, and
  * 0x4bcc0 is reached only from retail's 0x4b5d0), so the source's lines there were never reached and both stayed the
  * game's own; h2n_lods_retail() below puts the mod's two hooks into retail's code at the mod's two places. */
+static int g_objects_far = -1;   /* (sg8: h2n_objects_far, further down) */
 static int g_lods_on = -1;        /* (s10u: outside the function - Unlock Performance can change while the game runs) */
 #define on g_lods_on
 int __cdecl h2n_lods(void)
@@ -1996,6 +2040,7 @@ void __cdecl h2n_animation_resource(long resource, long size, void *data)
 }
 void __cdecl h2n_ip_tick_before(void)
 {
+	sg_tick_before();                             /* (sg1) the Spooky Ghost Menu's per-tick work (its ip_tick_before without the snapshot, which is below) */
 	aim_log();                                    /* (H2N_AIMLOG=1 only: where the shots go) */
 	LONGLONG t0 = ip_clock();
 	h2n_perf_tick();
@@ -2025,6 +2070,7 @@ void __cdecl h2n_ip_draw_before(void)
 {
 	static double logged;
 	LONGLONG t0;
+	sg_draw_before();                             /* (sg1) the Spooky Ghost Menu's work before a frame is drawn */
 	h2n_perf(4);                                  /* (s9q: the draw starts) */
 	t0 = ip_clock();
 	g_ptc_hold = (unsigned char)ip_on();
@@ -2079,9 +2125,179 @@ void __cdecl h2n_ip_particle(void *system)       /* before a particle system's u
  * the rocket launcher's animation fix (its place in retail's code stays once taken: the hook asks g_rk_on itself; data
  * already changed keeps the change until the game loads it again). The in-between frames ask h2n_unlock_wanted() every
  * frame and put back what they blended whatever the setting is by then. */
+/* ---- (sg5) HCM's uncap fixes for Halo 2 (HaloCheckpointManager, Harc's Build: UncapRenderSections.cpp,
+ * UncapVisibilityLimits.cpp), with Unlock Performance (H2N_UNCAP=0 leaves them out). HCM patches the MCC version's
+ * compiled code; here the same limits are in the game's source, which asks these:
+ *  - h2n_sections_limit(): how many things the game may list to draw in a frame ("render sections") - 850, the game's
+ *    own, or 4096. The arrays are always the larger size (material_records_storage.h; the storage is helpers.S's);
+ *    function_2cbf0 (retail 0x2cbf0) checks this number where it had 850.
+ *  - h2n_uncap(): on or off - function_1332b0 (0x1332b0: a full part-mask pool answers "none", so every part is drawn,
+ *    instead of the pool's start - HCM's companion); the visibility lists after the clusters' hold 2048 instead of
+ *    64 / 256 / 384 (camera) and 128 / 96 (shadows) (unknown_1321f0.cpp h2n_list_limits, set whenever the lists are
+ *    emptied, so it follows the setting within a frame).
+ *  - h2n_render_states(): the "cached object render states" (256 in the game's own memory) are 2048 in a block of the
+ *    layer's own; the game is pointed at one or the other when a map starts (function_2b540, 0x2b540, which empties
+ *    the pool), so this one follows the setting at the next map. The game's own pool stays where it is, so the saved
+ *    game state has the same layout either way. */
+static int g_uncap_on = -1;
+long __cdecl h2n_uncap(void)
+{
+	if (g_uncap_on < 0)
+	{
+		g_uncap_on = h2n_unlock_wanted() && h2n_env_int("H2N_UNCAP", 1) ? 1 : 0;
+		if (g_uncap_on) h2n_log("       Uncapped limits (H2N_UNLOCK): 4096 render sections (850), 255 clusters in a view's region (128), 2048 entries in the visibility lists, 2048 cached object render states (256, from the next map)\n");
+	}
+	return g_uncap_on;
+}
+long __cdecl h2n_sections_limit(void) { return h2n_uncap() ? 4096 : 850; }
+/* (sg8) the frame's render memory (the game's g_487b18: a count, then 0x27000 bytes; every object drawn takes 48 bytes
+ * a node from it and is not drawn that frame when it is full). Left the game's own - the XBE's code names it in too
+ * many places to move it safely yet - but the log says how full it gets. */
+#define h2n_render_memory_storage ((const char *)(ULONG_PTR)H2N_VA(0x487b18u, 0x494338u))
+/* (sg8) objects never faded out or left out by distance (function_4baf0, retail 0x4baf0: a model's own fade and cut-off
+ * distances) - with Unlock Performance, as Increased LODs does for the instances (H2N_OBJFADE=1 keeps the game's own) */
+long __cdecl h2n_objects_far(void)
+{
+	if (g_objects_far < 0)
+	{
+		g_objects_far = h2n_unlock_wanted() && !h2n_env_int("H2N_OBJFADE", 0) ? 1 : 0;
+		if (g_objects_far) h2n_log("       objects (H2N_UNLOCK): never faded out or left out by their distance\n");
+	}
+	return g_objects_far;
+}
+static long g_render_memory_peak;
+void __cdecl h2n_render_memory_note(void) { long n = *(const long *)h2n_render_memory_storage; if (n > g_render_memory_peak) g_render_memory_peak = n; }
+
+/* (sg6) HCM's third fix, the cluster limit (UncapClusterLimit.cpp): a view's region takes 255 clusters instead of 128
+ * (include/h2n_region.h in the decompilation's patch says what changes in the source). */
+long __cdecl h2n_region_cluster_limit(void) { return h2n_uncap() ? 255 : 128; }
+/* an item's set of clusters, 8 words an item, 512 items a pool (the game: 4 words, inside the pool). A pool is one of
+ * the game's visibility collections (camera, shadows, the menu's model view): each gets its block the first time. */
+unsigned long *__cdecl h2n_item_bits(const void *pool)
+{
+	static struct { const void *pool; unsigned long *bits; } t[8]; int i;
+	for (i = 0; i < 8 && t[i].pool; i++) if (t[i].pool == pool) return t[i].bits;
+	if (i == 8) i = 7;
+	t[i].pool = pool; if (!t[i].bits) t[i].bits = (unsigned long *)h2n_calloc(512u * 8u * 4u);
+	return t[i].bits;
+}
+/* (sg6) Spooky Ghost's Larger Caches (the mod's 6i.191 / 6i.194, for a 128 MB console), with Unlock Performance
+ * (H2N_BIGCACHE=0 leaves it out; H2N_GEOCACHE_MB sets the geometry cache's size, 8 to 32). The game cuts its caches from
+ * the top of one region at each level load - geometry 6.5 or 7 MB, animation 3 or 4 - and the texture cache gets what
+ * is left. As in the mod, the two caches' set-up (function_12d9f0, retail 0x12d9f0; animation_cache_memory_initialize,
+ * 0x123230) takes a block of the layer's instead, from the memory above the console's 64 MB (physmem.c), kept for the
+ * session: geometry 16 MB (the mod's size), animation the game's own size. The texture cache gains what they leave.
+ * Asked at each level load, so the setting is followed from the next one. */
+/* (sg7) how many blocks the texture cache and the geometry cache may hold - textures and models loaded at once. The game:
+ * 512 each (the "xbox texture" / "xbox geometry" tables and their caches' lists, made once when the game starts). With
+ * Unlock Performance: 4096 (H2N_CACHEBLOCKS=512..8192). Your Metropolis checkpoint needs more than 512 textures in one
+ * view: the list was full and about 60 textures a second could not be loaded - the pop-in. Asked once, at the start. */
+long __cdecl h2n_cache_blocks(void)
+{
+	static long n;
+	if (!n)
+	{
+		n = 512;
+		if (h2n_unlock_wanted() && h2n_env_int("H2N_BIGCACHE", 1)) { n = h2n_env_int("H2N_CACHEBLOCKS", 4096); if (n < 512 || n > 8192) n = 4096; }
+		if (n != 512) h2n_log("       Larger Caches (H2N_UNLOCK): the texture cache and the geometry cache hold %ld blocks each (the game's: 512)\n", n);
+	}
+	return n;
+}
+void *__cdecl h2n_contig_alloc(unsigned size);
+void *__cdecl h2n_cache_block(long which, long *bytes)
+{
+	/* (sg8) which: 0 geometry, 1 animation, 2 texture. With the layer's larger memory (224 MB, physmem.c): geometry 48 MB,
+	 * animation 16 MB, texture 80 MB - the texture cache then leaves the game's region too. With 128 MB: as sg6 - geometry
+	 * 16 MB, animation at the game's size, the texture cache the game's own (what its region has left).
+	 * H2N_GEOCACHE_MB / H2N_ANIMCACHE_MB / H2N_TEXCACHE_MB set them (0: the game's own). */
+	static void *block[3]; static long size[3]; static int said[3] = { -1, -1, -1 };
+	static const char *const name[3] = { "geometry", "animation", "texture" }, *const env[3] = { "H2N_GEOCACHE_MB", "H2N_ANIMCACHE_MB", "H2N_TEXCACHE_MB" };
+	int on = h2n_unlock_wanted() && h2n_env_int("H2N_BIGCACHE", 1), large = h2n_phys_size() > 0x08000000u;
+	long game = *bytes, mb;
+	if (which < 0 || which > 2) return NULL;
+	mb = h2n_env_int(env[which], which == 0 ? (large ? 48 : 16) : which == 1 ? (large ? 16 : 4) : (large ? 80 : 0));
+	if (mb < 0 || mb > 128) mb = 0;
+	if (on && mb && !block[which]) { block[which] = h2n_contig_alloc((unsigned)(mb << 20)); size[which] = mb << 20; }
+	if (!on || !mb || !block[which])
+	{
+		if (said[which] != 0) { said[which] = 0; if (on && mb) h2n_log("       Larger Caches: no memory for the %s cache - the game's own\n", name[which]); }
+		return NULL;
+	}
+	if (which == 1 && !large) size[1] = game;                      /* (sg6: the animation cache keeps the game's size in the 4 MB block) */
+	*bytes = size[which];
+	if (said[which] != 1) { said[which] = 1; h2n_log("       Larger Caches (H2N_UNLOCK): the %s cache in a block of its own, %ld KB (the game's: %ld KB of its region)\n", name[which], size[which] >> 10, game >> 10); }
+	return block[which];
+}
+/* the caches' side of that note: the game's cache code (unknown_13d170.cpp) reports each block taken or thrown out */
+static struct cache_note { char name[32]; long taken, taken_pages, out, out_full, failed, pages, shift, blocks, maximum; } g_cache_note[6];
+void __cdecl h2n_cache_event(const char *name, long what, long pages, long page_count, long page_shift, long blocks, long maximum)
+{
+	struct cache_note *c = NULL; int i;
+	for (i = 0; i < 6; i++) { if (!g_cache_note[i].name[0]) { strncpy(g_cache_note[i].name, name, 31); c = &g_cache_note[i]; break; } if (!strncmp(g_cache_note[i].name, name, 31)) { c = &g_cache_note[i]; break; } }
+	if (!c) return;
+	if (what == 0) c->out++; else if (what == 1) c->out_full++; else if (what == 2) c->failed++; else { c->taken++; c->taken_pages += pages; }
+	c->pages = page_count; c->shift = page_shift; c->blocks = blocks; c->maximum = maximum;
+}
+static void cache_notes(void)
+{
+	int i;
+	for (i = 0; i < 6 && g_cache_note[i].name[0]; i++)
+	{
+		struct cache_note *c = &g_cache_note[i];
+		if (c->taken + c->out + c->failed)
+			h2n_log("       %s these 5 seconds: %ld blocks taken (%ld KB), %ld thrown out (%ld of them because its list of %ld blocks was full), %ld could not be placed; now %ld of %ld blocks, the cache %ld KB\n",
+				c->name, c->taken, (long)(((long long)c->taken_pages << c->shift) >> 10), c->out, c->out_full, c->maximum, c->failed, c->blocks, c->maximum, (long)(((long long)c->pages << c->shift) >> 10));
+		c->taken = c->taken_pages = c->out = c->out_full = c->failed = 0;
+	}
+}
+/* what the log says about the limits: function_2cb30 (the start of a frame's list of sections) hands over how full
+ * the frame before was. A line (at most one every 5 seconds) while any of the game's own limits is reached. */
+void __cdecl h2n_uncap_peaks(long camera_sections, long sections, long materials, const void *pool)
+{
+	static long peak[11]; static DWORD last; static const long game[11] = { 850, 128, 512, 127, 63, 255, 383, 512, 512, 192, 150 };
+	const unsigned char *p = (const unsigned char *)pool; long v[11]; int i, hit = 0; DWORD now;
+	if (!p) return;
+	v[0] = sections > camera_sections ? sections : camera_sections;
+	{
+		const unsigned char *region = *(const unsigned char *const *)p;
+		v[1] = region ? *(const short *)(region + 0xa6c) : 0;                     /* the region's clusters */
+		v[2] = region ? *(const short *)(region + 0x2870) : 0;                    /* its volumes (h2n_region.h) */
+	}
+	for (i = 0; i < 4; i++) { const unsigned char *l = *(const unsigned char *const *)(p + 0xc + i * 4); v[3 + i] = l ? *(const unsigned short *)(l + 4) : 0; }
+	v[7] = *(const unsigned short *)(p + 0xa5c);                                  /* part-mask words */
+	v[8] = *(const unsigned short *)(p + 0xa5e);                                  /* items with a cluster set */
+	v[9] = materials;
+	v[10] = g_render_memory_peak >> 10; g_render_memory_peak = 0;                 /* the frame's render memory, KB (read when a frame is shown) */
+	for (i = 0; i < 11; i++) { if (v[i] > peak[i]) peak[i] = v[i]; if (peak[i] >= game[i]) hit = 1; }
+	now = GetTickCount();
+	if (last && now - last < 5000) return;
+	cache_notes();
+	if (!hit) { last = now; return; }
+	last = now;
+	h2n_log("       limits, most in a frame these 5 seconds (the game's own limit): render sections %ld (850), region clusters %ld (128), volumes %ld (512), lists: clusters %ld (127) lights %ld (63) objects %ld (255) instances %ld (383), part-mask words %ld (512), items with a cluster set %ld (512), object materials %ld (192), render memory %ld KB (156)%s\n",
+		peak[0], peak[1], peak[2], peak[3], peak[4], peak[5], peak[6], peak[7], peak[8], peak[9], peak[10], h2n_uncap() ? "" : " - Unlock Performance is off, so the game's limits hold");
+	for (i = 0; i < 11; i++) peak[i] = 0;
+}
+void *__cdecl h2n_render_states(void *current, long bytes, long *fresh)
+{
+	static void *game, *large; static int told = -1;
+	*fresh = 0;
+	if (current != large || !large) game = current;            /* the game's own pool (function_3d270 makes it) */
+	if (!h2n_uncap() || !game) { if (told == 1) h2n_log("       cached object render states: the game's own 256 again\n"); told = 0; return game; }
+	if (!large)
+	{
+		large = h2n_calloc((unsigned)bytes);                    /* (the layer's own allocation, zeroed) */
+		if (!large) return game;
+		*fresh = 1;
+	}
+	if (told != 1) h2n_log("       cached object render states: 2048 (the layer's own block)\n");
+	told = 1;
+	return large;
+}
+
 void __cdecl h2n_unlock_changed(void)
 {
-	g_lods_on = -1; g_dd_tenths = -1; g_rk_on = -1;
+	g_lods_on = -1; g_dd_tenths = -1; g_rk_on = -1; g_uncap_on = -1; g_objects_far = -1;
 	h2n_lods_retail();
 	h2n_animation_retail();
 }
@@ -2092,7 +2308,9 @@ void __cdecl h2n_unlock_changed(void)
  * where the player sits in a vehicle seat that has its own - divided by the zoom's magnification, slowed by the unit's
  * stun, mixed with the aim assist's pull, times the frame's seconds; function_186ab0 then adds the result to the
  * player's facing (function_187510, with the seat's and the pitch's limits) unless a menu has the controller.
- * Both functions run as the game's own code here, so the mouse comes in around retail's call (helpers.S h2n_look_hook,
+ * (b71: both are matched and run as the source's code: the same calls are in the source - h2native: in
+ * player_control_action_builder.cpp and player_control_gamepad_input.cpp. Where the XBE's copies run, as before:)
+ * Both functions run as the game's own code there, so the mouse comes in around retail's call (helpers.S h2n_look_hook,
  * put at retail's 0x186b16 by h2n_look_retail below), the way Halo 2 for Windows Vista has it inside the same function
  * (its 0x4917bf; read from the user's own copy): the mouse's movement is a look rate of its own, scaled by a vehicle
  * seat's own turn rate over the default (120 and 60 degrees a second: a seat's slower turn slows the mouse too) and by

@@ -241,3 +241,16 @@ _h2n_assist_hook:
 	popl %ecx
 1:	popfl
 	ret $4
+
+/* ---- (sg5) the list of things to draw ("render sections"): the game's arrays at their larger size
+ * (include/material_records_storage.h in the decompilation's patch: 4096 + 32 entries instead of 850), so no longer at
+ * the console's address. g_depth_groups_storage is the same memory as its positions.entries (the header checks both
+ * numbers). build3.sh leaves these two names out of the tables of console addresses. ---- */
+	.bss
+	.balign 16
+	.globl "?g_material_records_storage@@3Us_material_records_storage@@A"
+"?g_material_records_storage@@3Us_material_records_storage@@A":
+	.space 142292
+	.balign 16
+	.globl "?g_depth_groups_storage@@3Us_depth_groups_storage@@A"
+	.set "?g_depth_groups_storage@@3Us_depth_groups_storage@@A", "?g_material_records_storage@@3Us_material_records_storage@@A" + 141136

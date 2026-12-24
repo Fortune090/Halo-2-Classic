@@ -39,7 +39,7 @@ void h2n_write_stop_file(EXCEPTION_POINTERS *e, const char *reason);
 void gx_request_trace(void);
 static const char *g_keyfile;
 static long g_keyfile_offset;
-static int g_keyfile_looked, g_live_polls, g_live_hold, g_live_analog = -1, g_live_stick = -1, g_live_port;
+static int g_keyfile_looked, g_live_polls, g_live_hold, g_live_analog = -1, g_live_analog2 = -1, g_live_stick = -1, g_live_port;   /* (st1, tests) g_live_analog2: "black+white" - a second analog button held with the first */
 static int g_live_shots;                    /* "name*N+shots": every frame of the hold saved too (for testing here) */   /* g_live_port: "2:a" presses port 2's A */
 static unsigned g_live_button;
 static volatile LONG g_mouse_tdx, g_mouse_tdy;  /* (tests) mouse counts from the key file: "mouse <dx> <dy>" */
@@ -48,6 +48,7 @@ static void apply_press(h2n_pad *pad, int *lx, int *ly, int *rx, int *ry)
 {
 	pad->buttons |= g_live_button;
 	if (g_live_analog >= 0) pad->analog[g_live_analog] = 255;
+	if (g_live_analog2 >= 0) pad->analog[g_live_analog2] = 255;
 	switch (g_live_stick)
 	{
 	case 0: *ly += 32767; break; case 1: *ly -= 32767; break; case 2: *lx -= 32767; break; case 3: *lx += 32767; break;
@@ -96,7 +97,7 @@ static void live_presses(h2n_pad *pad, int *lx, int *ly, int *rx, int *ry, unsig
 		g_live_shots = 0;
 		if ((star = strstr(line, "+shots")) != NULL) { *star = 0; g_live_shots = 1; }
 		if ((star = strchr(line, '*')) != NULL) { *star = 0; g_live_hold = atoi(star + 1); if (g_live_hold < 1) g_live_hold = 1; }
-		g_live_button = 0; g_live_analog = -1; g_live_stick = -1; g_live_port = 0;
+		g_live_button = 0; g_live_analog = -1; g_live_analog2 = -1; g_live_stick = -1; g_live_port = 0;
 		if (line[0] >= '1' && line[0] <= '4' && line[1] == ':') { g_live_port = line[0] - '1'; memmove(line, line + 2, strlen(line + 2) + 1); }
 		if (!strcmp(line, "shot")) { gx_request_shot(); return; }
 		if (!strcmp(line, "memory")) { h2n_write_stop_file(NULL, "asked for in the key file"); h2n_log("       h2classic_stop.bin written on request (the run goes on)\n"); return; }
@@ -112,7 +113,16 @@ static void live_presses(h2n_pad *pad, int *lx, int *ly, int *rx, int *ry, unsig
 		if (!strcmp(line, "sun")) { extern void __cdecl h2n_test_face_sun(void); h2n_test_face_sun(); h2n_log("       controller: \"sun\" from the key file at frame %u\n", h2n_frames()); return; }   /* (testing only) */
 		if (!strcmp(line, "widefix0") || !strcmp(line, "widefix1")) { extern void __cdecl h2n_test_widefix(int on); h2n_test_widefix(line[7] == '1'); h2n_log("       controller: \"%s\" from the key file at frame %u\n", line, h2n_frames()); return; }   /* (testing only) */
 		if (!strcmp(line, "tracewindow")) { extern void __cdecl h2n_trace_window_start(void); h2n_trace_window_start(); return; }   /* as F9 */
-		for (i = 0; i < sizeof(g_names) / sizeof(g_names[0]); i++) if (!strcmp(line, g_names[i].name)) { g_live_button = g_names[i].button; g_live_analog = g_names[i].analog; }
+		{	/* (sg1, tests) "back+up": several names held together - each one's button; one of them may be an analog button */
+			char part[16]; const char *q = line;
+			while (*q)
+			{
+				unsigned n = 0;
+				while (*q && *q != '+' && n < 15) part[n++] = *q++;
+				part[n] = 0; if (*q == '+') q++;
+				for (i = 0; i < sizeof(g_names) / sizeof(g_names[0]); i++) if (!strcmp(part, g_names[i].name)) { g_live_button |= g_names[i].button; if (g_names[i].analog >= 0) { if (g_live_analog >= 0 && g_live_analog != g_names[i].analog) g_live_analog2 = g_names[i].analog; else g_live_analog = g_names[i].analog; } }
+			}
+		}
 		for (i = 0; i < 8; i++) if (!strcmp(line, sticks[i])) g_live_stick = (int)i;
 		if (!g_live_button && g_live_analog < 0 && g_live_stick < 0) { h2n_log("       controller: \"%s\" in the key file is not a name this build knows\n", line); return; }
 		h2n_log("       controller: \"%s\" from the key file at frame %u\n", line, h2n_frames());

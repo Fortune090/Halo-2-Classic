@@ -7,7 +7,12 @@
  * that is ours (64 MB), for what the Xbox's Direct3D would take from contiguous memory (frame buffers, created textures). */
 #include "h2n.h"
 
-#define PHYS_SIZE   0x08000000u            /* 128 MB, as on an upgraded console */
+/* (sg8) 224 MB where both views can be placed (the caches of Unlock Performance's Larger Caches live above the console's
+ * 64 MB; a pointer the game ORs 0xF0000000 into can name 256 MB at most), else 128 MB, as on an upgraded console.
+ * H2N_PHYS_MB=128..224 says which to try. */
+static unsigned g_phys_size = 0x08000000u;
+#define PHYS_SIZE   g_phys_size
+#define PHYS_LARGE  0x0e000000u
 #define PHYS_VIEW   0x80000000u
 #define PHYS_ALIAS  0xf0000000u
 #define ARENA_FIRST 0x04000000u            /* above the console's 64 MB */
@@ -72,8 +77,31 @@ static LONG CALLBACK alias_handler(EXCEPTION_POINTERS *e)
 void h2n_tell_user(const char *text);
 static void __cdecl physmem_init(void)
 {
-	HANDLE mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT, 0, PHYS_SIZE, NULL);
-	void *view = mapping ? MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, PHYS_SIZE, (void *)PHYS_VIEW) : NULL;
+	HANDLE mapping; void *view;
+	const char *asked = getenv("H2N_PHYS_MB"); unsigned want = asked && atoi(asked) >= 128 && atoi(asked) <= 224 ? (unsigned)atoi(asked) << 20 : PHYS_LARGE;
+	if (want > 0x08000000u)
+	{
+		/* the larger memory only if both views fit (or it was asked for by name) */
+		mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT, 0, want, NULL);
+		view = mapping ? MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, want, (void *)PHYS_VIEW) : NULL;
+		if (view)
+		{
+			void *alias = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, want, (void *)PHYS_ALIAS);
+			if (alias || asked)
+			{
+				g_phys_size = want; g_alias = alias != NULL;
+				if (!g_alias) AddVectoredExceptionHandler(1, alias_handler);
+				InitializeCriticalSection(&g_arena_lock);
+				g_blocks = calloc(1, sizeof(*g_blocks));
+				g_blocks->offset = ARENA_FIRST; g_blocks->size = PHYS_SIZE - ARENA_FIRST;
+				return;
+			}
+			UnmapViewOfFile(view);
+		}
+		if (mapping) CloseHandle(mapping);
+	}
+	mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT, 0, PHYS_SIZE, NULL);
+	view = mapping ? MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, PHYS_SIZE, (void *)PHYS_VIEW) : NULL;
 	if (!view)
 	{
 		char text[300];
@@ -92,6 +120,7 @@ static void __cdecl physmem_init(void)
 }
 __attribute__((section(".CRT$XCC"), used)) static void (__cdecl *const physmem_init_entry)(void) = physmem_init;
 int h2n_physmem_alias(void) { return g_alias; }
+unsigned h2n_phys_size(void) { return g_phys_size; }            /* (sg8) 128 or 224 MB */
 
 /* memory the Xbox's Direct3D would allocate itself; 4 KB granular, zeroed */
 void *__cdecl h2n_contig_alloc(unsigned size)

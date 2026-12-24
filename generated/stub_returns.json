@@ -89,5 +89,6 @@
 "_XOnlineTeamMemberRemove@36": 2147500037,
 "_XOnlineTeamMemberSetProperties@40": 2147500037,
 "_XOnlineTeamMembersEnumerate@28": 2147500037,
-"_XOnlineTeamMembersEnumerateGetResults@12": 2147500037
+"_XOnlineTeamMembersEnumerateGetResults@12": 2147500037,
+"_XOnlineStorageGetProgress@16": 2147500037
 }

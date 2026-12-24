@@ -155,6 +155,7 @@ void __cdecl h2n_stub_hit(unsigned index)
 void __cdecl h2n_lods_retail(void);
 void __cdecl h2n_animation_retail(void);
 void __cdecl h2n_look_retail(void);
+void sg_init(void);                      /* sg/sg_hooks.c */
 void h2n_load_retail_code(const BYTE *xbe, size_t size);
 int h2n_retail_code_loaded(void);
 static DWORD crc32_of(const unsigned char *p, size_t n);
@@ -302,7 +303,7 @@ void h2n_title_keys(const unsigned char *xbe, size_t size);
  * wrong members) - each now ours, compiled from main_menu.cpp with six items. Each table is recognised first by an entry
  * that must already be ours (the list's text, slot 20; the screen's v19, slot 19); if either is not, EXIT is left out
  * and the menu is retail's five items' layout with six records (the sixth reached by scrolling). */
-extern char g_main_menu_list_text[] __asm__("?v20@c_main_menu_list@@UAEXPAVc_class_1a2c81@@J@Z");
+extern char g_main_menu_list_text[] __asm__("?v20@c_main_menu_list@@UAEXPAVc_ui_widget@@J@Z");
 extern char g_main_menu_screen_shown[] __asm__("?v19@c_main_menu_screen@@UAEXXZ");
 extern char g_main_menu_list_delete[] __asm__("??_Gc_main_menu_list@@UAEPAXI@Z");
 extern char g_main_menu_screen_delete[] __asm__("??_Gc_main_menu_screen@@UAEPAXI@Z");
@@ -405,6 +406,7 @@ static void load_retail_data(const char *xbe_path)
 	h2n_lods_retail();                      /* (s10l) Increased LODs in retail's code: the instances' fade, the objects' level of detail */
 	h2n_animation_retail();                 /* (s10m) the rocket launcher's animation fix in retail's code as well */
 	h2n_look_retail();                      /* (s10v) the mouse: retail's look and aim assist calls go through the layer */
+	sg_init();                              /* (sg1) the Spooky Ghost Menu: on or off (H2N_SPOOKY), its call sites in the XBE's own code */
 	h2n_title_keys(xbe, (size_t)size);      /* the keys saved files are signed with come from the certificate in the XBE */
 	if (h2n_env_int("H2N_SKIPATTRACT", 0) && h2n_retail_code_loaded() && *(BYTE *)H2N_VA(0x223a21, 0x22a431) == 0x55)
 	{	/* s9w: no attract movie when the menu stands idle: retail's attract_mode_play_movie (0x223a21, called by 0x1479c3 when
@@ -697,8 +699,8 @@ static void describe_system(void)
 	if (!_stricmp(here, full_disc))
 		h2n_log("    (that is inside the game folder; the game's own files are only ever read)\n");
 }
-void __fastcall game_main(void) __asm__("?function_12190@@YIXXZ");   /* retail 0x12190: the game's own entry */
-extern unsigned char pacing_code[] __asm__("?function_12b0e0@@YIMXZ");   /* retail 0x12b0e0: the frame pacing (see timing.c, H2N_UNLOCK) */
+void __fastcall game_main(void) __asm__("?program_run@@YIXXZ");   /* retail 0x12190: the game's own entry */
+extern unsigned char pacing_code[] __asm__("?main_time_advance_frame@@YIMXZ");   /* retail 0x12b0e0: the frame pacing (see timing.c, H2N_UNLOCK) */
 extern unsigned char h2n_pace_clamp; int h2n_unlock_wanted(void); extern short h2n_refresh; extern unsigned short h2n_pace_min; extern int h2n_follow_display;
 
 static int g_settings_read;
@@ -788,6 +790,8 @@ static void h2n_settings_apply(void)
 		else if (!_stricmp(key, "network")) setting("H2N_XNET", value);
 		else if (!_stricmp(key, "network_peer")) setting("H2N_XNET_PEER", value);
 		else if (!_stricmp(key, "network_port")) setting("H2N_XNET_PORT", value);
+		else if (!_stricmp(key, "spooky_ghost")) setting("H2N_SPOOKY", value);          /* (sg1) the Spooky Ghost Menu: 1 on, 0 off (the default) */
+		else if (!_stricmp(key, "spartan_time")) setting("H2N_SPARTAN", value);          /* (st1) SPARTAN Time Mod: 1 on, 0 off (the default); a switch of its own, with the Spooky Ghost Menu on or off */
 		else if (!_stricmp(key, "network_link")) setting("H2N_XNET_LINK", value);       /* (s10x) lan (the default: players are found by themselves), tunnel (network_peer, network_port) */
 		else if (!_stricmp(key, "network_mac")) setting("H2N_XNET_MAC", value);         /* the console address, aa:bb:cc:dd:ee:ff (otherwise made from this PC) */
 	}
