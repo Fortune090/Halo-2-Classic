@@ -50,7 +50,7 @@ objs = [l.strip() for l in open(NAT + '/objects_r.rsp') if l.strip()]
 # compiled out of line, with a convention of the compiler's choosing) cannot take the same visible name: it gets a name
 # of its own, of the same length, and gen_code15.py's STATIC_COPIES routes it to 1.5's function from the copy's own
 # convention. Each is listed by hand, after reading the copy's body; one that is not listed stops the run.
-STATIC_COPY = {('unknown_29f5b0.obj', '?player_slot_get@@YIPAUs_player_slot_view@@J@Z'): '?player_slot_geT@@YIPAUs_player_slot_view@@J@Z'}
+STATIC_COPY = {('hs_game_evaluators.obj', '?player_slot_get@@YIPAUs_player_slot_view@@J@Z'): '?player_slot_geT@@YIPAUs_player_slot_view@@J@Z'}
 def _defined_globals():
     g = collections.defaultdict(set)
     for p in objs:
