@@ -676,9 +676,16 @@ static void trace_pools(FILE *out, int tick)
 		       index): unknown02 is the pathfinder's stack padding, which holds what the resource cache's allocator
 		       (physical_memory_allocator_reserve, its least-recently-used candidates) left there, and that follows the frames drawn */
 			int actor = each == 0x888 && !strcmp(name, "actor");
+			/* the antennas (flexible_chain.cpp) are stepped by the frame update (game_loop_frame_update ->
+			   antennas_chains_advance_all(frame seconds)) and caught up when drawn, and nothing but their own drawing reads
+			   them: only the header is hashed (salt, fixed, tag, object), not the frame-counted idle_ticks (+6), the
+			   origin (+0x10) or the nodes (+0x1c) */
+			int antenna = !strcmp(name, "antenna");
 			for (k = 0; k + 4 <= bytes; k += 4)
 			{
 				DWORD w = *(const DWORD *)(ULONG_PTR)(data + k), o = k % each;
+				if (antenna && o >= 0x10) continue;
+				if (antenna && o == 4) w &= 0xffffu;
 				if (actor && (o == 0x5b8 || o == 0x5c0 || o == 0x5c8)) w &= 0xffffu;
 				hash ^= w; hash *= 16777619u;
 			}
