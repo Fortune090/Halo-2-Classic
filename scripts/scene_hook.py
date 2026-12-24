@@ -11,7 +11,7 @@ what the layer then calls. The same as this source change to function_2ba10, wit
 Usage: scene_hook.py <obj in> <obj out>      (in place when both are the same file)"""
 import struct, sys
 
-OLD = b'?function_13680@@YIX_N@Z'
+OLDS = (b'?render_view_draw_scene@@YIX_N@Z', b'?function_13680@@YIX_N@Z')   # upstream named function_13680 render_view_draw_scene (Dec 2026)
 NEW = b'@h2n_scene_13680@4'
 
 def main(src, dst):
@@ -30,12 +30,12 @@ def main(src, dst):
             name = bytes(d[strtab + off:d.index(b'\0', strtab + off)])
         else:
             name = bytes(d[o:o + 8]).rstrip(b'\0')
-        if name == OLD:
+        if name in OLDS:
             if found is not None: raise SystemExit('the symbol is there twice')
             found = i
         if name == NEW: raise SystemExit('already done')
         i += 1 + d[o + 17]
-    if found is None: raise SystemExit('no symbol %s' % OLD.decode())
+    if found is None: raise SystemExit('no symbol %s' % ' or '.join(x.decode() for x in OLDS))
     o = symptr + found * 18
     value, section = struct.unpack_from('<Ih', d, o + 8)
     if section != 0: raise SystemExit('the symbol is defined here, not called')

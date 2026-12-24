@@ -342,7 +342,7 @@ static void vblank_fire(void)
  * the game from there on, and a recording (H2N_RECORD) played back out of step after the first load. After 3 seconds one
  * is given whatever the thread does (it may be waiting some other way). */
 extern void __fastcall h2n_wait_vblank_fn(void) __asm__("?main_time_wait_for_vblank@@YIXXZ");
-extern int __fastcall h2n_wait_vblank_next(void) __asm__("?function_12b3c0@@YI_NXZ");     /* (the function after it) */
+extern int __fastcall h2n_wait_vblank_next(void) __asm__("?main_time_is_synced_to_vblank@@YI_NXZ");     /* (the function after it) */
 static int main_busy_not_waiting(LONG late_ms)
 {
 	CONTEXT c;
@@ -383,7 +383,7 @@ extern int h2n_v15;
    button with GetTickCount - the milliseconds a button has been down (its "held" counts, which the game reads to tell a
    tap from a hold) - so a replay saw a press held longer or shorter by the computer's speed. Its call is pointed here:
    the milliseconds of the vertical blanks the game has had, the same each time. */
-extern char g_controller_update[] __asm__("?function_124950@@YIXXZ");
+extern char g_controller_update[] __asm__("?input_update_all@@YIXXZ");
 extern char g_get_tick_count_thunk[] __asm__("_GetTickCount@0");
 static __int64 g_tc_vblanks = -1;
 static DWORD g_tc_now = 0x10000000, g_tc_start = 0x10000000;
@@ -434,13 +434,13 @@ static DWORD clock_read(void *from, int waits)          /* (whole milliseconds a
    came apart. Its calls (and those of the functions that set the clock's base: the sound's start, unpause) are pointed
    at the same vertical-blank clock as the controllers'. */
 extern char g_sound_update_time[] __asm__("?sound_system_update_time@@YIXXZ");
-extern char g_sound_start[] __asm__("?function_125690@@YIXXZ");
-extern char g_sound_set_pause[] __asm__("?function_125a90@@YIXJ@Z");
-extern char g_sound_unpause[] __asm__("?function_125b40@@YIXXZ");
-extern char g_sound_reset[] __asm__("?function_1264c0@@YGXK@Z");          /* (a map or zone load's reset: base = the clock, time = 0) */
-extern char g_sound_pump[] __asm__("?function_125d60@@YIXXZ");            /* (the sound's work while the game waits) */
-extern char g_sound_stop[] __asm__("?function_1257b0@@YIXXZ");            /* (the sound stopped: 300 ms of the clock waited for the fades) */
-extern char g_player_zone_timer[] __asm__("?function_14f0f0@@YIXJ@Z");    /* (a player's starting place's cluster asked for every 250 ms) */
+extern char g_sound_start[] __asm__("?sound_system_reset_for_map@@YIXXZ");
+extern char g_sound_set_pause[] __asm__("?sound_system_pause_or_resume@@YIXJ@Z");
+extern char g_sound_unpause[] __asm__("?sound_system_update@@YIXXZ");
+extern char g_sound_reset[] __asm__("?sounds_after_load@@YGXK@Z");          /* (a map or zone load's reset: base = the clock, time = 0) */
+extern char g_sound_pump[] __asm__("?sound_system_update_while_waiting@@YIXXZ");            /* (the sound's work while the game waits) */
+extern char g_sound_stop[] __asm__("?sound_system_fade_out_and_stop_all@@YIXXZ");            /* (the sound stopped: 300 ms of the clock waited for the fades) */
+extern char g_player_zone_timer[] __asm__("?player_predict_spawn_resources@@YIXJ@Z");    /* (a player's starting place's cluster asked for every 250 ms) */
 static DWORD g_tc_wait;
 static DWORD __stdcall wait_tick_count(void)           /* (a wait on the clock: a millisecond a call, so it ends the same each time) */
 {

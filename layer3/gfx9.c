@@ -5120,7 +5120,7 @@ static void gx_scene_end_now(void)
 	g_scene_on = 0; g_scene_color = NULL; g_scene_depth = NULL;
 }
 /* the game's function_13680 (unknown_01cf50.cpp: void __fastcall function_13680(bool)) and the call that stands in it */
-extern void __fastcall h2n_real_13680(int enabled) __asm__("?function_13680@@YIX_N@Z");
+extern void __fastcall h2n_real_13680(int enabled) __asm__("?render_view_draw_scene@@YIX_N@Z");
 static int rt_recording(void);
 static void rt_scene(int begin);
 void __fastcall h2n_scene_13680(int enabled)

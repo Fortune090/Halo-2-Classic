@@ -1,0 +1,1099 @@
+diff --git a/include/user_interface_lists.h b/include/user_interface_lists.h
+index 392ad66c2..549d1f73a 100644
+--- a/include/user_interface_lists.h
++++ b/include/user_interface_lists.h
+@@ -626,7 +626,7 @@ public:
+ 
+ 	void handle_item(s_controller_reference **controller, long *item);
+ 
+-	c_ui_list_entry items[5];
++	c_ui_list_entry items[6];                 /* (H2Classic s10j: six, the sixth EXIT; retail five) */
+ 	c_list_item_handler handler;
+ };
+ 
+diff --git a/src/animation_cache.cpp b/src/animation_cache.cpp
+index 510ca774e..82a5ff933 100644
+--- a/src/animation_cache.cpp
++++ b/src/animation_cache.cpp
+@@ -157,6 +157,8 @@ void animation_cache_request_resource(s_cache_resource *resource, bool urgent)
+ 	}
+ }
+ 
++extern "C" void __cdecl h2n_animation_resource(long resource, long size, void *data);   /* (H2Classic s10j: the layer, interp.c) */
++
+ /* the resource's data, loading it now (and waiting for it) if it is not
+    loaded */
+ // @retail 0x1237e0
+@@ -189,7 +191,12 @@ void *animation_cache_get_resource(s_cache_resource *resource, long name)
+ 	}
+ 	((s_physical_block *)g_4e3b54->blocks->data)[resource->block_index & 0xffff].time = g_4e3b54->time;
+ 	block = &((s_physical_block *)g_4e3b54->blocks->data)[resource->block_index & 0xffff];
+-	return (void *)(g_animation_cache_memory + (block->offset << g_4e3b54->page_shift));
++	{
++		void *data = (void *)(g_animation_cache_memory + (block->offset << g_4e3b54->page_shift));
++
++		h2n_animation_resource((long)resource, resource->size, data);   /* (H2Classic s10j: the rocket launcher's animation fix) */
++		return data;
++	}
+ }
+ 
+ /* creates the load and request arrays and the physical memory, once */
+diff --git a/src/cutscene_draw.cpp b/src/cutscene_draw.cpp
+index ba7e8ac8d..723d7ea12 100644
+--- a/src/cutscene_draw.cpp
++++ b/src/cutscene_draw.cpp
+@@ -115,6 +115,7 @@ struct s_cutscene_title_definition
+ static __forceinline long real_to_long(real value);
+ 
+ // Draws the letterbox bars, the titles that are showing, with their fade, and the subtitle.
++extern "C" void __cdecl h2n_title_text(const short *rect);   /* h2native s10f: Spooky Ghost's chapter-title fix (layer2/xd3d.cpp) */
+ // @retail 0x13c780
+ void cutscene_draw_overlay(void)
+ {
+@@ -178,7 +179,9 @@ void cutscene_draw_overlay(void)
+ 						g_4e73a0.flags = 1;
+ 						text_set_color(&local_15);
+ 						text_set_shadow_color(&local_16);
++						h2n_title_text((short const *)local_12);   /* h2native s10f: past 16:9 the title's letters to their 16:9 width (the mod's title_text_hook) */
+ 						text_draw_string(local_12, (word const *)local_11, NULL, NULL, 0, 1.0f, 0, NULL);
++						h2n_title_text(NULL);                       /* h2native */
+ 					}
+ 				}
+ 			}
+diff --git a/src/fullscreen_passes.cpp b/src/fullscreen_passes.cpp
+index 2361828f7..e1105a6a6 100644
+--- a/src/fullscreen_passes.cpp
++++ b/src/fullscreen_passes.cpp
+@@ -3555,6 +3555,8 @@ void render_state_set_stencil_mode(short mode);
+ void render_state_set_stipple_mode(short mode);
+ void material_detail_update_scales();
+ void first_person_render_models_update();
++extern "C" void __cdecl h2n_fp_before(void);   /* h2native: layer2/interp.c */
++extern "C" void __cdecl h2n_fp_after(void);
+ void sky_model_build_nodes();
+ void lights_update_distance_fades();
+ void bink_playback_present_frame();
+@@ -3564,6 +3566,7 @@ void render_view_build_visibility(long object);
+ void screen_flash_draw();
+ void hud_draw_for_current_player();
+ class c_render_window;
++extern "C" void __cdecl h2n_ui_window(int on);     /* h2native: the Widescreen Fix for the menus (layer2/xd3d.cpp) */
+ void window_manager_render(long first, long second, c_render_window *window);
+ struct s_view_camera_fields;
+ void view_compute_projection_matrices(s_view_camera_fields const *view, box2f const *clip, byte *out);
+@@ -3590,7 +3593,9 @@ void render_world_view(s_render_camera_viewport const *view, long cluster, long
+     *(byte *)&g_4ba010 = 0; /* address-taken in retail: see above */
+     memcpy(&g_4b9da0, view, 0x74);
+     view_compute_projection_matrices((s_view_camera_fields const *)&g_4b9da0, (box2f const *)sky_color, (byte *)&g_4b9e14);
++    h2n_fp_before();   /* h2native: the first-person legs turned to the view between ticks (layer2/interp.c) */
+     first_person_render_models_update();
++    h2n_fp_after();
+     sky_model_build_nodes();
+     lights_update_distance_fades();
+     s_saved_frame_view frame;
+@@ -3630,6 +3635,8 @@ void render_world_view(s_render_camera_viewport const *view, long cluster, long
+     render_state_set_stipple_mode(0);
+     if (g_4b9ed8 != NONE) hud_draw_for_current_player();
+     screen_flash_draw();
++    h2n_ui_window(1);    /* h2native: the windows - the Widescreen Fix narrows them (layer2/xd3d.cpp) */
+     window_manager_render(NONE, object_index, (c_render_window *)(camera + 0x30));
++    h2n_ui_window(0);    /* h2native */
+     view_stack_pop();
+ }
+diff --git a/src/game_engine_shared_rules.cpp b/src/game_engine_shared_rules.cpp
+index 16128c283..d314701b2 100644
+--- a/src/game_engine_shared_rules.cpp
++++ b/src/game_engine_shared_rules.cpp
+@@ -4542,6 +4542,7 @@ public:
+ #define alternate_score_text_color (g_468c80[1].rgb)
+ 
+ // Draws a name centered above a point of the screen at the given opacity.
++extern "C" void __cdecl h2n_name_text(const short *rect);   /* H2Classic s10t: the Widescreen Fix for a player's name above the head (layer3/xd3d.cpp) */
+ // @retail 0x15e530
+ void __stdcall player_name_draw_label(c_text_string const *text, real alpha, point2f const *point)
+ {
+@@ -4577,7 +4578,9 @@ void __stdcall player_name_draw_label(c_text_string const *text, real alpha, poi
+     bounds.bottom = (short)y;
+     text_set_style(font_index, NONE, 2, 0, &color, &shadow);
+     text_set_color(&color);
++    h2n_name_text((short const *)&bounds);   /* H2Classic s10t: in widescreen the name's letters to their 4:3 width, about the point above the head */
+     text_draw_string(&bounds, (word const *)text, 0, 0, 0, 1.0f, 0, 0);
++    h2n_name_text(NULL);                      /* H2Classic */
+     text_style_clear();
+ }
+ 
+@@ -5016,6 +5019,7 @@ void game_engine_prepare_round(void)
+ extern long g_4e64a8;
+ void solid_rectangle_begin(void);
+ void solid_rectangle_draw(s_short_rectangle const *rectangle, color4f const *color);
++extern "C" void __cdecl h2n_ui_panel(int on);     /* h2native: the Widescreen Fix for the menus (layer2/xd3d.cpp) */
+ void game_engine_scoreboard_draw(long player_index, real alpha);
+ 
+ // Draws the names of players, the black fade and the scoreboard over the view of a local player.
+@@ -5083,7 +5087,7 @@ void game_engine_render_overlay(void)
+             if (intensity > 0.0f)
+             {
+                 real power = pow(intensity, 1.9f);
+-                game_engine_scoreboard_draw(player_index, power);
++                h2n_ui_panel(1);    /* h2native: the score panel, narrowed as the menus (the Widescreen Fix) */ game_engine_scoreboard_draw(player_index, power); h2n_ui_panel(0);
+             }
+         }
+     }
+diff --git a/src/game_loop.cpp b/src/game_loop.cpp
+index eb3853f02..25a239e0c 100644
+--- a/src/game_loop.cpp
++++ b/src/game_loop.cpp
+@@ -73,6 +73,7 @@ void game_loop_tick(void);
+ 
+ /* runs up to tick_count ticks; when an event stops them early, takes the
+    ticks not run off the elapsed seconds */
++extern "C" void __cdecl h2n_ip_tick_before(void);     /* h2native: H2N_UNLOCK's in-between frames (layer2/interp.c) */
+ // @retail 0x137f70
+ void game_loop_run_ticks(long tick_count, real *elapsed_seconds)
+ {
+@@ -81,6 +82,7 @@ void game_loop_run_ticks(long tick_count, real *elapsed_seconds)
+ 	{
+ 		if (main_has_pending_request())
+ 			break;
++		h2n_ip_tick_before();      /* h2native: the in-between frames keep what can move (layer2/interp.c) */
+ 		game_loop_tick();
+ 		ticks_run++;
+ 	}
+diff --git a/src/hud_message_display.cpp b/src/hud_message_display.cpp
+index 18af0639e..53f686eae 100644
+--- a/src/hud_message_display.cpp
++++ b/src/hud_message_display.cpp
+@@ -571,6 +571,19 @@ void hud_measure_message_text(long left, long top, short_rectangle2d *bounds, sh
+ /* draws a local player's HUD messages: the scripted message at the top,
+    the list of messages, then the timed message and the status text at the
+    bottom */
++/* h2native s10g: Spooky Ghost's prompt_box_hook (v2.0.17): the HUD messages' text boxes - the pick-up / vehicle prompt,
++   the messages under it (Checkpoint... done), the status lines at the bottom middle (WELCOME!, GAME OVER) - each
++   between h2n_hud_text_box(1, its rectangle) and h2n_hud_text_box(0): past 16:9 the letters to their 16:9 width about
++   the point the game places the text from (layer2/xd3d.cpp). Every call of 0x1fa30 in 0x24cf66 (the mod's sites
++   0x24d2f3, 0x24d4e3, 0x24d632, 0x24d6bb) goes through h2n_text_box below. */
++extern "C" void __cdecl h2n_hud_text_box(int on, const short *rect);
++static void h2n_text_box(short_rectangle2d *bounds, word const *text)
++{
++	h2n_hud_text_box(1, (short const *)bounds);
++	text_draw_string_in_bounds(bounds, text);
++	h2n_hud_text_box(0, NULL);
++}
++
+ // @retail 0x24cf66
+ void hud_draw_player_messages(long local_player_index)
+ {
+@@ -672,7 +685,7 @@ void hud_draw_player_messages(long local_player_index)
+ 				if (text_string_is_ready(text, g_4e73a0.font))
+ 				{
+ 					hud_measure_message_text(position.x, top, &bounds, &text_bounds, text);
+-					text_draw_string_in_bounds(&bounds, text);
++					h2n_text_box(&bounds, text);
+ 				}
+ 			}
+ 
+@@ -735,21 +748,21 @@ void hud_draw_player_messages(long local_player_index)
+ 					{
+ 						hud_measure_message_text(position.x, top, &bounds, &text_bounds, text);
+ 						message_height = (short)(bounds.bottom - bounds.top);
+-						text_draw_string_in_bounds(&bounds, text);
++						h2n_text_box(&bounds, text);
+ 					}
+ 				}
+ 				else if (text_string_is_ready_as_styled(message->text))
+ 				{
+ 					hud_measure_message_text(position.x, top, &bounds, &text_bounds, message->text);
+ 					message_height = (short)(bounds.bottom - bounds.top);
+-					text_draw_string_in_bounds(&bounds, message->text);
++					h2n_text_box(&bounds, message->text);
+ 				}
+ 			}
+ 			else if (text_string_is_ready_as_styled(message->text))
+ 			{
+ 				hud_measure_message_text(position.x, top, &bounds, &text_bounds, message->text);
+ 				message_height = (short)(bounds.bottom - bounds.top);
+-				text_draw_string_in_bounds(&bounds, message->text);
++				h2n_text_box(&bounds, message->text);
+ 			}
+ 
+ 			top = (short)((real)message_height * view->line_spacing + (real)top);
+@@ -777,7 +790,7 @@ void hud_draw_player_messages(long local_player_index)
+ 			field_24.alpha = new_hud_get_opacity(local_player_index) * fade;
+ 			text_set_style(font, NONE, 2, 0, &color, &field_24);
+ 			if (text_string_is_ready_as_styled(status_player->text_454))
+-				text_draw_string_in_bounds(&bounds, status_player->text_454);
++				h2n_text_box(&bounds, status_player->text_454);
+ 		}
+ 
+ 		bounds.bottom += 0x12;
+@@ -791,7 +804,7 @@ void hud_draw_player_messages(long local_player_index)
+ 		{
+ 			text_set_style(font, NONE, 2, 0, &color, &field_24);
+ 			if (text_string_is_ready(text, g_4e73a0.font))
+-				text_draw_string_in_bounds(&bounds, text);
++				h2n_text_box(&bounds, text);
+ 		}
+ 	}
+ }
+diff --git a/src/interface_bitmap_quad.cpp b/src/interface_bitmap_quad.cpp
+index 7ff37472b..3ac165112 100644
+--- a/src/interface_bitmap_quad.cpp
++++ b/src/interface_bitmap_quad.cpp
+@@ -33,6 +33,8 @@ struct s_widget_bitmap_corner
+ };
+ 
+ // Applies a shader and draws a bitmap region across four supplied screen corners if its texture is ready.
++extern "C" int __cdecl h2n_ui_quad(float const *corners);   /* h2native: the Widescreen Fix (layer2/xd3d.cpp) */
++extern "C" void __cdecl h2n_ui_scope(int on);
+ // @retail 0x22a664
+ void interface_render_textured_widget(s_widget_quad const *quad, s_float_rect const *coordinates,
+ 	long bitmap_index, long sequence, long color)
+@@ -72,6 +74,7 @@ void interface_render_textured_widget(s_widget_quad const *quad, s_float_rect co
+ 		texture_stages_apply();
+ 		vertex_shader_select_global(20);
+ 		vertex_shader_apply_current();
++		int h2n_narrow = h2n_ui_quad((float const *)quad);   /* h2native: an emblem or a box piece in the menus (the Widescreen Fix) */
+ 		D3DDevice_Begin(D3DPT_TRIANGLEFAN);
+ 		D3DDevice_SetVertexDataColor(9, 0xffffffff);
+ 		s_widget_bitmap_corner const *vertex = vertices;
+@@ -85,5 +88,6 @@ void interface_render_textured_widget(s_widget_quad const *quad, s_float_rect co
+ 		} while (--bitmap_index);
+ 
+ 		D3DDevice_End();
++		if (h2n_narrow) h2n_ui_scope(0);
+ 	}
+ }
+diff --git a/src/loading_text_and_views.cpp b/src/loading_text_and_views.cpp
+index ba6a520e5..5d43fe901 100644
+--- a/src/loading_text_and_views.cpp
++++ b/src/loading_text_and_views.cpp
+@@ -135,6 +135,7 @@ void split_screen_place_view(long arg_0, s_grid_pair const *arg_1, s_grid_pair *
+ void split_screen_get_view_bounds(s_view_grid_point const *arg_0, s_view_grid_point const *arg_1,
+ 	s_view_grid_point const *arg_2, short_rect *arg_3, short_rect *arg_4);
+ void view_camera_from_placement(s_view_camera_fields *arg_3, s_camera_placement const *arg_0, s_view_grid_size const *arg_1, s_view_grid_size const *arg_2);
++extern "C" void __cdecl h2n_draw_distance(void *view);   /* h2native: layer2/interp.c */
+ void render_set_split_screen_detail(long arg_0);
+ void cluster_predict_visible_resources(long arg_0);
+ 
+@@ -164,6 +165,7 @@ void render_view_initialize(long arg_0, long arg_1, long arg_2, s_render_view_se
+ 		split_screen_get_view_bounds((s_view_grid_point *)&local_3, (s_view_grid_point *)&local_1,
+ 			(s_view_grid_point *)&local_2, &arg_3->field_b0, &arg_3->field_b8);
+ 		view_camera_from_placement((s_view_camera_fields *)arg_3->field_80, (s_camera_placement *)local_4, (s_view_grid_size *)&local_2, (s_view_grid_size *)&local_1);
++		h2n_draw_distance((void *)arg_3->field_80);   /* h2native: H2N_UNLOCK - Spooky Ghost's Draw Distance (the view's distance scale) */
+ 		render_set_split_screen_detail(arg_4);
+ 		if (g_4e64a0 <= 0)
+ 			g_4e6098 = false;
+@@ -175,6 +177,7 @@ void render_view_initialize(long arg_0, long arg_1, long arg_2, s_render_view_se
+ 		arg_3->field_b0 = g_485a8a.a;
+ 		arg_3->field_b8 = g_485a8a.b;
+ 		view_camera_from_placement((s_view_camera_fields *)arg_3->field_80, (s_camera_placement *)arg_6, 0, 0);
++		h2n_draw_distance((void *)arg_3->field_80);   /* h2native: H2N_UNLOCK - Spooky Ghost's Draw Distance */
+ 	}
+ 	memcpy(arg_3->field_c, arg_3->field_80, sizeof(arg_3->field_c));
+ }
+diff --git a/src/main_loop_frame.cpp b/src/main_loop_frame.cpp
+index 4b33e6b59..cdb8db816 100644
+--- a/src/main_loop_frame.cpp
++++ b/src/main_loop_frame.cpp
+@@ -45,6 +45,11 @@ void game_loop_run_ticks(long arg_1, real *arg_2);
+ void network_send_frame_updates(void);
+ void game_loop_frame_update(real arg_1);
+ void camera_modes_update(real elapsed);
++extern "C" void __cdecl h2n_ip_director_before(void);     /* h2native: H2N_UNLOCK's in-between frames (layer2/interp.c) */
++extern "C" void __cdecl h2n_ip_draw_before(void);
++extern "C" void __cdecl h2n_ip_draw_after(void);
++extern "C" void __cdecl h2n_zoom_hold(void);           /* h2native: layer2/interp.c */
++extern "C" void __cdecl h2n_perf(int point);            /* h2native: layer2/timing.c */
+ void __stdcall camera_observer_update_all(real dt);
+ void rumble_advance_gamepad_effects(real seconds);
+ void render_draw_and_present_frame(void);
+@@ -139,10 +144,13 @@ void main_loop_run_frame(void)
+ 		if (simulation_is_running())
+ 		{
+ 			game_time_compute_frame_ticks(seconds, &elapsed, &ticks);
++			h2n_zoom_hold();               /* h2native: H2N_UNLOCK - the zoom's hold counted by the clock (Spooky Ghost v2.0) */
+ 			player_control_submit_local_actions(seconds, elapsed);
+ 			game_loop_run_ticks(ticks, &elapsed);
++			h2n_perf(2);                   /* h2native: where the frame's time goes (layer2/timing.c) */
+ 			network_send_frame_updates();
+ 			game_loop_frame_update(elapsed);
++			h2n_ip_director_before();      /* h2native: the frame drawn between two ticks - blended before the cameras are built */
+ 			camera_modes_update(seconds);
+ 			camera_observer_update_all(seconds);
+ 			rumble_advance_gamepad_effects(seconds);
+@@ -153,7 +161,9 @@ void main_loop_run_frame(void)
+ 			network_send_frame_updates();
+ 			rumble_clear_all();
+ 		}
++		h2n_ip_draw_before();
+ 		render_draw_and_present_frame();
++		h2n_ip_draw_after();       /* h2native: the game's own state back after the draw */
+ 		sound_system_update();
+ 	}
+ }
+diff --git a/src/main_menu.cpp b/src/main_menu.cpp
+index 05f46c37c..1cd88ca09 100644
+--- a/src/main_menu.cpp
++++ b/src/main_menu.cpp
+@@ -119,7 +119,7 @@ c_main_menu_list::c_main_menu_list(word user_flags) :
+ 	c_ui_item_list(user_flags),
+ 	handler(this, (list_item_method)&c_main_menu_list::handle_item)
+ {
+-	data = user_interface_data_new("main menu list", 5, 4);
++	data = user_interface_data_new("main menu list", 6, 4);   /* (H2Classic s10j: a sixth, EXIT - closes the program) */
+ 	record_pool_activate(data);
+ 	for (long i = 0; i < data->maximum_count; i++)
+ 	{
+@@ -216,6 +216,14 @@ void c_main_menu_list::v20(c_ui_widget *widget, long index)
+ 		case 4:
+ 			string_handle = 0x8000286;
+ 			break;
++		case 5:                              /* (H2Classic s10j) EXIT: the screen's strings have none, so the text itself */
++		{
++			static word exit_text[] = { 'E', 'X', 'I', 'T', 0 };
++			c_ui_text_base *buffer = text->widget_get_text_buffer();
++			if (buffer)
++				buffer->set_text(exit_text);
++			return;
++		}
+ 		default:
+ 			string_handle = NONE;
+ 			break;
+@@ -384,6 +392,8 @@ void main_menu_list_choose_settings(s_controller_reference **controller)
+ 	parameters.load(&parameters);
+ }
+ 
++extern "C" void __cdecl h2n_menu_exit(void);   /* (H2Classic s10j: the layer, gfx9.c) */
++
+ /* runs the chosen main menu item and remembers it */
+ // @retail 0x230827
+ void c_main_menu_list::handle_item(s_controller_reference **controller, long *item)
+@@ -409,6 +419,9 @@ void c_main_menu_list::handle_item(s_controller_reference **controller, long *it
+ 	case 4:
+ 		main_menu_list_choose_settings(controller);
+ 		break;
++	case 5:                                  /* (H2Classic s10j) EXIT: the program closes as when its window is closed */
++		h2n_menu_exit();
++		break;
+ 	}
+ }
+ 
+@@ -447,7 +460,7 @@ void c_main_menu_screen::v19()
+ 		window_manager_sign_out();
+ 		main_menu_request(0);
+ 	}
+-	if (g_main_menu_last_item >= 0 && g_main_menu_last_item < 5)
++	if (g_main_menu_last_item >= 0 && g_main_menu_last_item < 6)   /* (H2Classic s10j: six items) */
+ 		list.select_item((short)g_main_menu_last_item);
+ 	g_main_menu_campaign_chosen = false;
+ }
+diff --git a/src/main_run_and_shut_down.cpp b/src/main_run_and_shut_down.cpp
+index 9f8a3e0dc..60576f5bd 100644
+--- a/src/main_run_and_shut_down.cpp
++++ b/src/main_run_and_shut_down.cpp
+@@ -50,12 +50,14 @@ struct s_subsystem_dispose_view
+ 
+ #define g_440ddc (*( s_subsystem_dispose_view const (*)[68])((byte const *)g_440dd8 + 4))
+ 
++extern "C" int __cdecl h2n_intro_wanted(void);   /* h2native: H2N_SKIPINTRO (layer2/main.c) */
++
+ #pragma inline_depth(0)
+ // Runs the main loop until it is asked to end, then unloads the map and disposes the subsystems in reverse.
+ // @retail 0x12b690
+ void main_loop_run_until_exit(void)
+ {
+-    main_globals.unknown28 = 1;
++    main_globals.unknown28 = h2n_intro_wanted();     /* h2native: retail sets 1 (play the intro) */
+     main_frame_timing_reset();
+     game_start_subsystems();
+     while (!main_globals.unknown2a[1])
+diff --git a/src/new_hud_bitmap_drawing.cpp b/src/new_hud_bitmap_drawing.cpp
+index 2b64a3223..10313f634 100644
+--- a/src/new_hud_bitmap_drawing.cpp
++++ b/src/new_hud_bitmap_drawing.cpp
+@@ -25,6 +25,7 @@ typedef char check_22aff1_last_color_offset[offsetof(s_shader_player_values, fie
+ long new_hud_get_layout_size(long);
+ void new_hud_get_widget_bitmap(long, s_new_hud_bitmap_widget const *, long *, long *, long *, box2f *);
+ void new_hud_get_anchor_position(long, point2f *);
++extern "C" void __cdecl h2n_hud_anchor(const float *anchor);     /* h2native */
+ void new_hud_apply_widget_transform(s_widget_transform_block const *, point2f *, point2f *, point2f *);
+ double __stdcall real_ceiling(real);
+ double __cdecl real_floor(real);
+@@ -92,7 +93,7 @@ void new_hud_draw_bitmap_widget(long arg_0, byte const *arg_1, byte const *arg_2
+ 		if (bitmap_index != NONE)
+ 		{
+ 			drawn = false;
+-			new_hud_get_anchor_position(*(word const *)(arg_2 + 0x1c), &origin);
++			new_hud_get_anchor_position(*(word const *)(arg_2 + 0x1c), &origin); h2n_hud_anchor(&origin.x);      /* h2native: the Widescreen Fix (layer2/xd3d.cpp) */
+ 			point2f_set(&horizontal_axis, 1.0f, 0.0f);
+ 			point2f_set(&vertical_axis, 0.0f, 1.0f);
+ 			switch (local_0)
+diff --git a/src/new_hud_frame.cpp b/src/new_hud_frame.cpp
+index 8d11b0219..2872eeed8 100644
+--- a/src/new_hud_frame.cpp
++++ b/src/new_hud_frame.cpp
+@@ -84,6 +84,9 @@ void render_mode_end(void);
+ #pragma inline_depth(0)
+ /* "standard" stops LTCG assuming an 8-aligned entry: it gives retail's frame
+    (0x27c) and late ebx/edi/esi saves, and keeps 0x1917eb matching */
++/* h2native: Spooky Ghost's Widescreen Fix (layer2/xd3d.cpp) */
++extern "C" void __cdecl h2n_hud_element(int on);
++extern "C" void __cdecl h2n_ui_panel(int on);     /* h2native: the Widescreen Fix for the menus (layer2/xd3d.cpp) */
+ // @retail 0x13954b standard
+ void new_hud_render_current_view(void)
+ {
+@@ -118,8 +121,12 @@ void new_hud_render_current_view(void)
+ 					motion_sensor_render(index, origin);
+ 			}
+ 			game_engine_render_hud_for_player(index);
++			h2n_hud_element(1);      /* h2native: the centre element (crosshair, scope) - Widescreen Fix */
+ 			new_hud_warning_icons_draw(index);
++			h2n_hud_element(0);      /* h2native */
++			h2n_ui_panel(1);      /* h2native: the help box, narrowed as the menus (the Widescreen Fix) */
+ 			player_hint_draw(index);
++			h2n_ui_panel(0);      /* h2native */
+ 		}
+ 		game_engine_render_overlay();
+ 		render_mode_end();
+diff --git a/src/new_hud_overlay_drawing.cpp b/src/new_hud_overlay_drawing.cpp
+index 3f847fa57..c4e37a3ec 100644
+--- a/src/new_hud_overlay_drawing.cpp
++++ b/src/new_hud_overlay_drawing.cpp
+@@ -35,6 +35,7 @@ struct s_new_hud_overlay_widget
+ long new_hud_get_layout_size(long);
+ bool new_hud_is_alternate_style(long);
+ void new_hud_get_anchor_position(long, point2f *);
++extern "C" void __cdecl h2n_hud_anchor(const float *anchor);     /* h2native */
+ void screen_effect_draw(long, real const *, long, long, s_filter_vector const *);
+ 
+ // Selects the overlay image and draws the screen effect on a three-by-three grid around the widget anchor.
+@@ -86,7 +87,7 @@ void new_hud_draw_overlay_widget(s_new_hud_overlay_widget const *arg_0, long arg
+ 		else if (local_3 == 0 && tag->sequence_count == 0 && tag->bitmap_count > 0)
+ 			local_2 = 0;
+ 	}
+-	new_hud_get_anchor_position(arg_0->field_1c, &local_4);
++	new_hud_get_anchor_position(arg_0->field_1c, &local_4); h2n_hud_anchor(&local_4.x);      /* h2native: the Widescreen Fix (layer2/xd3d.cpp) */
+ 	switch (local_0)
+ 	{
+ 	case 0: local_4.x += arg_0->field_44[0]; local_4.y += arg_0->field_44[1]; break;
+diff --git a/src/new_hud_state_and_layouts.cpp b/src/new_hud_state_and_layouts.cpp
+index 57e9cc6a0..a62611eea 100644
+--- a/src/new_hud_state_and_layouts.cpp
++++ b/src/new_hud_state_and_layouts.cpp
+@@ -1122,6 +1122,8 @@ bool new_hud_layout_is_loaded(long arg_1, long arg_2, byte const *arg_3, long ar
+ }
+ 
+ // Draws the widgets of a HUD layout whose conditions hold.
++/* h2native: Spooky Ghost's Widescreen Fix (layer2/xd3d.cpp): each HUD element drawn 3/4 as wide about its anchor */
++extern "C" void __cdecl h2n_hud_element(int on);
+ // @retail 0x13a532
+ void new_hud_layout_draw(long arg_1, long arg_2, byte const *arg_3, long arg_4)
+ {
+@@ -1144,7 +1146,9 @@ void new_hud_layout_draw(long arg_1, long arg_2, byte const *arg_3, long arg_4)
+             {
+                 real local_10[4];
+                 new_hud_widget_get_inputs(arg_2, local_9 + 4, local_10, arg_3, item);
++                h2n_hud_element(1);      /* h2native */
+                 new_hud_draw_overlay_widget((s_new_hud_overlay_widget const *)local_9, arg_2, (color4f const *)local_10);
++                h2n_hud_element(0);      /* h2native */
+             }
+             local_8 += 0x50;
+         }
+@@ -1162,7 +1166,9 @@ void new_hud_layout_draw(long arg_1, long arg_2, byte const *arg_3, long arg_4)
+             {
+                 real local_10[4];
+                 new_hud_widget_get_inputs(arg_2, local_9 + 4, local_10, arg_3, item);
++                h2n_hud_element(1);      /* h2native */
+                 new_hud_draw_bitmap_widget(arg_2, arg_3, local_9, local_10);
++                h2n_hud_element(0);      /* h2native */
+             }
+             local_8 += 0x64;
+         }
+@@ -1180,7 +1186,9 @@ void new_hud_layout_draw(long arg_1, long arg_2, byte const *arg_3, long arg_4)
+             {
+                 real local_10[4];
+                 new_hud_widget_get_inputs(arg_2, local_9 + 4, local_10, arg_3, item);
++                h2n_hud_element(1);      /* h2native */
+                 new_hud_draw_text_widget(arg_2, arg_3, local_9, local_10);
++                h2n_hud_element(0);      /* h2native */
+             }
+             local_8 += 0x54;
+         }
+diff --git a/src/new_hud_text_drawing.cpp b/src/new_hud_text_drawing.cpp
+index 52ce4d7a0..b7b5a7053 100644
+--- a/src/new_hud_text_drawing.cpp
++++ b/src/new_hud_text_drawing.cpp
+@@ -29,6 +29,7 @@ void shader_pass_set(long, long, long, long, long, real);
+ void texture_stages_apply(void);
+ color3f *unpack_color3f(dword, color3f *);
+ void new_hud_get_anchor_position(long, point2f *);
++extern "C" void __cdecl h2n_hud_anchor(const float *anchor);     /* h2native */
+ void new_hud_apply_widget_transform(s_widget_transform_block const *, point2f *, point2f *, point2f *);
+ void text_measure_string(word const *, short_rectangle2d const *, short_rectangle2d *, short_rectangle2d *, real);
+ void text_set_color_unlimited(color4f const *);
+@@ -71,7 +72,7 @@ void __stdcall new_hud_draw_text_widget(long arg_0, byte const *arg_1, byte cons
+ 			forward.y = 0.0f;
+ 			up.x = 0.0f;
+ 			up.y = 1.0f;
+-			new_hud_get_anchor_position(*(word const *)(arg_2 + 0x1c), &origin);
++			new_hud_get_anchor_position(*(word const *)(arg_2 + 0x1c), &origin); h2n_hud_anchor(&origin.x);      /* h2native: the Widescreen Fix (layer2/xd3d.cpp) */
+ 			switch (local_2)
+ 			{
+ 			case 0:
+diff --git a/src/new_hud_warning_icons.cpp b/src/new_hud_warning_icons.cpp
+index 0812db969..1ba96c11a 100644
+--- a/src/new_hud_warning_icons.cpp
++++ b/src/new_hud_warning_icons.cpp
+@@ -43,6 +43,7 @@ struct s_float_rect
+ 
+ struct s_widget_quad;
+ void new_hud_get_anchor_position(long arg_0, point2f *arg_1);
++extern "C" void __cdecl h2n_hud_anchor(const float *anchor);     /* h2native */
+ real new_hud_icon_pulse_fraction(s_interface_pulse const *arg_0, bool arg_1);
+ real new_hud_icon_pulse_scale(s_interface_pulse const *arg_0, bool arg_1);
+ void interface_render_textured_widget(s_widget_quad const *arg_0, s_float_rect const *arg_1,
+@@ -88,7 +89,7 @@ void new_hud_warning_icons_draw(long arg_0)
+         }
+     }
+     point2f local_14;
+-    new_hud_get_anchor_position(4, &local_14);
++    new_hud_get_anchor_position(4, &local_14); h2n_hud_anchor(&local_14.x);      /* h2native: the Widescreen Fix (layer2/xd3d.cpp) */
+     local_14.x -= local_2 * 0.5f;
+     local_14.y += 50.0f;
+     for (entry_index = 0; entry_index < 9; entry_index++)
+diff --git a/src/object_render_setup.cpp b/src/object_render_setup.cpp
+index 8897dbe05..1ed330eee 100644
+--- a/src/object_render_setup.cpp
++++ b/src/object_render_setup.cpp
+@@ -31,6 +31,7 @@ bool object_or_parent_hidden(long object_index);
+ short object_get_render_model_count(long object_index, bool cached);
+ bool geometry_cache_block_acquire(s_geometry_block_info *info, dword flags);
+ long object_choose_detail_level(long object_index, real distance, real const *definition, real *fraction);
++extern "C" int __cdecl h2n_lods(void);   /* h2native: layer2/interp.c */
+ bool __stdcall object_find_named_value(long object_index, long name, real *value);
+ void object_get_variant_region_values(long object_index, byte *output, long mode);
+ 
+@@ -89,6 +90,7 @@ short object_render_batch_setup(byte *output, long object_index, real distance,
+                         if (TEST_FIELD_BIT(((s_object_distance_flags const *)(object + 0x10a))->flag2)) distance *= 1.7f;
+                         real fraction;
+                         *level = (signed char)object_choose_detail_level(object_index, distance, (real const *)(level_definition + 0x28), &fraction);
++                        if (h2n_lods()) *level = 5;   /* h2native: H2N_UNLOCK - Spooky Ghost's Increased LODs (the game's cap below still applies) */
+                         long maximum = (*(dword *)(output + 0x16c) & 0x40) ? 4 : g_4ba01c;
+                         *level = (signed char)PIN(*level, 0, maximum);
+                     }
+diff --git a/src/particle_simulation_and_rendering.cpp b/src/particle_simulation_and_rendering.cpp
+index d81c02607..2e1e70444 100644
+--- a/src/particle_simulation_and_rendering.cpp
++++ b/src/particle_simulation_and_rendering.cpp
+@@ -50,6 +50,7 @@ long g_47ff88 = -1000;
+ void effect_remove_event_slot(long effect_index, long value);
+ void particle_system_clear_locations(s_particle_system_datum *particle_system);
+ bool particle_system_advance_tree(s_particle_system_datum *particle_system, real dt);
++extern "C" void __cdecl h2n_ip_particle(void *system);     /* h2native: H2N_UNLOCK's particle fix (layer2/interp.c) */
+ void effect_remove_particle_system(long effect_index, long particle_system_index);
+ 
+ struct s_particle_sort_record
+@@ -308,6 +309,7 @@ void __stdcall particle_systems_advance_roots(real dt)
+ 		iterator.cursor.datum_index = (particle_system->salt << 16) | index;
+ 		iterator.cursor.index = index;
+ 
++		if (particle_system->unknown4c == NONE) h2n_ip_particle(particle_system);   /* h2native: kept between ticks (layer2/interp.c) */
+ 		if (particle_system->unknown4c == NONE && !particle_system_advance_tree(particle_system, dt))
+ 		{
+ 			if (particle_system->effect_index != NONE)
+diff --git a/src/radar_blip_rendering.cpp b/src/radar_blip_rendering.cpp
+index 1243d28b6..24fc4ea96 100644
+--- a/src/radar_blip_rendering.cpp
++++ b/src/radar_blip_rendering.cpp
+@@ -170,6 +170,7 @@ void __stdcall motion_sensor_draw_blip_quad(point2f const *arg_0, real arg_1, re
+ }
+ 
+ // Adds the sweep and the mask to the drawn blips, then draws the sensor on the screen at its center.
++extern "C" void __cdecl h2n_hud_tracker(int on);     /* h2native: the Widescreen Fix (layer2/xd3d.cpp) */
+ // @retail 0x2548f0
+ void __stdcall motion_sensor_finish_and_composite(point2f const *arg_0, real arg_1)
+ {
+@@ -284,6 +285,7 @@ void __stdcall motion_sensor_finish_and_composite(point2f const *arg_0, real arg
+ 			real const *point_x = &arg_0->x;
+ 			real const *point_y = &arg_0->y;
+ 			texture_stages_apply();
++			h2n_hud_tracker(1);      /* h2native: the Widescreen Fix (layer2/xd3d.cpp) - the tracker on the screen */
+ 			D3DDevice_Begin(D3DPT_TRIANGLEFAN);
+ 			D3DDevice_SetVertexData2s(1, 0, 0);
+ 			D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, *point_x - local_7, *point_y - local_7, 16777215.f, 16777215.f);
+@@ -294,6 +296,7 @@ void __stdcall motion_sensor_finish_and_composite(point2f const *arg_0, real arg
+ 			D3DDevice_SetVertexData2s(1, 0, 1);
+ 			D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, *point_x - local_7, *point_y + local_7, 16777215.f, 16777215.f);
+ 			D3DDevice_End();
++			h2n_hud_tracker(0);      /* h2native */
+ 			#pragma inline_depth(255)
+ 		}
+ 		else if (g_51ec9a)
+diff --git a/src/render_device.cpp b/src/render_device.cpp
+index afa9c9bb9..103aa93c1 100644
+--- a/src/render_device.cpp
++++ b/src/render_device.cpp
+@@ -559,9 +559,17 @@ void __stdcall interface_quad_draw_corners(void *vertices)
+ }
+ 
+ // Draws a rectangle of one color.
++extern "C" int __cdecl h2n_ui_fill(short left);   /* h2native: the Widescreen Fix (layer2/xd3d.cpp) */
++extern "C" void __cdecl h2n_ui_scope(int on);
++extern "C" void __cdecl h2n_ui_glyph(int on);
++extern "C" void __cdecl h2n_ui_pause(int on);
++extern "C" void __cdecl h2n_menu_pic_begin(float *v);
++extern "C" int __cdecl h2n_menu_pic_next(float *v);
++extern "C" void __cdecl h2n_menu_pic_end(float *v);
+ // @retail 0x36880
+ void solid_rectangle_draw(s_short_rectangle const *rectangle, color4f const *color)
+ {
++	int h2n_narrow = h2n_ui_fill(rectangle->left);   /* h2native: a panel's, not from the left edge (the HUD's fade): narrowed */
+ 	// Retail callers keep the rectangle argument on the stack.
+ 	s_short_rectangle const *const *rectangle_reference = &rectangle;
+ 	texture_stages_apply();
+@@ -576,6 +584,7 @@ void solid_rectangle_draw(s_short_rectangle const *rectangle, color4f const *col
+ 		D3DDevice_SetVertexData2f(0, (real)x, (real)y);
+ 	}
+ 	D3DDevice::End();
++	if (h2n_narrow) h2n_ui_scope(0);
+ }
+ 
+ // Releases the back buffers and the depth buffer and frees the textures made on them.
+@@ -2703,7 +2712,11 @@ void text_draw_glyph_quad(short const *rectangle, real x, real y, long width, lo
+     vertices[0].y = vertices[1].y = y;
+     vertices[2].v = vertices[3].v = (real)(v + height);
+     if (!callback || callback(vertices, context))
++    {
++        h2n_ui_glyph(1);         /* h2native: the Widescreen Fix narrows the menus' and panels' letters (layer2/xd3d.cpp) */
+         interface_quad_draw_corners(vertices);
++        h2n_ui_glyph(0);
++    }
+ }
+ 
+ void __stdcall overlay_object_render(void *payload);
+@@ -5994,6 +6007,14 @@ bool render_project_sphere_to_screen(point3f const *point, real radius, real *sc
+ real vector3f_normalize_get_length(vector3f *vector);
+ void texture_stage_state_write_direct(dword stage, D3DTEXTURESTAGESTATETYPE type, dword value);
+ // Draws the visible part of a light source as 16 growing layers, which look like rays.
++// H2Classic (s10w): the sun's glow in the game's widescreen. This function draws the glow in screen pixels: a square of 64
++// (32 each way from the sun's point) is marked, copied and filtered, then drawn sixteen times, each 5 pixels larger each
++// way - the same number of pixels across as up and down. The widescreen picture is the 640x480 one shown wider, so the
++// glow came out as much wider as the picture is: 4/3 at 16:9 (on a console too), 16/9 at 21:9, 8/3 at 32:9. Every
++// measure across is now taken times h2n_sun_glow_k() (xd3d.cpp: 1 / that factor with the Widescreen Fix on and the
++// game's widescreen setting on; otherwise exactly 1, and the numbers are the game's): the marked and copied square and
++// the sixteen drawn ones are then as wide on the screen as they are tall, about the same point.
++extern "C" float __cdecl h2n_sun_glow_k(void);
+ // @retail 0x46ea0
+ void lens_flare_draw_glow(long tag, point3f const *position)
+ {
+@@ -6013,9 +6034,10 @@ void lens_flare_draw_glow(long tag, point3f const *position)
+     screen[0] = (real)floor(screen[0] + 0.5f);
+     real center_y = (real)floor(screen[1] + 0.5f);
+     real bounds[4];
+-    bounds[0] = screen[0] - 32.0f;
++    real across = h2n_sun_glow_k();                 // H2Classic (s10w): 1, or 1 / the widescreen factor
++    bounds[0] = screen[0] - 32.0f * across;
+     bounds[2] = center_y - 32.0f;
+-    bounds[1] = screen[0] + 32.0f;
++    bounds[1] = screen[0] + 32.0f * across;
+     bounds[3] = center_y + 32.0f;
+     real filter_bounds[4];
+     memcpy(filter_bounds, bounds, sizeof(filter_bounds));
+@@ -6130,13 +6152,13 @@ void lens_flare_draw_glow(long tag, point3f const *position)
+         D3DDevice::Begin(D3DPT_TRIANGLEFAN);
+         D3DDevice::SetVertexData4f(9, 0.0f, 0.0f, 0.0f, strength / (i + 1));
+         D3DDevice::SetVertexData2s(3, 0, 0);
+-        D3DDevice::SetVertexData4f(0, bounds[0] - offset, bounds[2] - offset, 16777215.0f, 16777215.0f);
++        D3DDevice::SetVertexData4f(0, bounds[0] - offset * across, bounds[2] - offset, 16777215.0f, 16777215.0f);
+         D3DDevice::SetVertexData2s(3, 1, 0);
+-        D3DDevice::SetVertexData4f(0, bounds[1] + offset, bounds[2] - offset, 16777215.0f, 16777215.0f);
++        D3DDevice::SetVertexData4f(0, bounds[1] + offset * across, bounds[2] - offset, 16777215.0f, 16777215.0f);
+         D3DDevice::SetVertexData2s(3, 1, 1);
+-        D3DDevice::SetVertexData4f(0, bounds[1] + offset, bounds[3] + offset, 16777215.0f, 16777215.0f);
++        D3DDevice::SetVertexData4f(0, bounds[1] + offset * across, bounds[3] + offset, 16777215.0f, 16777215.0f);
+         D3DDevice::SetVertexData2s(3, 0, 1);
+-        D3DDevice::SetVertexData4f(0, bounds[0] - offset, bounds[3] + offset, 16777215.0f, 16777215.0f);
++        D3DDevice::SetVertexData4f(0, bounds[0] - offset * across, bounds[3] + offset, 16777215.0f, 16777215.0f);
+         D3DDevice::End();
+     }
+ }
+@@ -7111,7 +7133,12 @@ void __stdcall interface_quad_draw(void const *request, void const *vertices)
+     vertex_format_select_immediate(36);
+     vertex_shader_apply(g_51f0f0);
+     texture_stages_apply();
+-    push_buffer_draw_vertices(20, 0, 3, 4, (t_4b220_fill)screen_quad_fill_vertices, (void *)vertices);
++    /* h2native: the Widescreen Fix for the menus (layer2/xd3d.cpp): a picture from the left edge drawn as a bar with its
++       edges drawn out, or left whole; a moving line's piece repeated out to the edges (the mod's menu_pic_hook) */
++    h2n_menu_pic_begin((float *)vertices);
++    do push_buffer_draw_vertices(20, 0, 3, 4, (t_4b220_fill)screen_quad_fill_vertices, (void *)vertices);
++    while (h2n_menu_pic_next((float *)vertices));
++    h2n_menu_pic_end((float *)vertices);
+     D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAKILL, 0);
+ }
+ 
+diff --git a/src/render_frame_views.cpp b/src/render_frame_views.cpp
+index 8b8207698..cfa0231e0 100644
+--- a/src/render_frame_views.cpp
++++ b/src/render_frame_views.cpp
+@@ -70,6 +70,8 @@ void view_camera_from_placement(s_view_camera_fields *, s_camera_placement const
+ void __stdcall render_interface_frame(byte const *);
+ void draw_all_views(long mode, long count, long players, long layout, s_render_frame_view const *source);
+ void render_view_initialize(long, long, long, s_render_view_setup *, long, long, s_render_camera_source const *);
++extern "C" const void *__cdecl h2n_ip_view(long user, const void *record);   /* h2native: layer2/interp.c */
++extern "C" void __cdecl h2n_perf(int point);   /* h2native: layer2/timing.c */
+ bool simulation_is_waiting_to_run(void);
+ void main_time_wait_for_vblank(void);
+ void back_buffer_swap(long, long);
+@@ -131,6 +133,7 @@ void render_draw_game_views(void)
+ 			if (g_4686c4 != NONE)
+ 				local_5 = g_4e9c8c[local_1].field_0;
+ 		}
++		local_5 = (byte const *)h2n_ip_view(local_1, local_5);   /* h2native: H2N_UNLOCK - a scripted camera between its ticks (layer2/interp.c) */
+ 		render_view_initialize(0, local_0, local_1, (s_render_view_setup *)&g_47f210[local_0],
+ 			local_2, local_3, (s_render_camera_source const *)local_5);
+ 		++local_0;
+@@ -148,7 +151,9 @@ void render_draw_and_present_frame(void)
+ 	else
+ 		render_draw_interface_only();
+ 	bool local_0 = g_4e6470 <= 0 && g_4e64a0 <= 0;
++	h2n_perf(5);                  /* h2native: the game's own wait for the refresh, timed (layer2/timing.c) */
+ 	main_time_wait_for_vblank();
++	h2n_perf(6);
+ 	if (local_0)
+ 		back_buffer_swap(0, 0);
+ }
+diff --git a/src/render_queue.cpp b/src/render_queue.cpp
+index 0d9f6d4ab..13c6cd507 100644
+--- a/src/render_queue.cpp
++++ b/src/render_queue.cpp
+@@ -677,6 +677,7 @@ void render_mode_draw_queue(void)
+ extern real g_485b28[7];
+ 
+ // Picks the pass of a material for a distance and detail level and tells whether there is one.
++extern "C" int __cdecl h2n_lods(void);   /* h2native: layer2/interp.c */
+ // @retail 0x1bf50
+ bool material_choose_detail_pass(long level, long tag, real distance, long *out)
+ {
+@@ -873,7 +874,7 @@ void render_queue_add_surface(short group, long tag, long kind, real distance, t
+ {
+     byte *definition = record_definition(tag);
+     long pass;
+-    material_choose_detail_pass(record_definition_level(definition), tag, distance, &pass);
++    material_choose_detail_pass(h2n_lods() ? 5 : record_definition_level(definition), tag, distance, &pass);   /* h2native: H2N_UNLOCK - Increased LODs (shaders) */
+     byte *groups = record_format_groups(tag);
+     dword flags = record_pass_flags(groups, pass);
+     if (flags & 0x10006e)
+@@ -1109,6 +1110,76 @@ s_water_matrix g_4c1b68;
+ #define MAX(a, b) ((a) > (b) ? (a) : (b))
+ 
+ // Places and scales the water mesh so that it fills the view, and finds its four corners.
++/* h2native: Spooky Ghost's water fit (v2.0.1 - v2.0.3, the sides; ported from its water_fit). The game makes its big
++   water's mesh as wide as the view only once the view's estimated reach passes the mesh's own (width_scale > 1, then
++   x 1.13); just under that the mesh has no margin and its edges show in widescreen at the game's own angle (the stock
++   game does it too). The mod gives the mesh, at every angle, the width the game itself gives above its step -
++   1.13 x 1.5 / (4/3) = 1.27125 x the view's real reach / the mesh's - whenever that is more than the game's own, and
++   moves the four corners of the water's visibility quad out with it. The real reach is worked out as the projection
++   (function_2fb70) does: tan(angle / 2) x rectangle, x the widescreen factor (4/3 at 16:9, 16/9 at 21:9, 8/3 at
++   32:9), the cinematic flag's 0.5625 x that factor.
++   H2N_WATERFIT=0 leaves the game's own width; H2N_WATERFIT=2 also logs the numbers once a second. */
++struct s_cutscene_globals;
++extern s_cutscene_globals *g_510c50;
++byte render_is_widescreen();
++extern "C" int __cdecl h2n_env_int(const char *name, int otherwise);
++extern "C" void __cdecl h2n_log(const char *format, ...);
++extern "C" double __cdecl h2n_seconds(void);
++extern "C" int __cdecl h2n_menu_wide(void);
++extern "C" float __cdecl h2n_ws_factor(void);  /* h2native s10f: 4/3, 16/9 at 21:9, 8/3 at 32:9 - the projection's (unknown_02b400.cpp) */
++static void h2n_water_fit(byte const *state)
++{
++	static int mode = -1;
++	static double logged;
++	if (mode < 0) mode = h2n_env_int("H2N_WATERFIT", 1);
++	if (!mode) return;
++	real fov = *(real const *)(state + 0x7c), ratio = *(real const *)(state + 0x80);
++	if (!(fov > 0.01f && fov < 3.1f) || !(ratio > 0.01f && ratio < 100.0f)) return;
++	long w = (short)g_48564e - (short)g_48564a, h = (short)g_48564c - (short)g_485648;
++	if (w <= 0 || h <= 0) return;
++	real view = g_485640;
++	if (!(view > 0.01f && view < 3.1f)) return;
++	real tv = (real)tan(view * 0.5f);
++	real aspect = (real)w / (real)h;
++	bool wide = render_is_widescreen() != 0;
++	bool menu = !wide && h2n_menu_wide();   /* the main menu with the Widescreen Fix: as the projection, no cinematic globals */
++	if (menu) wide = true;
++	if (wide)
++	{
++		/* h2native s10f: the same factor the projection (function_2fb70) uses - it was 4/3 here at every widescreen
++		   aspect, so at 32:9 (8/3) the reach came out 1/2 of the real one and the water's right and left edges showed */
++		real factor = h2n_ws_factor();
++		aspect *= factor;
++		if (!menu && g_510c50 && ((byte *)g_510c50)[5]) tv = 0.5625f * (tv * factor);
++	}
++	real th = tv * aspect;                                  /* the view's real horizontal reach */
++	real tangent = (real)tan(fov * 0.5f) * ratio;           /* the mesh's own */
++	if (!(tangent > 0.001f) || !(th > 0.001f && th < 20.0f)) return;
++	real c0 = 0.0f, c1 = 0.0f;
++	for (long i = 0; i < 3; i++) { c0 += g_4c1b38[i][0] * g_4c1b38[i][0]; c1 += g_4c1b38[i][1] * g_4c1b38[i][1]; }
++	c0 = (real)sqrt(c0); c1 = (real)sqrt(c1);               /* the distance, the game's width */
++	if (!(c0 > 0.0f) || !(c1 > 0.0f)) return;
++	real want = th / tangent * 1.27125f * c0;
++	real k = want > c1 * 1.001f ? want / c1 : 1.0f;
++	if (mode == 2 && h2n_seconds() - logged > 1.0)
++	{
++		logged = h2n_seconds();
++		h2n_log("       water: %s, view %.4f rad, reach %.4f, mesh %.4f (%.4f rad x %.4f): game's width %.3f for distance %.3f (ratio %.3f), fit %.3f -> x%.3f\n",
++			wide ? "widescreen" : "4:3", view, th, tangent, fov, ratio, c1, c0, c1 / c0, want, k);
++	}
++	if (k <= 1.0f) return;
++	for (long i = 0; i < 3; i++) g_4c1b38[i][1] *= k;
++	/* the visibility quad (world space now): 0 and 1 the near pair, 3 and 2 the far pair - each out from its pair's middle */
++	real *corner = (real *)g_4c1b08;
++	for (long i = 0; i < 3; i++)
++	{
++		real n0 = corner[i], n1 = corner[3 + i], f2 = corner[6 + i], f3 = corner[9 + i];
++		real nm = 0.5f * (n0 + n1), fm = 0.5f * (f2 + f3);
++		corner[i] = nm + (n0 - nm) * k; corner[3 + i] = nm + (n1 - nm) * k;
++		corner[6 + i] = fm + (f2 - fm) * k; corner[9 + i] = fm + (f3 - fm) * k;
++	}
++}
++
+ // @retail 0x3ca90
+ void water_update_transform(byte const *state)
+ {
+@@ -1127,7 +1198,8 @@ void water_update_transform(byte const *state)
+ 	g_4c1b68.scale = distance;
+ 	real aspect = ((real)(short)g_48564e - (real)(short)g_48564a) / ((short)g_48564c - (short)g_485648);
+ 	real tangent = tanf(*(real const *)(state + 0x7c) * 0.5f) * *(real const *)(state + 0x80);
+-	if (render_is_widescreen())
++	if (render_is_widescreen()
++		|| h2n_menu_wide())                  /* h2native: the Widescreen Fix on the main menu (the mod's mm_water, retail 0x3cbdb) */
+ 		aspect *= 1.5f;
+ 	real half_angle = MIN(g_485640 * 0.5f, 0.7806857824325562f);
+ 	real view_tangent = tanf(half_angle) * aspect;
+@@ -1180,6 +1252,7 @@ void water_update_transform(byte const *state)
+ 	corners[2].z = g_4c1b38[2][0] * g_4c1b08[2].x + g_4c1b38[2][1] * g_4c1b08[2].y + g_4c1b38[2][2] * g_4c1b08[2].z + g_4c1b38[2][3];
+ 	corners[3].z = g_4c1b38[2][0] * g_4c1b08[3].x + g_4c1b38[2][1] * g_4c1b08[3].y + g_4c1b38[2][2] * g_4c1b08[3].z + g_4c1b38[2][3];
+ 	memcpy(g_4c1b08, corners, sizeof(corners));
++	h2n_water_fit(state);      /* h2native: Spooky Ghost's water fit (above) */
+ }
+ 
+ 
+@@ -1218,7 +1291,7 @@ void render_queue_add_visible_part(long index, long part_index, long group, byte
+     if (material == NONE) material = context->material;
+     byte const *definition = record_definition(material);
+     long pass;
+-    material_choose_detail_pass(record_definition_level(definition), material, priority, &pass);
++    material_choose_detail_pass(h2n_lods() ? 5 : record_definition_level(definition), material, priority, &pass);   /* h2native: H2N_UNLOCK - Increased LODs (shaders) */
+     byte const *groups = record_format_groups(material);
+     dword flags = record_pass_flags(groups, pass);
+     if (material_override != NONE)
+@@ -1512,7 +1585,7 @@ void render_queue_add_material(short group, long tag, real distance, long level,
+     long const *level_reference = &level;
+     long const *kind_reference = &kind;
+     (void)*kind_reference;
+-    if (group != NONE && material_choose_detail_pass(*level_reference, tag, distance, (long *)&distance))
++    if (group != NONE && material_choose_detail_pass(h2n_lods() ? 5 : *level_reference, tag, distance, (long *)&distance))   /* h2native: H2N_UNLOCK - Increased LODs (shaders) */
+         render_queue_add_source(&g_4c1a48[group], tag, *(long *)&distance, and_mask, or_mask, fill, value, context, 0);
+ }
+ 
+diff --git a/src/render_single_views.cpp b/src/render_single_views.cpp
+index cfc386cc5..aca1a8120 100644
+--- a/src/render_single_views.cpp
++++ b/src/render_single_views.cpp
+@@ -44,12 +44,15 @@ void view_stack_pop(void);
+ void render_device_unbind_resources(void);
+ void cutscene_draw_overlay(void);
+ void split_screen_draw_dividers(void);
++extern "C" void __cdecl h2n_ui_window(int on);     /* h2native: the Widescreen Fix for the menus (layer2/xd3d.cpp) */
+ void window_manager_render(long index, long fallback_index, c_render_window *window);
+ void bink_playback_present_frame(void);
+ long map_location_get(char const *map_name);
+ real cache_copy_progress_for_map(char const *map_name);
+ void location_find_for_position(s_location *location, point3f const *point);
+ void first_person_render_models_update(void);
++extern "C" void __cdecl h2n_fp_before(void);   /* h2native: layer2/interp.c */
++extern "C" void __cdecl h2n_fp_after(void);
+ void sky_model_build_nodes(void);
+ void lights_update_distance_fades(void);
+ void __stdcall render_view_passes(long first, bool second, bool enabled, bool fourth,
+@@ -116,7 +119,9 @@ void __stdcall render_interface_view(byte const *source)
+     long volatile unused_view_mode = *(long const *)source;
+     cutscene_draw_overlay();
+     split_screen_draw_dividers();
++    h2n_ui_window(1);    /* h2native: the windows - the Widescreen Fix narrows them (layer2/xd3d.cpp) */
+     window_manager_render(4, NONE, (c_render_window *)&g_4b9dd0);
++    h2n_ui_window(0);    /* h2native */
+     view_stack_pop();
+ }
+ 
+@@ -180,7 +185,9 @@ void __stdcall render_interface_frame(byte const *source)
+     view_stack_activate_frame(&g_4850d0[saved_index]);
+     if (g_4e9194) bink_playback_present_frame();
+     *(long *)g_54d598.unknown00 = NONE;
++    h2n_ui_window(1);    /* h2native: the windows - the Widescreen Fix narrows them (layer2/xd3d.cpp) */
+     window_manager_render(4, NONE, (c_render_window *)(source + 0xb0));
++    h2n_ui_window(0);    /* h2native */
+     if (g_4e9bb8)
+     {
+         long location = map_location_get(g_4e9bb8);
+@@ -232,7 +239,7 @@ void render_scene_in_rectangle(short left, short top, short right, short bottom,
+     g_4ba010 = true;
+     memcpy(&g_camera_storage, frame.view, sizeof(g_camera_storage));
+     view_compute_projection_matrices((s_view_camera_fields const *)&g_camera_storage, (box2f const *)clip, (byte *)&g_projection_storage);
+-    first_person_render_models_update(); sky_model_build_nodes(); lights_update_distance_fades();
++    h2n_fp_before(); first_person_render_models_update(); h2n_fp_after(); sky_model_build_nodes(); lights_update_distance_fades();   /* h2native: layer2/interp.c */
+     long saved_index = ++g_46701c;
+     g_4850d0[saved_index] = frame;
+     view_stack_activate_frame(&g_4850d0[saved_index]);
+diff --git a/src/resource_requests.cpp b/src/resource_requests.cpp
+index b5d462339..53737d28e 100644
+--- a/src/resource_requests.cpp
++++ b/src/resource_requests.cpp
+@@ -1442,6 +1442,7 @@ void camera_observer_advance(long user_index)
+ void __stdcall camera_observer_build_view(long user_index);
+ long camera_get_view_type(long user_index);
+ void __stdcall camera_effects_apply_motion(long user_index, transform4x3f *matrix);
++extern "C" void __cdecl h2n_view_effects(long user, void *matrix, void *game);   /* h2native: layer2/interp.c */
+ bool vectors_are_orthonormal(vector3f const *forward, vector3f const *up);
+ real vector3f_normalize_or_default(vector3f *vector, vector3f const *fallback);
+ bool camera_trace_obstruction(point3f const *start, point3f const *end, real *fraction, bool narrow);
+@@ -1477,7 +1478,7 @@ void camera_observer_apply_effects(long user_index)
+ 			case 2:
+ 				{
+ 					void (__stdcall *const adjust_view)(long, transform4x3f *) = camera_effects_apply_motion;
+-					adjust_view(user_index, &adjustment);
++					h2n_view_effects(user_index, &adjustment, (void *)adjust_view);   /* h2native: H2N_UNLOCK - the view's effects blended between ticks (layer2/interp.c) */
+ 				}
+ 				break;
+ 			}
+diff --git a/src/settings_and_options_screens.cpp b/src/settings_and_options_screens.cpp
+index 9b599041f..a35c2567c 100644
+--- a/src/settings_and_options_screens.cpp
++++ b/src/settings_and_options_screens.cpp
+@@ -291,6 +291,9 @@ void c_ui_image::v4(long frame)
+ }
+ 
+ void ui_draw_scrolling_bitmap(s_sprite_element *element, s_float_rect const *from, point2f const *split, dword color, short mode);
++extern "C" void __cdecl h2n_menu_wrap(float const *rect, float const *split);   /* h2native: the Widescreen Fix (layer2/xd3d.cpp) */
++extern "C" void __cdecl h2n_menu_model(short *left, short *right);
++extern "C" void __cdecl h2n_ui_pause(int on);
+ s_bitmap_element *bitmap_widget_get_bitmap(s_picture_widget_view *widget);
+ 
+ // Draws a bitmap widget's image, scrolling or still, with its number when labels are on.
+@@ -335,7 +338,9 @@ void __stdcall bitmap_widget_draw_bitmap(c_ui_image *widget, long frame)
+         }
+         else
+         {
++            h2n_menu_wrap((float const *)&rectangle, (float const *)((byte *)widget + 0x7c));   /* h2native: the Widescreen Fix */
+             ui_draw_scrolling_bitmap((s_sprite_element *)bitmap, &rectangle, (point2f const *)((byte *)widget + 0x7c), color, (short)mode);
++            h2n_menu_wrap(NULL, NULL);
+         }
+     }
+     if (show_label)
+@@ -6167,8 +6172,12 @@ void c_ui_model_view::v4(long frame)
+         visibility_object_lists_add(extra_indices, extra_count, model_visibility_lists, object_indices, object_count, false);
+         visible_geometry_collect(true);
+         visible_entries_mark_parts();
+-        render_scene_in_rectangle((short)(left + x), (short)(top + y), (short)(right + x),
++        short h2n_left = (short)(left + x), h2n_right = (short)(right + x);   /* h2native: the Widescreen Fix (layer2/xd3d.cpp): */
++        h2n_menu_model(&h2n_left, &h2n_right);                               /* the view narrowed about the middle, drawn */
++        h2n_ui_pause(1);                                                     /* with the main menu's widescreen projection */
++        render_scene_in_rectangle(h2n_left, (short)(top + y), h2n_right,
+             (short)(bottom + y), &up, angle, &forward, &position);
++        h2n_ui_pause(0);
+         if (show_label)
+         {
+             c_user_interface_text_buffer_32 text;
+diff --git a/src/ui_widgets.cpp b/src/ui_widgets.cpp
+index 579be558f..e8726a557 100644
+--- a/src/ui_widgets.cpp
++++ b/src/ui_widgets.cpp
+@@ -12,6 +12,7 @@
+ #include "globals.h"
+ struct short_rectangle2d;
+ void text_draw_string(short_rectangle2d const *bounds, word const *text, void const *clip, void const *position, long line_gap, real scale, long color, void const *shadow);
++extern "C" void __cdecl h2n_ui_text(int on);   /* h2native */
+ 
+ void unicode_string_copy(word *destination, const word *source, long maximum_count);
+ void parse_text_substitutions(word *string, long maximum_length);
+@@ -1594,7 +1595,11 @@ void widget_text_draw(c_ui_text_base *text, short_rectangle2d const *bounds,
+ 		}
+ 		real scale = (last.x - first.x) * text->value20 / (real)(bounds->right - bounds->left);
+ 		if (text_string_is_ready(buffer, g_4e73a0.font))
++		{
++			h2n_ui_text(1);      /* h2native: the windows' text - its letters narrowed by the Widescreen Fix (layer2/xd3d.cpp) */
+ 			text_draw_string(&projected, (word const *)buffer, &projected_clip, 0, 0, scale, 0, 0);
++			h2n_ui_text(0);
++		}
+ 	}
+ 	if (g_51ec04)
+ 	{
+diff --git a/src/view_projection_and_weather.cpp b/src/view_projection_and_weather.cpp
+index 638d3254d..470d381b1 100644
+--- a/src/view_projection_and_weather.cpp
++++ b/src/view_projection_and_weather.cpp
+@@ -182,6 +182,8 @@ struct s_projection_scalars
+ byte render_is_widescreen();
+ 
+ // Computes the scales, offsets and frustum edges of a camera from its angle, aspect and clip rectangle.
++extern "C" int __cdecl h2n_menu_wide(void);   /* h2native: the Widescreen Fix (layer2/xd3d.cpp) */
++extern "C" float __cdecl h2n_ws_factor(void);  /* h2native s9y: 4/3, or 16/9 at 21:9 (layer2/xapi.c) */
+ // @retail 0x2fb70
+ void render_camera_get_projection_terms(s_view_camera_fields const *view, box2f const *clip, s_projection_scalars *out)
+ {
+@@ -201,11 +203,18 @@ void render_camera_get_projection_terms(s_view_camera_fields const *view, box2f
+     out->offset_y = (out->clip.y0 + out->clip.y1) / out->half_height * -0.5f;
+     real tangent = (real)tan((double)(view->angle * 0.5f));
+     real aspect = out->width / out->height;
+-    if (render_is_widescreen())
++    /* h2native: the Widescreen Fix (the mod's mm_proj, v2.0.19 / v2.0.22): on the main menu, with the widescreen setting,
++       the projection is made widescreen like any other screen's, without the cinematic globals (retail 0x2fc70) */
++    bool h2n_menu = !render_is_widescreen() && h2n_menu_wide();
++    /* h2native s9y: retail loads the widescreen factor once (movss xmm5, [4/3] at 0x2fc88) and uses it for both; 16/9 at 21:9
++       (Spooky Ghost v2.0.4, the xemu Halo 2 build) */
++    real h2n_factor = h2n_ws_factor();
++    if (h2n_menu) aspect *= h2n_factor;
++    else if (render_is_widescreen())
+     {
+-        aspect *= 4.0f / 3.0f;
++        aspect *= h2n_factor;
+         if (g_510c50 && ((byte *)g_510c50)[5])
+-            tangent = 0.5625f * (tangent * (4.0f / 3.0f));
++            tangent = 0.5625f * (tangent * h2n_factor);
+     }
+     else if (g_510c50 && ((byte *)g_510c50)[5])
+     {
+diff --git a/src/visibility_query.cpp b/src/visibility_query.cpp
+index 603e63869..38761a374 100644
+--- a/src/visibility_query.cpp
++++ b/src/visibility_query.cpp
+@@ -784,6 +784,7 @@ void visibility_submit_clusters(s_bit_vector_pool const *arg_1)
+ }
+ 
+ // Adds each found instance to the visible geometry list, faded out by its size on the screen.
++extern "C" int __cdecl h2n_lods(void);   /* h2native: layer2/interp.c */
+ // @retail 0x133520
+ void __stdcall visibility_submit_instances(s_bit_vector_pool *arg_1)
+ {
+@@ -815,6 +816,7 @@ void __stdcall visibility_submit_instances(s_bit_vector_pool *arg_1)
+ 				local_10 = local_13;
+ 		}
+ 		byte local_11 = (byte)(long)(local_10 * 255.0f);
++		if (h2n_lods()) local_11 = 255;   /* h2native: H2N_UNLOCK - Increased LODs: instances never faded or culled by distance */
+ 		if (!(arg_1->lists[3]->shorts_b[(short)local_2] & 0x800))
+ 			local_6 |= 0x40;
+ 		else
+diff --git a/tools/build.py b/tools/build.py
+index c94e8a893..f898cd9ba 100644
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -981,7 +981,8 @@ def _build(root, xdk, units, exe, include, jobs, reuse, timings, lease):
+         compiled, depends = path, [path, os.path.join(root, 'config', 'files.json')]
+         if marked:
+             compiled = os.path.join(gen, f'{stem}_tu.cpp')
+-            source = tu_source(os.path.abspath(path), marked, stem, classes, polymorphic, outside,
++            # relative to build/gen so the Xbox compiler can open it from a Windows drive
++            source = tu_source(os.path.relpath(os.path.abspath(path), gen).replace(os.sep, '/'), marked, stem, classes, polymorphic, outside,
+                                keep_results='/GL-' in flags)
+             if not os.path.exists(compiled) or open(compiled, encoding='utf-8').read() != source:
+                 with open(compiled, 'w', encoding='utf-8') as f:

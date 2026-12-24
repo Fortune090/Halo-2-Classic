@@ -302,7 +302,7 @@ void h2n_title_keys(const unsigned char *xbe, size_t size);
  * wrong members) - each now ours, compiled from main_menu.cpp with six items. Each table is recognised first by an entry
  * that must already be ours (the list's text, slot 20; the screen's v19, slot 19); if either is not, EXIT is left out
  * and the menu is retail's five items' layout with six records (the sixth reached by scrolling). */
-extern char g_main_menu_list_text[] __asm__("?v20@c_main_menu_list@@UAEXPAVc_class_1a2c81@@J@Z");
+extern char g_main_menu_list_text[] __asm__("?v20@c_main_menu_list@@UAEXPAVc_ui_widget@@J@Z");
 extern char g_main_menu_screen_shown[] __asm__("?v19@c_main_menu_screen@@UAEXXZ");
 extern char g_main_menu_list_delete[] __asm__("??_Gc_main_menu_list@@UAEPAXI@Z");
 extern char g_main_menu_screen_delete[] __asm__("??_Gc_main_menu_screen@@UAEPAXI@Z");
@@ -348,8 +348,8 @@ static void __attribute__((thiscall)) main_menu_text(void *list_, void *item_, l
    writes a whole vector3f. In retail's frame the third float landed in spare room; in this build it lands on the
    function's return address, and the game "returns" to a float (AI fights, Cairo). Its call goes through
    cfec0_actor_vector instead, which gives the function room for three and hands back the two the caller has. */
-extern char g_unit_turn_start[] __asm__("?function_cfec0@@YIXJ@Z");
-extern char g_actor_vector[] __asm__("?function_1e3370@@YI_NJPAX@Z");
+extern char g_unit_turn_start[] __asm__("?unit_begin_wandering@@YIXJ@Z");
+extern char g_actor_vector[] __asm__("?actor_get_movement_direction@@YI_NJPAX@Z");
 static unsigned char __fastcall cfec0_actor_vector(long actor_index, float *out)
 {
 	float v[3];
@@ -769,8 +769,8 @@ static void describe_system(void)
 	if (!_stricmp(here, full_disc))
 		h2n_log("    (that is inside the game folder; the game's own files are only ever read)\n");
 }
-void __fastcall game_main(void) __asm__("?function_12190@@YIXXZ");   /* retail 0x12190: the game's own entry */
-extern unsigned char pacing_code[] __asm__("?function_12b0e0@@YIMXZ");   /* retail 0x12b0e0: the frame pacing (see timing.c, H2N_UNLOCK) */
+void __fastcall game_main(void) __asm__("?program_run@@YIXXZ");   /* retail 0x12190: the game's own entry */
+extern unsigned char pacing_code[] __asm__("?main_time_advance_frame@@YIMXZ");   /* retail 0x12b0e0: the frame pacing (see timing.c, H2N_UNLOCK) */
 extern unsigned char h2n_pace_clamp; int h2n_unlock_wanted(void); extern short h2n_refresh; extern unsigned short h2n_pace_min; extern int h2n_follow_display;
 
 static int g_settings_read;

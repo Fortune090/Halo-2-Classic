@@ -1047,7 +1047,7 @@ void WINAPI D3DResource_Register(D3DResource *pThis, void *pBase)
  * own screen mapping (gx_squeeze), so the letters have their 4:3 width too and no kind of drawing is left out. The texture
  * coordinates are the game's. H2N_WIDEFIX=0 leaves the HUD as the game draws it. ---- */
 extern "C" float __cdecl h2n_ws_factor(void);     /* xapi.c (s9y): 4/3, or 16/9 for 21:9 */
-extern "C++" unsigned char __fastcall function_016a90(void);     /* the game's (?function_016a90@@YIEXZ) */
+extern "C++" unsigned char __fastcall render_is_widescreen(void);     /* the game's (?render_is_widescreen@@YIEXZ) */
 static int g_widefix = -1;
 static int widefix_on() { if (g_widefix < 0) g_widefix = h2n_env_int("H2N_WIDEFIX", 1); return g_widefix; }
 static int hud_widescreen()
@@ -1055,7 +1055,7 @@ static int hud_widescreen()
 	DWORD options = *(DWORD *)H2N_VA(0x4E6948, 0x4f3218);              /* the game options (s_game_options_view): +8 1 campaign, 2 multiplayer */
 	if (!options) return 0;
 	DWORD state = *(DWORD *)(options + 8);
-	return (state == 1 || state == 2) && (function_016a90() & 0xff);
+	return (state == 1 || state == 2) && (render_is_widescreen() & 0xff);
 }
 /* What is narrowed now: a HUD element about its anchor; the tracker's quad about the safe frame's left; or - the menus, the
  * mod's v2.0.15 - v2.0.22 and v2.0.37 - what the game's windows and the panels drawn like them (the score panel, the help
@@ -1150,7 +1150,7 @@ extern "C" int __cdecl h2n_hud_drawing(void) { return g_hud_in || g_trk_draw || 
 static void text_sq(const short *rect)
 {
 	g_txt_on = 0;
-	if (!rect || !widefix_on() || !((function_016a90() & 0xff) || *(BYTE *)H2N_VA(0x485AC2, 0x4922e2))) return;
+	if (!rect || !widefix_on() || !((render_is_widescreen() & 0xff) || *(BYTE *)H2N_VA(0x485AC2, 0x4922e2))) return;
 	float m = h2n_ws_factor();
 	if (!(m > 1.0005f)) return;                 /* 4:3: the picture is not widened */
 	long justification = *(volatile long *)(H2N_VA(0x4E73A0, 0x4f3c70) + 0x0C);
@@ -1451,14 +1451,14 @@ namespace D3D
 extern "C" const char *const h2n_d3d_counter_names = g_counter_names;
 
 /* s10v: two of the game's own functions for the mouse's look (interp.c h2n_look_end), called here because this file
- * is compiled as the game's code is: the zoom's magnification (function_c8880: function_185be0 divides the stick's
- * look by it) and "a menu has this controller" (function_186ab0 throws the look away when function_148fff says so
- * for the controller or function_12be90 says so for the game). */
-extern "C++" float __fastcall function_c8880(long, short);             /* ?function_c8880@@YIMJF@Z */
-extern "C++" bool __stdcall function_148fff(long);                     /* ?function_148fff@@YG_NJ@Z */
-extern "C++" bool __fastcall function_12be90(void);                    /* ?function_12be90@@YI_NXZ */
-extern "C" float __cdecl h2n_zoom_magnification(long unit, long zoom) { return function_c8880(unit, (short)zoom); }
-extern "C" int __cdecl h2n_menu_has_controller(long controller) { return (function_148fff(controller) ? 1 : 0) | (function_12be90() ? 1 : 0); }
+ * is compiled as the game's code is: the zoom's magnification (unit_zoom_level_scale: function_185be0 divides the stick's
+ * look by it) and "a menu has this controller" (function_186ab0 throws the look away when window_manager_is_input_captured says so
+ * for the controller or main_has_pending_request says so for the game). */
+extern "C++" float __fastcall unit_zoom_level_scale(long, short);             /* ?unit_zoom_level_scale@@YIMJF@Z */
+extern "C++" bool __stdcall window_manager_is_input_captured(long);                     /* ?window_manager_is_input_captured@@YG_NJ@Z */
+extern "C++" bool __fastcall main_has_pending_request(void);                    /* ?main_has_pending_request@@YI_NXZ */
+extern "C" float __cdecl h2n_zoom_magnification(long unit, long zoom) { return unit_zoom_level_scale(unit, (short)zoom); }
+extern "C" int __cdecl h2n_menu_has_controller(long controller) { return (window_manager_is_input_captured(controller) ? 1 : 0) | (main_has_pending_request() ? 1 : 0); }
 
 /* s10w: the sun's glow in widescreen (the user: "sun appears stretched in the sky on 16:9+").
  * The game draws the glow of a sky's sun (a lens flare with the "sun" flag: function_2e9e0 notes it, function_2df00 then

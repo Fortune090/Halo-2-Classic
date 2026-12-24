@@ -51,10 +51,10 @@ extern unsigned char h2n_pace_clamp;
 #define CAM_SCRIPT     H2N_VA(0x510C6Cu, 0x51df6cu)     /* -> the scripted camera's state: +2 its mode (1 point, 2 pan, 3 animation, 4 first person) */
 #define CINEMATIC      H2N_VA(0x510C50u, 0x51df50u)     /* -> the cinematic globals: +5 a cutscene is playing (up on the main menu's views too) */
 #define TAG_INSTANCES  H2N_VA(0x4E3B44u, 0x4f0414u)     /* -> the tag instances, 16 bytes each: group +0, data +8 */
-extern char scripted_camera[] __asm__("?function_16c840@@YGXJJPAUs_observer_command@@@Z");   /* (our 0x16c840: the scripted camera) */
+extern char scripted_camera[] __asm__("?camera_scripting_on_director_update@@YGXJJPAUs_observer_command@@@Z");   /* (our 0x16c840: the scripted camera) */
 /* the game's own quaternion-to-matrix (0x1421f0) and transform product (0x142a60), as its draw builds render-only nodes */
-extern void __attribute__((stdcall)) game_orientation_matrix(void *out, const void *orientation) __asm__("?function_1421f0@@YGXPAUtransform4x3f@@PBUrigid_transform_scaled@@@Z");
-extern int __attribute__((fastcall)) game_transform_product(const void *a, const void *b, void *result) __asm__("?function_142a60@@YIHPBUtransform4x3f@@0PAU1@@Z");
+extern void __attribute__((stdcall)) game_orientation_matrix(void *out, const void *orientation) __asm__("?matrix4x3_to@@YGXPAUtransform4x3f@@PBUrigid_transform_scaled@@@Z");
+extern int __attribute__((fastcall)) game_transform_product(const void *a, const void *b, void *result) __asm__("?matrix4x3_concatenate@@YIHPBUtransform4x3f@@0PAU1@@Z");
 
 static int interp_wanted(void) { static int on = -1; if (on < 0) on = h2n_env_int("H2N_INTERP", 1) ? 1 : 0; return on; }
 /* a pointer the game's tables can hold. On the console everything is in its memory (0x80000000 - 0x88000000, the mod's
@@ -1057,7 +1057,7 @@ static void trace_vehicles(void)        /* every 10 s: each vehicle's Havok comp
 	}
 }
 extern _Bool __attribute__((fastcall)) game_periodic_layer_active(long object) __asm__("?unit_animation_periodic_layer_active@@YI_NJ@Z");
-extern _Bool __attribute__((fastcall)) game_function_10edd0(long object) __asm__("?function_10edd0@@YI_NJ@Z");
+extern _Bool __attribute__((fastcall)) game_function_10edd0(long object) __asm__("?unit_animation_channel_blend_active@@YI_NJ@Z");
 static void trace_render_only(void)     /* (H2N_INTERP=3) once per biped or creature: its render-only nodes and the draw's overlay paths */
 {
 	static DWORD seen[64];
@@ -1287,7 +1287,7 @@ static void trace_frame(void)
 #define PARTICLE_SYSTEMS H2N_VA(0x510C74u, 0x51df74u)  /* -> the particle systems (0x54 each: +0x18 its effect, +0x30 its first location, +0x48 the system it rides) */
 #define PARTICLE_PLACES H2N_VA(0x51EC8Cu, 0x52d71cu)   /* -> the particle locations (0x34 each: +2 first person, +4 first emitter, +0xC next, +0x10 position) */
 #define EMITTERS        H2N_VA(0x51EC88u, 0x52d718u)   /* -> the particle emitters (0x4C each: +8 next, +0x10 forward, left, up, +0x34 position) */
-extern char first_person_camera[] __asm__("?function_23c110@@YGXPAX0PAUs_observer_command@@@Z");   /* (our 0x23c110) */
+extern char first_person_camera[] __asm__("?camera_apply_player_look@@YGXPAX0PAUs_observer_command@@@Z");   /* (our 0x23c110) */
 #define CA_LOG_WORDS 3072
 #define CA_ENTRY(w) ((w) + 4u)           /* a block of w words in the log: its owner, the owner's first word, the address, the words, the count */
 #define CA_YOURS 0x8000u                 /* in the slot map: the entry is yours */
