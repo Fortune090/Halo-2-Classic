@@ -1153,6 +1153,7 @@ int main(int argc, char **argv)
 	h2n_scrub_stack(0x100000);
 	if (h2n_unlock_wanted()) h2n_pacing_patch(1);      /* (s10u: a function now - Unlock Performance can change while the game runs) */
 	{ extern void h2n_pc_install(void); h2n_pc_install(); }   /* (s11a) Settings' PC Options (pcopts.c) */
+	{ extern void h2n_async_step_start(void); h2n_async_step_start(); }   /* (timing.c: the fixed step's code patching, now that main's is done) */
 	h2n_log("entering the game's entry function (retail 0x12190)\n");
 	game_main();
 	h2n_log("the game's entry function returned after %u logged Xbox calls\n", g_sequence);

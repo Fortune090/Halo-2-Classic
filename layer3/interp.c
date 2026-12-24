@@ -56,6 +56,14 @@ extern char scripted_camera[] __asm__("?camera_scripting_on_director_update@@YGX
 extern void __attribute__((stdcall)) game_orientation_matrix(void *out, const void *orientation) __asm__("?matrix4x3_to@@YGXPAUtransform4x3f@@PBUrigid_transform_scaled@@@Z");
 extern int __attribute__((fastcall)) game_transform_product(const void *a, const void *b, void *result) __asm__("?matrix4x3_concatenate@@YIHPBUtransform4x3f@@0PAU1@@Z");
 
+/* (s11b, finding what of the in-between frames reaches the game: H2N_IP_OFF=bits leaves parts out) 1 the objects' parts,
+ * 2 the units' own fields, 4 the vehicle camera's body, 8 the view's kick, 16 the particles' hold, 32 what objects carry,
+ * 64 render-only parts, 128 the first-person legs, 256 the scripted camera, 512 the view's effects (the game's each frame) */
+static int ip_off(int bit) { static int v = -1; if (v < 0) v = h2n_env_int("H2N_IP_OFF", 0); return (v & bit) != 0; }
+/* (s11b) H2N_IP_CAMERA=1: the local units' own fields are not blended into the game; the camera the frame is drawn from is
+ * moved by as much as the blend would have moved what it follows. The game's camera (the observer's records, which the
+ * game's tick reads: aim assist, sounds, effects) stays what the tick made, as with the in-between frames off. */
+static int ip_camera(void) { static int v = -1; if (v < 0) v = h2n_env_int("H2N_IP_CAMERA", 0) ? 1 : 0; return v; }
 static int interp_wanted(void) { static int on = -1; if (on < 0) on = h2n_env_int("H2N_INTERP", 1) ? 1 : 0; return on; }
 /* a pointer the game's tables can hold. On the console everything is in its memory (0x80000000 - 0x88000000, the mod's
  * ptr_ok); natively the game also allocates from the PC's heap - Havok's data among it (the Havok components' array
@@ -146,8 +154,9 @@ static void kick_restore(void)
 /* ---- what is kept before each tick ---- */
 #define ENT_MAX 8192
 #define NODE_MAX 131072
-typedef struct { DWORD datum, first, count, cur, weapon; } ip_ent;      /* cur: the nodes' address while blended (0: not) */
+typedef struct { DWORD datum, first, count, cur, weapon, ro_pending; } ip_ent;   /* (ro_pending: its render-only parts not yet animated this tick when blended) */      /* cur: the nodes' address while blended (0: not) */
 static ip_ent g_ent[ENT_MAX];
+static DWORD *g_wr;                              /* (s11b) what the blend wrote, to tell the game's own writes in the frame from ours */
 static DWORD *g_prev, *g_back;                   /* 13 words a node: before the tick; the real ones while blended */
 static int g_ent_n, g_nodes, g_valid, g_blended;
 /* (s10j) A LOOPING MACHINE'S WRAP (your HCM AnimationFixes.cpp, fix 2, the Ivory Tower lifts): a device's position
@@ -163,7 +172,7 @@ static unsigned g_left_out, g_jumps, g_turns, g_weapon_changes, g_frames_blended
 
 /* the local players' units' own fields (6i.48): origin, forward, up, (a unit) looking vector, (a biped) crouch */
 static const WORD g_own_off[13] = { 0x64, 0x68, 0x6C, 0x70, 0x74, 0x78, 0x7C, 0x80, 0x84, 0x168, 0x16C, 0x170, 0x2C4 };
-typedef struct { DWORD datum, obj; int n; float v[13]; DWORD bk[13], wr[13]; int type; } ip_own;
+typedef struct { DWORD datum, obj; int n; float v[13]; DWORD bk[13], wr[13]; int type; float d[3]; int dset; } ip_own;   /* (d: H2N_IP_CAMERA, the blended origin less the tick's) */
 static DWORD g_own_changed, g_own_changed_off; static int g_own_changed_type = -1;   /* (H2N_INTERP=2: a blended field the game wrote before the draw) */
 static ip_own g_own[8];
 static int g_own_n, g_own_set;
@@ -223,6 +232,7 @@ static void render_only_check(void)
 		if (!(U32(g_ro_check[i].obj + 4) & 0x40000000u)) render_only_build(g_ro_check[i].obj, g_ro_check[i].cur, g_ro_check[i].count, &g_ro_worst);
 	g_ro_check_n = 0;
 }
+static const BYTE *g_ro_only;                       /* (s11b) when set: only the parts marked in it are built */
 static void render_only_build(DWORD obj, DWORD cur, DWORD count, float *check)
 {
 	DWORD def, model, rmodel, rnodes, ori, mask[8], any = 0, k, lim;
@@ -245,6 +255,7 @@ static void render_only_build(DWORD obj, DWORD cur, DWORD count, float *check)
 		float local[13], out[13];
 		int p;
 		if (!(mask[k >> 5] & (1u << (k & 31)))) continue;
+		if (g_ro_only && !g_ro_only[k]) continue;
 		p = (short)U16(rnodes + k * 0x60u + 4);
 		if (p < 0 || (DWORD)p >= k) continue;                                 /* (a parent always comes first) */
 		game_orientation_matrix(local, (const void *)(ori + k * 0x20u));
@@ -269,6 +280,87 @@ static void render_only_build(DWORD obj, DWORD cur, DWORD count, float *check)
 		built++;
 	}
 	if (built) { g_ro_objects++; g_ro_nodes += built; }
+}
+
+/* (s11b) RENDER-ONLY PARTS WITHOUT THE DRAW. The draw's 0xbd610 samples and builds an object's render-only parts (fingers,
+ * jaws) - into the object's own parts, which the tick reads next (markers: aim assist) - only when the level of detail it
+ * draws the object at holds one of them (the model's +0xc4 set). So which objects got them depended on the draw: the
+ * camera, the window, the detail settings, the in-between frames - and the game's tick with them. Each frame, after the
+ * ticks and before the draw, every object still waiting for them (bit 30 of +4) gets them as the draw would at full
+ * detail, with the game's own functions; the draw then finds them done and leaves the object's parts alone. On while a
+ * recording is made or replayed (H2N_RO_ALL=1 always, 0 never). */
+extern void __attribute__((fastcall)) game_ro_sample(long object, void *render_model, void *state, long mask, long count, void *orientations) __asm__("?object_sample_animation_pose@@YIXJPAUs_render_model_default_nodes@@PAUs_animation_state@@JJPAE@Z");
+extern void __attribute__((fastcall)) game_flag_set(DWORD *flags, long bit, _Bool value) __asm__("?dword_flag_set@@YIXPAKJ_N@Z");
+extern _Bool __attribute__((fastcall)) game_object_sleeping(long object) __asm__("?object_is_settling_after_creation@@YI_NJ@Z");
+int h2n_async_step(void);
+static unsigned g_ro_all_objects;
+static int ro_all_on(void) { static int v = -2; if (v == -2) v = h2n_env_int("H2N_RO_ALL", -1); return v >= 0 ? v != 0 : h2n_async_step(); }
+static void ro_sample_all(void)
+{
+	DWORD pool = U32(OBJECTS), data, count, i;
+	if (!ro_all_on() || !pointer(pool)) return;
+	data = U32(pool + 0x44); count = U32(pool + 0x20);
+	if (!pointer(data) || U32(pool + 0x24) != 12 || count > 8192) return;
+	for (i = 0; i < count; i++)
+	{
+		DWORD h = data + i * 12, salt = U16(h), obj, def, model, rmodel, rnodes, ori, nodes, n, k, datum, mask[8];
+		if (!salt || !pointer(obj = U32(h + 8))) continue;
+		if (!(U32(obj + 4) & 0x40000000u) || (U32(obj + 4) & 0x20000000u) || (short)U16(obj + 0x112) == -1) continue;
+		datum = (salt << 16) | i;
+		if (!(def = tag_data(U32(obj), 0)) || !(model = tag_data(U32(def + 0x38), 0x686C6D74u))) continue;   /* 'hlmt' */
+		if ((short)U16(def) == 0 && U8(obj + 0x34b)) continue;                    /* (a biped's +0x34b: as the draw's test) */
+		if (game_object_sleeping((long)datum)) continue;
+		if (!(rmodel = tag_data(U32(model + 4), 0x6D6F6465u)) || !pointer(rnodes = U32(rmodel + 0x4C))) continue;   /* 'mode' */
+		n = (DWORD)(int)(short)U16(obj + 0x110) / 0x20u;
+		if (n > (DWORD)U16(obj + 0x114) / 0x34u) n = (DWORD)U16(obj + 0x114) / 0x34u;
+		if (n > U32(rmodel + 0x48)) n = U32(rmodel + 0x48);
+		if (n > 256) n = 256;
+		ori = obj + (DWORD)(int)(short)U16(obj + 0x112);
+		nodes = obj + U16(obj + 0x116);
+		game_flag_set((DWORD *)(obj + 4), 30, 0);
+		game_ro_sample((long)datum, (void *)rmodel, (void *)(obj + (DWORD)(int)(short)U16(obj + 0x12a)), (long)(model + 0xA4), (long)((DWORD)(int)(short)U16(obj + 0x110) / 0x20u), (void *)ori);
+		for (k = 0; k < 8; k++) mask[k] = U32(model + 0xA4 + 4 * k);
+		for (k = 1; k < n; k++)
+		{
+			float local[13], out[13];
+			int p;
+			if (!(mask[k >> 5] & (1u << (k & 31)))) continue;
+			p = (short)U16(rnodes + k * 0x60u + 4);
+			if (p < 0 || (DWORD)p >= n) continue;
+			game_orientation_matrix(local, (const void *)(ori + k * 0x20u));
+			game_transform_product((const void *)(nodes + (DWORD)p * 0x34u), local, out);
+			memcpy((void *)(nodes + k * 0x34u), out, sizeof(out));
+		}
+		g_ro_all_objects++;
+	}
+}
+
+/* (s11c) the draw's 0xbd610 ends with the head turn (0x1132f0: a unit's head nodes, 0x1f6/0x1f7, turned toward the local
+ * camera at 0x4E9C8C) written into the object's own nodes, which the tick reads next (its markers). The draw does it only
+ * for the units it draws, and on what it draws: the blended nodes, put back after it. So after every draw 0xbd610 runs
+ * here for every unit on the nodes as the tick left them (all its nodes counted as drawn), the same whatever was drawn
+ * and however (H2N_HT_AFTER=0 leaves it to the draw). */
+extern const void *__attribute__((stdcall)) game_node_finish(long object, const BYTE *node_map, const void *matrices) __asm__("?object_nodes_complete_for_rendering@@YGPBUtransform4x3f@@JPBEPBU1@@Z");
+static unsigned g_ht_objects;
+static void head_turn_all(void)
+{
+	static int on = -1;
+	static BYTE map[256];
+	DWORD pool = U32(OBJECTS), data, count, i;
+	if (on < 0) { on = h2n_env_int("H2N_HT_AFTER", 1) ? 1 : 0; for (i = 0; i < 256; i++) map[i] = (BYTE)i; }
+	if (!on || !ro_all_on() || !pointer(pool)) return;
+	data = U32(pool + 0x44); count = U32(pool + 0x20);
+	if (!pointer(data) || U32(pool + 0x24) != 12 || count > 8192) return;
+	for (i = 0; i < count; i++)
+	{
+		DWORD h = data + i * 12, salt = U16(h), obj, def, model, rmodel;
+		if (!salt || !pointer(obj = U32(h + 8))) continue;
+		if (U8(h + 3) > 1 || (short)U16(obj + 0x112) == -1) continue;      /* units only (the draw's own test) */
+		if (!(def = tag_data(U32(obj), 0)) || !(model = tag_data(U32(def + 0x38), 0x686C6D74u))) continue;
+		if (!(rmodel = tag_data(U32(model + 4), 0x6D6F6465u)) || U32(rmodel + 0x1C) > 256) continue;
+		game_node_finish((long)((salt << 16) | i), map, (const void *)(obj + U16(obj + 0x116)));
+		g_ht_objects++;
+	}
 }
 
 /* ---- the scripted camera between its ticks (the mod's v2.0.31): cutscenes, and the main menu's views ----
@@ -413,6 +505,8 @@ static int cam_heading(int u, float *h)      /* the camera's heading, level (loo
 static float at_atan2(float y, float x);
 static DWORD g_fp_turned_ext(void);
 static int cine_now_ext(void);
+static int cine_now(void);
+static unsigned g_cam_moved;
 static float g_lastframe_h[4][2];             /* (H2N_INTERP=3: the heading of the last frame drawn, for the per-tick "legs tick" lines) */
 static void tcam_tick(void)                  /* before each tick (the snapshot): the view the last tick was made with */
 {
@@ -494,7 +588,7 @@ void __cdecl h2n_fp_before(void)             /* before the first-person setup (0
 	DWORD parent, unit, obj, n, noff, m, k;
 	float hx, hy, bx, by, l, cs, sn, px, py, h[2];
 	g_fp_n = 0;
-	if (u < 0 || u > 3 || !g_frame_blended || !ip_on()) return;
+	if (u < 0 || u > 3 || !g_frame_blended || !ip_on() || ip_off(128)) return;
 	unit = local_unit(u, &parent);
 	if (unit == 0xffffffffu || parent != 0xffffffffu || !(obj = object_of(unit))) return;   /* on foot */
 	n = U16(obj + 0x114); noff = U16(obj + 0x116);
@@ -590,7 +684,21 @@ const void *__cdecl h2n_ip_view(long user, const void *record)
 	if (!record || user < 0 || user > 3 || !h2n_unlock_wanted() || !interp_wanted()) return record;
 	if (g_frame_blended) cam_note((int)user, cam);                            /* the first-person camera, for the legs' heading */
 	cine_sample((int)user, cam);
-	if (g_cc_n[user]) return (const void *)(ULONG_PTR)cine_view((int)user, cam);
+	if (g_cc_n[user] && !ip_off(256)) { DWORD v = cine_view((int)user, cam); if (v != cam) return (const void *)(ULONG_PTR)v; }
+	if (ip_camera() && g_frame_blended && !cine_now())
+	{	/* (H2N_IP_CAMERA) the view drawn from a copy, moved as the blend moves what the camera follows */
+		DWORD parent, unit = local_unit((int)user, &parent), root = parent != 0xffffffffu ? parent : unit, b;
+		int i, k;
+		for (i = 0; i < g_own_n; i++)
+			if (g_own[i].datum == root && g_own[i].dset)
+			{
+				b = (DWORD)(ULONG_PTR)g_view[user];
+				memcpy((void *)b, record, 0x358);
+				for (k = 0; k < 3; k++) F32(b + 4 * k) += g_own[i].d[k];
+				g_cam_moved++;
+				return (const void *)(ULONG_PTR)b;
+			}
+	}
 	return record;
 }
 /* the view's effects (0x16ebf0's call of 0x1546f0 - __stdcall (user, the view's adjustment)): see the kick's note */
@@ -645,7 +753,7 @@ void __cdecl h2n_view_effects(long user, void *matrix, void *game)
 	/* (the mod's v2.0.31) a cutscene's camera is kept here, before its effects: the observer's record (0x358 a user, the
 	 * camera at +0xb8 - the record the view is built from) holds the frame's camera as the scripted camera made it */
 	if (h2n_unlock_wanted() && interp_wanted()) cine_sample((int)user, H2N_VA(0x4E9C8Cu, 0x4f655cu) + (DWORD)user * 0x358u);
-	if (!g_frame_blended || !ip_on() || !pointer(time)) { g_fx_have[user] = 0; fx_call(fn, user, matrix); return; }   /* not between ticks: the game's own */
+	if (!g_frame_blended || !ip_on() || !pointer(time) || ip_off(512) || ip_camera()) { g_fx_have[user] = 0; fx_call(fn, user, matrix); return; }   /* (H2N_IP_CAMERA: the game's own each frame - its result is the game's camera) */   /* not between ticks: the game's own */
 	tick = U32(time + 8);
 	if (!g_fx_have[user] || tick != g_fx_tick[user])                         /* the first frame after a tick: this tick's effects, once */
 	{
@@ -747,6 +855,7 @@ static int keep(DWORD datum, DWORD src, DWORD n, DWORD weapon)
 	g_nodes += (int)n; g_ent_n++;
 	return 1;
 }
+static int ip_traceobj(DWORD datum);
 static void snapshot(void)
 {
 	DWORD time = U32(GAME_TIME), pool = U32(OBJECTS), data, count, i, fp, ud[4], up[4];
@@ -757,7 +866,8 @@ static void snapshot(void)
 	{
 		g_prev = (DWORD *)h2n_calloc(NODE_MAX * 13u * 4u);     /* (the layer's own allocation: VirtualAlloc here is the game's) */
 		g_back = (DWORD *)h2n_calloc(NODE_MAX * 13u * 4u);
-		if (!g_prev || !g_back) return;
+		g_wr = (DWORD *)h2n_calloc(NODE_MAX * 13u * 4u);
+		if (!g_prev || !g_back || !g_wr) return;
 		h2n_log("       in-between frames: on (H2N_UNLOCK) - each frame drawn between the last two ticks\n");
 	}
 	if (U32(time + 8) < g_tick) g_region_n = 0;                               /* a new level: the heap's regions looked up again */
@@ -801,6 +911,7 @@ static void snapshot(void)
 		type = U8(obj + 0xAA);
 		live = type == 0 || type == 1 || type == 7 || type == 12 || U32(obj + 0x14) != 0xffffffffu;
 		for (k = 0; !live && k < 6; k++) if (U32(obj + 0x88 + 4 * k) & 0x7fffffffu) live = 1;
+		if (pass == 0 && ip_traceobj((salt << 16) | i)) h2n_log("       ip obj %08lx snapshot tick %lu: type %u live %d nodes %lu (entries %d, nodes %d)\n", (salt << 16) | i, (unsigned long)U32(time + 8), (unsigned)type, (int)live, n / 0x34u, g_ent_n, g_nodes);
 		if (pass == 0)
 		{
 			if (live && keep((salt << 16) | i, obj + off, n / 0x34u, 0) && type >= 7 && type <= 9)
@@ -859,6 +970,15 @@ static void nlerp(float *r, const float *p, const float *c, float a)    /* a dir
 	if (!(l > 1e-6f)) { r[0] = c[0]; r[1] = c[1]; r[2] = c[2]; return; }
 	l = lc / l; r[0] = x * l; r[1] = y * l; r[2] = z * l;
 }
+static unsigned g_game_wrote, g_game_wrote_logged;
+static int ip_keep(void) { static int on = -1; if (on < 0) on = h2n_env_int("H2N_IP_KEEP", 0) ? 1 : 0; return on; }   /* (s11b) a part the game wrote in the frame stays as it wrote it */
+/* (s11b) the first draw of an object in a tick builds its render-only parts (fingers, jaws, hands) from its parts as they
+ * are then - blended, on an in-between frame - and they stay in the object for the next tick, which reads them (markers:
+ * aim assist, ...). Put back with the rest, they were the default pose there instead. After the parts are put back, an
+ * object the draw animated this tick gets them built again from the tick's own parts: what the draw of a frame with the
+ * in-between frames off leaves. H2N_IP_ROAFTER=0: as it was. */
+static int ip_traceobj(DWORD datum) { static int v = -2, from; DWORD t = U32(GAME_TIME); if (v == -2) { v = h2n_env_int("H2N_IP_TRACEOBJ", -1); from = h2n_env_int("H2N_IP_TRACEFROM", 0); } return v >= 0 && (datum >> 16) != 0xffffu && (int)(datum & 0xffff) == v && pointer(t) && (int)U32(t + 8) >= from; }
+static int ip_ro_after(void) { static int v = -1; if (v < 0) v = h2n_env_int("H2N_IP_ROAFTER", 1) ? 1 : 0; return v; }
 static void restore_nodes(void)
 {
 	int i;
@@ -869,12 +989,43 @@ static void restore_nodes(void)
 	{
 		ip_ent *e = &g_ent[i];
 		const DWORD *bk = g_back + e->first * 13u;
+		const DWORD *wr = g_wr + e->first * 13u;
+		BYTE wrote[256];
+		int any_wrote = 0;
 		if (!e->cur) continue;
-		for (k = 0; k < e->count * 13u; k++) U32(e->cur + 4 * k) = bk[k];
+		memset(wrote, 0, sizeof(wrote));
+		for (k = 0; k < e->count * 13u; k++)
+		{
+			DWORD now = U32(e->cur + 4 * k);
+			if (now != wr[k])                                                 /* (s11b) the game wrote this part in the frame */
+			{
+				if (k / 13u < 256) { wrote[k / 13u] = 1; any_wrote = 1; }
+				g_game_wrote++;
+				if (g_game_wrote_logged < 40)
+				{
+					DWORD obj = (e->datum >> 16) == 0xffffu ? 0 : object_of(e->datum);
+					g_game_wrote_logged++;
+					h2n_log("       in-between frames: the game wrote part %lu word %lu of %08lx (type %d) in the frame: %08lx, the tick's %08lx, ours %08lx%s\n", k / 13u, k % 13u, e->datum, obj ? (int)U8(obj + 0xAA) : -1, now, bk[k], wr[k], ip_keep() ? " - kept" : "");
+				}
+				if (ip_keep()) continue;
+			}
+			U32(e->cur + 4 * k) = bk[k];
+		}
+		if ((e->datum >> 16) != 0xffffu && ip_ro_after())       /* (s11b) its render-only parts as the game's draw leaves them */
+		{
+			DWORD obj = object_of(e->datum);
+			if (obj && any_wrote && e->ro_pending && !(U32(obj + 4) & 0x40000000u) && U16(obj + 0x114) == e->count * 0x34u)
+			{	/* (this frame's draw animated them: the parts it wrote built again from the tick's) */
+				g_ro_only = wrote; render_only_build(obj, e->cur, e->count, NULL); g_ro_only = 0;
+			}
+			if (ip_traceobj(e->datum)) h2n_log("       ip obj %08lx restored at frame %u tick %lu: bit30 %d, rebuilt %d\n", e->datum, h2n_frames(), (unsigned long)U32(U32(GAME_TIME) + 8), obj ? (int)((U32(obj + 4) >> 30) & 1) : -1, obj && !(U32(obj + 4) & 0x40000000u));
+		}
 		e->cur = 0;
 	}
 	g_blended = 0;
 }
+int __cdecl h2n_ip_own_window(void) { return g_own_set ? 1 : 0; }   /* (s11b, input.c's watch) */
+DWORD __cdecl h2n_local_unit_object(int u) { DWORD parent, unit = local_unit(u, &parent); return unit != 0xffffffffu ? object_of(unit) : 0; }   /* (s11b, input.c's watch) */
 static void own_restore(void)
 {
 	int i, k;
@@ -965,13 +1116,17 @@ static void blend(void)
 			cur = obj + U16(obj + 0x116);
 		}
 		{ float p[3]; memcpy(p, pv + 10, sizeof(p)); d0 = F32(cur + 0x28) - p[0]; d1 = F32(cur + 0x2C) - p[1]; d2 = F32(cur + 0x30) - p[2]; }
-		if (!(d0 * d0 + d1 * d1 + d2 * d2 < 16.0f)) { g_jumps++; continue; }    /* a jump of 4 units or more: at once */
+		if (!(d0 * d0 + d1 * d1 + d2 * d2 < 16.0f)) { if (ip_traceobj(e->datum)) h2n_log("       ip obj %08lx jump\n", e->datum); g_jumps++; continue; }    /* a jump of 4 units or more: at once */
 		for (k = 0; k < e->count * 13u; k++) { bk[k] = U32(cur + 4 * k); if (bk[k] != pv[k]) same = 0; }
+		if (ip_traceobj(e->datum)) h2n_log("       ip obj %08lx blend at frame %u tick %lu alpha %.2f: same %d bit30 %d\n", e->datum, h2n_frames(), (unsigned long)U32(time + 8), a, (int)same, (int)((U32(obj + 4) >> 30) & 1));
 		if (same) continue;                                                       /* still */
+		if (ip_off(1)) continue;
 		e->cur = cur; g_blended++;
+		e->ro_pending = !fp && (U32(obj + 4) & 0x40000000u) ? 1u : 0u;
 		blend_nodes(cur, pv, bk, e->count, a, fp);
-		if (fp && !(e->datum & 1u)) kick_blend((int)((e->datum >> 8) & 3u), a);   /* the right hand's block: the view's kick with it */
-		if (!fp && g_render_only_on) render_only(obj, cur, e->count);           /* its render-only nodes, as the draw builds them */
+		if (fp && !(e->datum & 1u) && !ip_off(8)) kick_blend((int)((e->datum >> 8) & 3u), a);   /* the right hand's block: the view's kick with it */
+		if (!fp && g_render_only_on && !ip_off(64)) render_only(obj, cur, e->count);           /* its render-only nodes, as the draw builds them */
+		{ DWORD *wr = g_wr + e->first * 13u; for (k = 0; k < e->count * 13u; k++) wr[k] = U32(cur + 4 * k); }
 	}
 	for (i = 0; i < g_own_n; i++)                                                 /* the units' own fields (6i.48) */
 	{
@@ -979,8 +1134,8 @@ static void blend(void)
 		DWORD obj = object_of(o->datum);
 		float c[13], r[13], dd = 0.0f;
 		int same = 1;
-		o->obj = 0;
-		if (!obj) continue;
+		o->obj = 0; o->dset = 0;
+		if (!obj || ip_off(2)) continue;
 		for (k = 0; k < (DWORD)o->n; k++)
 		{
 			c[k] = F32(obj + g_own_off[k]);
@@ -994,6 +1149,7 @@ static void blend(void)
 		nlerp(r + 3, o->v + 3, c + 3, a); nlerp(r + 6, o->v + 6, c + 6, a);
 		if (o->n > 9) nlerp(r + 9, o->v + 9, c + 9, a);
 		if (o->n > 12) r[12] = o->v[12] == c[12] ? c[12] : o->v[12] + (c[12] - o->v[12]) * a;
+		if (ip_camera()) { for (k = 0; k < 3; k++) o->d[k] = r[k] - c[k]; o->dset = 1; continue; }   /* (the camera's copy moved instead) */
 		for (k = 0; k < (DWORD)o->n; k++) o->bk[k] = U32(obj + g_own_off[k]);
 		o->obj = obj; g_own_set++; o->type = U8(obj + 0xAA);
 		for (k = 0; k < (DWORD)o->n; k++) { F32(obj + g_own_off[k]) = r[k]; o->wr[k] = U32(obj + g_own_off[k]); }
@@ -1003,7 +1159,7 @@ static void blend(void)
 		ip_hk *h = &g_hk[i];
 		float c[3], dd = 0.0f;
 		h->set = 0;
-		if (ip_cam_motion(h->datum) != h->motion) continue;
+		if (ip_off(4) || ip_cam_motion(h->datum) != h->motion) continue;
 		for (k = 0; k < 3; k++) { c[k] = F32(h->motion + 0x70u + 4u * k); if (!(c[k] == c[k] && h->v[k] == h->v[k] && c[k] < 1e9f && c[k] > -1e9f)) break; dd += (c[k] - h->v[k]) * (c[k] - h->v[k]); }
 		if (k < 3 || !(dd < 16.0f) || dd == 0.0f) continue;
 		for (k = 0; k < 3; k++) h->bk[k] = U32(h->motion + 0x70u + 4u * k);
@@ -2019,8 +2175,87 @@ void __cdecl h2n_animation_resource(long resource, long size, void *data)
 		rk_patch((DWORD)(ULONG_PTR)p, (DWORD)size - i);
 	}
 }
+/* (s11b, a test: H2N_TEST_NOHEADTRACK=1) the head-tracking of characters toward the local player's camera (0x1132f0, in the
+ * tick's animation) given no camera: to see whether the camera the frames leave reaches the game through it */
+extern char game_head_track[] __asm__("?unit_eyes_look_at_target@@YIXJPBKJPAUtransform4x3f@@@Z");
+extern char game_player_state[] __asm__("?camera_observer_player_get_view_state@@YIPAUs_player_state@@J@Z");
+static void *__attribute__((fastcall)) no_camera(long index) { (void)index; return 0; }
+static void head_track_test(void)
+{
+	static int done;
+	BYTE *p = (BYTE *)game_head_track;
+	DWORD k, old;
+	if (done) return;
+	done = 1;
+	if (!h2n_env_int("H2N_TEST_NOHEADTRACK", 0)) return;
+	for (k = 0; k < 0x100; k++)
+		if (p[k] == 0xE8 && (DWORD)(ULONG_PTR)(p + k + 5) + *(DWORD *)(p + k + 1) == (DWORD)(ULONG_PTR)game_player_state)
+		{
+			VirtualProtect(p + k, 5, PAGE_EXECUTE_READWRITE, &old);
+			*(DWORD *)(p + k + 1) = (DWORD)(ULONG_PTR)no_camera - (DWORD)(ULONG_PTR)(p + k + 5);
+			VirtualProtect(p + k, 5, old, &old);
+			h2n_log("       test: the characters' head-tracking given no camera (H2N_TEST_NOHEADTRACK, its call at %08lx)\n", (DWORD)(ULONG_PTR)(p + k));
+			return;
+		}
+	h2n_log("       test: H2N_TEST_NOHEADTRACK - the call was not found\n");
+}
+/* (s11b, a game bug) the ai's two scratch buffers (0x1caae0) are carved from one block (g_510c44, 0x452e8 bytes) that the
+ * draw's visibility (0x3f660) and its bit-vector pools use too, between the ticks. A path search leaves part of its start
+ * (s_path_location at +0x70) unwritten and 0x1f46f0 copies it into the actor (+0x5b4): the actor took what the last
+ * frame's draw left there - another camera, other poses (the in-between frames), another window, and the ai differed.
+ * The block cleared before each tick: within a tick its users are the game's own, the same each time. H2N_AISCRATCH_CLEAR=0: as it was. */
+extern char game_ai_scratch_get[] __asm__("?ai_scratch_buffer_get@@YIPAEXZ");
+extern char g_layer_code_begin[] __asm__("_h2n_scrub_stack");
+typedef BYTE *(__attribute__((fastcall)) *ai_scratch_get_fn)(void);
+static DWORD g_ais_tick = 0xffffffffu;
+static unsigned g_ais_clears;
+static BYTE *__attribute__((fastcall)) ai_scratch_get(void)    /* the game's, and on the tick's first loan the block cleared */
+{
+	BYTE *r = ((ai_scratch_get_fn)(void *)game_ai_scratch_get)(), *block = *(BYTE *volatile *)0x510c44u;
+	DWORD time = U32(GAME_TIME), tick = pointer(time) ? U32(time + 8) : 0xfffffffeu;
+	{   /* (testing, H2N_AISLOG=from,to) each loan of those ticks logged */
+		static int f = -2, t2; if (f == -2) { const char *e = getenv("H2N_AISLOG"); f = -1; if (e && *e && sscanf(e, "%d,%d", &f, &t2) != 2) f = -1; }
+		int __cdecl h2n_autotest_tick(void); int lt = h2n_autotest_tick(); if (f >= 0 && lt >= f && lt <= t2) h2n_log("aisloan level %d tick %lu r %08lx block %08lx used %d %d from %08lx clear %d\n", lt, (unsigned long)tick, (unsigned long)(ULONG_PTR)r, (unsigned long)(ULONG_PTR)block,
+			*(volatile BYTE *)0x4f55b4u, *(volatile BYTE *)((BYTE *)0x4f55b4u + 12), (unsigned long)(ULONG_PTR)__builtin_return_address(0), tick != g_ais_tick);
+	}
+	if (r && r == block && tick != g_ais_tick && !*(volatile BYTE *)((BYTE *)0x4f55b4u + 12))   /* (buffer 0 out, buffer 1 not) */
+	{
+		g_ais_tick = tick; g_ais_clears++;
+		memset(block, 0, 0x452e8);
+	}
+	return r;
+}
+static void ai_scratch_clear(void)       /* (once) the game's calls of 0x1caae0 pointed at ai_scratch_get */
+{
+	static int done;
+	BYTE *at, *from = (BYTE *)0x596000u, *to = (BYTE *)g_layer_code_begin;
+	DWORD was;
+	int n = 0;
+	if (done) return;
+	done = 1;
+	if (!h2n_env_int("H2N_AISCRATCH_CLEAR", 1) || to <= from || to - from > 0x800000) return;
+	for (at = from; at + 5 <= to; at++)     /* (each call made writable on its own: see timing.c clock_calls_to) */
+		if (at[0] == 0xE8 && at + 5 + *(long *)(at + 1) == (BYTE *)game_ai_scratch_get && VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &was))
+		{
+			*(long *)(at + 1) = (long)((BYTE *)(void *)ai_scratch_get - (at + 5)); n++;
+			VirtualProtect(at, 5, was, &was); FlushInstructionCache(GetCurrentProcess(), at, 5); at += 4;
+		}
+	h2n_log("       ai scratch: the block the draw and Havok share cleared on each tick's first loan to the ai (%d calls; H2N_AISCRATCH_CLEAR=0: as it was)\n", n);
+}
+void __cdecl h2n_rec_tick_control(void);
 void __cdecl h2n_ip_tick_before(void)
 {
+	{   /* (record / replay) the unused stack cleared before each tick: locals the game reads before writing (the pathfinder's
+	       link targets' padding, path.cpp s_path_link_target.unknown02, kept in the actor at +0x5b8) then hold the same
+	       whatever ran since the frame's end - which differs with the frame rate. H2N_TICK_SCRUB=0: as before */
+		static int on = -1; int h2n_async_step(void); void h2n_scrub_stack(unsigned bytes);
+		if (on < 0) on = h2n_env_int("H2N_TICK_SCRUB", 1) ? 1 : 0;
+		if (on && h2n_async_step()) h2n_scrub_stack(0x40000);
+	}
+	h2n_rec_tick_control();                       /* (input.c: the trace's per-tick player control) */
+	{ void __cdecl h2n_local_seed_tick(void); h2n_local_seed_tick(); }   /* (timing.c: the local seed the tick finds, at any frame rate) */
+	ai_scratch_clear();
+	head_track_test();
 	aim_log();                                    /* (H2N_AIMLOG=1 only: where the shots go) */
 	LONGLONG t0 = ip_clock();
 	h2n_perf_tick();
@@ -2034,6 +2269,10 @@ void __cdecl h2n_ip_tick_before(void)
 	snapshot();
 	g_ip_cost += ip_clock() - t0;
 }
+/* (s11d) in camera mode the objects are blended after the director: its camera records (0x4E9BD4, the listener at
+ * 0x4E64BC) are the game's own state, read by the next tick (the head turn's target, the sound), so they are built from
+ * the nodes as the tick left them; the view is moved to the blend by h2n_ip_view in the draw (H2N_IP_LATE=0: before) */
+static int ip_late(void) { static int v = -1; if (v < 0) v = h2n_env_int("H2N_IP_LATE", 1) ? 1 : 0; return v && ip_camera(); }
 void __cdecl h2n_ip_director_before(void)
 {
 	LONGLONG t0;
@@ -2042,8 +2281,9 @@ void __cdecl h2n_ip_director_before(void)
 	if (g_ca_set || g_ca_n) ca_restore();
 	if (g_own_set) own_restore();
 	if (g_blended) restore_nodes();
+	ro_sample_all();                              /* (s11b) render-only parts as at full detail, before the draw */
 	g_frame_blended = 0;
-	blend();
+	if (!ip_late()) blend();
 	g_ip_cost += ip_clock() - t0;
 }
 void __cdecl h2n_ip_draw_before(void)
@@ -2053,11 +2293,12 @@ void __cdecl h2n_ip_draw_before(void)
 	h2n_perf(4);                                  /* (s9q: the draw starts) */
 	t0 = ip_clock();
 	g_ptc_hold = (unsigned char)ip_on();
+	if (ip_late()) { g_frame_blended = 0; blend(); }   /* (s11d) camera mode: blended after the cameras, which build the game's own records from the tick */
 	if (g_own_set) own_restore();                 /* the units' own fields: back before the draw (the nodes after it) */
 	{
 		static int carry = -1;                    /* (s9q, for comparing: H2N_CARRY=0 leaves what the objects carry where the tick put it) */
 		if (carry < 0) carry = h2n_env_int("H2N_CARRY", 1) ? 1 : 0;
-		if (carry && g_frame_blended && g_blended) ca_apply();  /* what the blended objects carry, moved with them for the draw */
+		if (carry && g_frame_blended && g_blended && !ip_off(32)) ca_apply();  /* what the blended objects carry, moved with them for the draw */
 	}
 	g_ip_cost += ip_clock() - t0;
 	if (g_frames_blended && h2n_env_int("H2N_INTERP", 1) == 2)
@@ -2089,13 +2330,14 @@ void __cdecl h2n_ip_draw_after(void)
 	if (g_ca_set || g_ca_n) ca_restore();          /* what they carry, first */
 	if (g_own_set) own_restore();
 	if (g_blended) restore_nodes();
+	head_turn_all();                              /* (s11c) the head turn, on the tick's nodes */
 	g_ip_cost += ip_clock() - t0;
 }
 static unsigned g_ptc_kept;
 void __cdecl h2n_ip_particle(void *system)       /* before a particle system's update (0x174990 -> 0x174a30), 6i.35 */
 {
 	BYTE *s = (BYTE *)system;
-	if (!g_ptc_hold || !s) return;
+	if (!g_ptc_hold || !s || ip_off(16)) return;
 	if (s[0xd] & 2) { s[0xd] |= 1; g_ptc_kept++; }   /* spawned at the tick (bit 1): counts as having spawned again (bit 0) */
 }
 

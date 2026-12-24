@@ -57,7 +57,7 @@ CONDITIONS = {
 
 def parse_conditions(text):
     out = []
-    for part in text.split(","):
+    for part in re.split(r",(?=[A-Za-z_]\w*(?::|,|$))", text):    # (a comma inside a value, as in X=a,1,2, stays)
         part = part.strip()
         if not part:
             continue
@@ -166,8 +166,8 @@ def log_result(path):
         for line in f:
             if "replay: over at" in line:
                 out["over"] = line.strip()
-            m = re.search(r"replay: first out of step at level tick (\d+)", line)
-            if m:
+            m = re.search(r"replay: (?:first out of step|OUT OF STEP) at level tick (\d+)", line)   # (the second: as it happens, for a run stopped early)
+            if m and out["first_off"] is None:
                 out["first_off"] = int(m.group(1))
             if "*** " in line or "exception" in line.lower():
                 out["crash"] = True
@@ -194,7 +194,7 @@ def run(exe, out_dir, rec_env, cond_name, cond_env, args, minutes, extra=None):
         env["H2N_FPSLIMIT"] = rec_env.get("H2N_HZ", "60")                   # (real speed: as many frames a second as it was recorded at)
     env.update(extra or {})
     env["H2N_REPLAY_TRACE"] = trace
-    targs = types.SimpleNamespace(keys=autotest.menu_keys(int(rec_env.get("H2N_HZ", "60"))), stop=args.stop, shot_every=10 ** 8, replay=rec_env["H2N_REPLAY"],
+    targs = types.SimpleNamespace(keys=autotest.menu_keys(int(env.get("H2N_HZ", "60"))), stop=args.stop, shot_every=10 ** 8, replay=rec_env["H2N_REPLAY"],
                                   keep_cache=False, timeout=max(args.timeout, int(minutes * 60 * 3) + 600))
     busy = burners(max(2, (os.cpu_count() or 4) // 2)) if cond_name == "busy" else []
     try:
@@ -235,6 +235,8 @@ def check_recording(name, conditions, args, say):
                                 else "(no end of replay in the log: it stopped early or crashed)")
         if not r["over"] and r["first_off"] is None and args.stop:
             verdict += ", in step with the recording so far"
+        elif not r["over"] and r["first_off"] is not None:
+            verdict += ", OUT OF STEP with the recording from level tick %d" % r["first_off"]
         say("  %-16s %5d ticks  %s" % (os.path.basename(d), len(t), verdict.replace("replay: ", "")))
         for line in r["lines"]:
             say("                   " + line)

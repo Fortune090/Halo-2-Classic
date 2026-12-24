@@ -671,7 +671,18 @@ static void trace_pools(FILE *out, int tick)
 		if (!name[0] || max > 65536 || !each || each > 0x10000 || data < base || data >= base + size) continue;
 		bytes = max * each;
 		if (data + bytes > base + size) bytes = base + size - data;
-		for (k = 0; k + 4 <= bytes; k += 4) { hash ^= *(const DWORD *)(ULONG_PTR)(data + k); hash *= 16777619u; }
+		{   /* (words never read whose bits are another system's leftovers: left out of the hash, not of the dump) the actor's path
+		       location entries (+0x5b8, +0x5c0, +0x5c8: short type, short unknown02, long index - path.cpp only compares type and
+		       index): unknown02 is the pathfinder's stack padding, which holds what the resource cache's allocator
+		       (physical_memory_allocator_reserve, its least-recently-used candidates) left there, and that follows the frames drawn */
+			int actor = each == 0x888 && !strcmp(name, "actor");
+			for (k = 0; k + 4 <= bytes; k += 4)
+			{
+				DWORD w = *(const DWORD *)(ULONG_PTR)(data + k), o = k % each;
+				if (actor && (o == 0x5b8 || o == 0x5c0 || o == 0x5c8)) w &= 0xffffu;
+				hash ^= w; hash *= 16777619u;
+			}
+		}
 		for (k = 0; name[k]; k++) if (name[k] == ' ') name[k] = '_';
 		fprintf(out, " %s=%08lx", name, (unsigned long)hash);
 		if (want && strstr(want, name) && tick >= from && tick <= to)
@@ -687,7 +698,8 @@ static void trace_pools(FILE *out, int tick)
    write's code address, the seed after it and the code addresses on the stack - two replays' lists compared name the
    code that drew a different number of times */
 #define SW_MAX 20000
-static struct { int tick; DWORD eip, value, stack[6], stime, vb; } g_sw[SW_MAX];
+static struct { int tick; DWORD eip, value, stack[6], stime, vb, win, esp, found[3]; } g_sw[SW_MAX];
+int __cdecl h2n_ip_own_window(void);   /* (interp.c) the local units' own fields are blended right now */
 static volatile LONG g_sw_n;
 static DWORD g_sw_addr, g_sw_main;
 static int g_sw_tick;
@@ -703,10 +715,19 @@ static LONG CALLBACK sw_handler(EXCEPTION_POINTERS *e)
 			DWORD *sp = (DWORD *)c->Esp;
 			int k = 0, i;
 			g_sw[n].tick = g_sw_tick; g_sw[n].eip = (DWORD)e->ExceptionRecord->ExceptionAddress; g_sw[n].value = *(DWORD *)g_sw_addr;
-			for (i = 0; i < 256 && k < 6; i++) { DWORD v = sp[i]; if (v >= 0x401000u && v < 0x1700000u) g_sw[n].stack[k++] = v; }
+			for (i = 0; i < 1024 && k < 6; i++) { DWORD v = sp[i]; if ((v >= 0x12000u && v < 0x379000u) || (v >= 0x596000u && v < 0xa1f000u)) g_sw[n].stack[k++] = v; }
 			while (k < 6) g_sw[n].stack[k++] = 0;
 			{ DWORD snd = *(volatile DWORD *)0x4E6380u; g_sw[n].stime = snd >= 0x10000u ? *(DWORD *)(snd + 0x84) : 0; }
 			g_sw[n].vb = (DWORD)*(volatile __int64 *)0x485AB0u;
+			g_sw[n].win = (DWORD)h2n_ip_own_window();
+			g_sw[n].esp = getenv("H2N_SW_EDI") ? c->Edi : c->Esp;   /* (H2N_SW_EDI=1: the edi register in its place) */
+			{   /* (testing, H2N_SW_SCAN=1) where else the new value is: the ai's scratch block and the stack below, first 3 places */
+				static int scan = -1; DWORD v = g_sw[n].value, b = *(volatile DWORD *)0x510c44u, a; int f = 0;
+				if (scan < 0) { const char *w = getenv("H2N_SW_SCAN"); scan = w && atoi(w); }
+				g_sw[n].found[0] = g_sw[n].found[1] = g_sw[n].found[2] = 0;
+				if (scan && b >= 0x10000u) for (a = b; a + 4 <= b + 0x452e8u && f < 3; a += 2) if (*(DWORD *)a == v) g_sw[n].found[f++] = a;
+				if (scan) for (a = c->Esp - 0x8000u; a + 4 <= c->Esp + 0x4000u && f < 3; a += 2) if (*(DWORD *)a == v && a != g_sw_addr) g_sw[n].found[f++] = a;
+			}
 			g_sw_n = n + 1;
 		}
 	}
@@ -720,7 +741,7 @@ static DWORD WINAPI sw_set(LPVOID on)
 	SuspendThread(t);
 	memset(&c, 0, sizeof(c)); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
 	GetThreadContext(t, &c);
-	if (on) { c.Dr0 = g_sw_addr; c.Dr7 = (c.Dr7 & ~0x000f0003u) | 1u | (1u << 16) | (3u << 18); }   /* (local, on write, 4 bytes) */
+	if (on) { const char *rw = getenv("H2N_REPLAY_WATCHRW"); c.Dr0 = g_sw_addr; c.Dr7 = (c.Dr7 & ~0x000f0003u) | 1u | ((rw && atoi(rw) ? 3u : 1u) << 16) | (3u << 18); }   /* (local, on write - or read too - 4 bytes) */
 	else { c.Dr0 = 0; c.Dr7 &= ~0x000f0003u; }
 	SetThreadContext(t, &c);
 	ResumeThread(t);
@@ -732,6 +753,32 @@ static HANDLE sw_thread(LPVOID on)
 {
 	sw_create_t create = (sw_create_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateThread");
 	return create ? create(NULL, 0, sw_set, on, 0, NULL) : NULL;
+}
+/* (H2N_REPLAY_WATCHPOOL=array,element,offset - with H2N_REPLAY_SEEDWATCH=from,to for the ticks) the watch on one word of a
+ * game state data array instead: the array found by its name as the pools line has it */
+static DWORD pool_word(const char *spec)
+{
+	char want[40]; unsigned idx = 0, off = 0;
+	DWORD base = *(volatile DWORD *)(0x4e3b60u + 0x2520), size = *(volatile DWORD *)(0x4e3b60u + 0x2524), at;
+	if (sscanf(spec, "%39[^,],%u,%x", want, &idx, &off) != 3 || base < 0x10000u || !size || size > 0x4000000u) return 0;
+	if (!strcmp(want, "addr")) return off;   /* (addr,0,0x<address>: a word anywhere) */
+	if (!strcmp(want, "aiscratch")) { DWORD b = *(volatile DWORD *)0x510c44u; return b >= 0x10000u ? b + idx * 0x22974u + off : 0; }   /* (the ai's scratch buffer idx) */
+	if (!strcmp(want, "player")) { DWORD __cdecl h2n_local_unit_object(int u); DWORD o = h2n_local_unit_object((int)idx); return o ? o + off : 0; }   /* (local player idx's unit) */
+	for (at = base + 0x2c; at + 4 <= base + size; at += 4)
+	{
+		const unsigned char *h;
+		char name[33];
+		DWORD k;
+		if (*(const DWORD *)(ULONG_PTR)at != 0x64407440u) continue;
+		h = (const unsigned char *)(ULONG_PTR)(at - 0x2c);
+		memcpy(name, h, 32); name[32] = 0;
+		for (k = 0; name[k]; k++) if (name[k] == ' ') name[k] = '_';
+		if (strcmp(name, want) || idx >= *(const DWORD *)(h + 0x20) || (strcmp(want, "object") && off + 4 > *(const DWORD *)(h + 0x24))) continue;
+		if (!strcmp(want, "object"))                                       /* (an object: its own memory, by its index) */
+		{ DWORD o = *(const DWORD *)(ULONG_PTR)(*(const DWORD *)(h + 0x44) + idx * *(const DWORD *)(h + 0x24) + 8); return o >= 0x10000u ? o + off : 0; }
+		return *(const DWORD *)(h + 0x44) + idx * *(const DWORD *)(h + 0x24) + off;
+	}
+	return 0;
 }
 static void seed_watch(FILE *out, int tick)
 {
@@ -746,9 +793,11 @@ static void seed_watch(FILE *out, int tick)
 	if (from < 0) return;
 	{
 		LONG i, n = g_sw_n;
-		for (i = 0; i < n; i++)
-			fprintf(out, "  seedw %d t%lu v%lu %08lx -> %08lx  %08lx %08lx %08lx %08lx %08lx %08lx\n", g_sw[i].tick, (unsigned long)g_sw[i].stime, (unsigned long)g_sw[i].vb, (unsigned long)g_sw[i].eip, (unsigned long)g_sw[i].value,
+		for (i = 0; i < n; i++) {
+			fprintf(out, "  seedw %d t%lu v%lu w%lu %08lx -> %08lx  %08lx %08lx %08lx %08lx %08lx %08lx\n", g_sw[i].tick, (unsigned long)g_sw[i].stime, (unsigned long)g_sw[i].vb, (unsigned long)g_sw[i].win, (unsigned long)g_sw[i].eip, (unsigned long)g_sw[i].value,
 				(unsigned long)g_sw[i].stack[0], (unsigned long)g_sw[i].stack[1], (unsigned long)g_sw[i].stack[2], (unsigned long)g_sw[i].stack[3], (unsigned long)g_sw[i].stack[4], (unsigned long)g_sw[i].stack[5]);
+			fprintf(out, "  seedw+ esp %08lx found %08lx %08lx %08lx\n", (unsigned long)g_sw[i].esp, (unsigned long)g_sw[i].found[0], (unsigned long)g_sw[i].found[1], (unsigned long)g_sw[i].found[2]);
+		}
 		g_sw_n = 0;
 	}
 	g_sw_tick = tick;
@@ -758,7 +807,9 @@ static void seed_watch(FILE *out, int tick)
 		HANDLE h;
 		if (g < 0x10000u) return;
 		g_sw_addr = g + 4; g_sw_main = GetCurrentThreadId();
+		{ const char *w = getenv("H2N_REPLAY_WATCHGAMESEED"); if (w && atoi(w)) g_sw_addr = g; }   /* (or the game seed, g_4e7408 +0) */
 		{ const char *w = getenv("H2N_REPLAY_WATCHSOUND"); DWORD snd = *(volatile DWORD *)0x4E6380u; if (w && atoi(w) && snd >= 0x10000u) g_sw_addr = snd + 0x80; }   /* (or the sound clock's base) */
+		{ const char *w = getenv("H2N_REPLAY_WATCHPOOL"); DWORD a; if (w && *w && (a = pool_word(w))) g_sw_addr = a; }   /* (or a word of a data array) */
 		if ((h = sw_thread((LPVOID)1))) { WaitForSingleObject(h, INFINITE); CloseHandle(h); }
 		armed = 1;
 		fprintf(out, "  seedw armed at %08lx\n", (unsigned long)g_sw_addr);
@@ -788,6 +839,7 @@ static void rec_trace(int tick)
 	fprintf(f, "%d seed %08x objects %u places %08x facing %08x %08x frame %u\n", tick, v[0], v[1], v[2], v[3], v[4], h2n_frames());
 	{ const char *pools = getenv("H2N_REPLAY_POOLS"); if (!pools || atoi(pools)) trace_pools(f, tick); }
 	seed_watch(f, tick);
+	{ unsigned short cw; unsigned int mx; __asm__ volatile ("fnstcw %0" : "=m"(cw)); __asm__ volatile ("stmxcsr %0" : "=m"(mx)); fprintf(f, "  fpu cw %04x mxcsr %08x\n", cw, mx); }   /* (s11b) the floating point modes the tick runs in */
 	{ DWORD snd = *(volatile DWORD *)0x4E6380u; if (snd >= 0x10000u) fprintf(f, "  sclock vb %lu last %lu time %lu base %lu elapsed %08lx\n", (unsigned long)*(volatile __int64 *)0x485AB0u, (unsigned long)*(volatile __int64 *)0x4E6398u, (unsigned long)*(DWORD *)(snd + 0x84), (unsigned long)*(DWORD *)(snd + 0x80), (unsigned long)*(DWORD *)(snd + 0x84 + 4 * 0)); }
 	if (tick == dump_at)
 	{
@@ -823,6 +875,117 @@ static void rec_trace(int tick)
 	}
 	if (tick % 300 == 0) fflush(f);
 #undef f
+}
+/* (interp.c h2n_ip_tick_before, inside the tick loop before each tick) what the tick is about to read of local player 0's
+ * control: its player_control entry (*(0x4ED284) + 0x14, 0x94 bytes: the unit, the facing +0x10, the action, the aim) -
+ * a per-tick recording's candidate, compared between replays at other frame rates */
+/* H2N_REPLAY_PC=<trace>: (a per-tick replay's test) each tick's entry as that trace's "pc" lines have it, written over the
+ * one the frames made, just before the tick reads it */
+static DWORD (*g_pc_rows)[37]; static int g_pc_n = -1; static unsigned g_pc_set;
+static void pc_load(void)
+{
+	const char *name = getenv("H2N_REPLAY_PC");
+	FILE *in;
+	char line[1024];
+	g_pc_n = 0;
+	if (!name || !*name || !(in = h2n_real_fopen(name, "r"))) return;
+	g_pc_rows = calloc(40000, sizeof(*g_pc_rows));
+	while (g_pc_rows && fgets(line, sizeof(line), in))
+	{
+		int t, k, at = 0, used;
+		char *p = line;
+		if (strncmp(p, "  pc ", 5) || sscanf(p + 5, "%d%n", &t, &used) != 1 || t < 0 || t >= 40000) continue;
+		p += 5 + used;
+		if (!strncmp(p, " again", 6)) continue;                      /* (the first of a tick's) */
+		for (k = 0; k < 37 && sscanf(p, " %lx%n", &g_pc_rows[t][k], &at) == 1; k++) p += at;
+		if (k == 37 && t + 1 > g_pc_n) g_pc_n = t + 1;
+	}
+	fclose(in);
+	h2n_log("replay: player control of %d ticks from %s, written before each tick\n", g_pc_n, name);
+}
+/* (a per-tick recording's test) the tick's whole input, the simulation block game_loop_tick (0x137fe0) takes from the
+ * simulation world (0x682e0) and hands to 0x683a0 and on through the tick (the player actions at +0xc, the units' controls,
+ * the player updates): H2N_BLOCKREC=<file> writes it each level tick (tick, then 0x4048 bytes), H2N_BLOCKPLAY=<file> puts
+ * that file's back over it before the tick uses it. game_loop_tick's call of 0x683a0 goes through block_take. */
+extern char game_block_apply[] __asm__("?simulation_apply_tick_update@@YGXPAE@Z");
+extern char game_loop_tick_fn[] __asm__("?game_loop_tick@@YIXXZ");
+typedef void (__attribute__((stdcall)) *block_apply_fn)(BYTE *block);
+static FILE *g_blk_rec, *g_blk_play; static unsigned g_blk_n, g_blk_set, g_blk_miss;
+static int g_blk_play_tick = -1; static BYTE g_blk_buf[0x4048];
+int h2n_env_int(const char *name, int otherwise);
+#define BLK_EXTRA (0x94 + 0x358 + 4)  /* (after the block: local player 0's control entry, *(0x4ED284) + 0x14, its camera record, 0x4E9BD4, the local seed *(0x4E7408) + 4) */
+static BYTE g_blk_extra[BLK_EXTRA];
+static void __attribute__((stdcall)) block_take(BYTE *block)
+{
+	int tick = h2n_autotest_tick();
+	DWORD pc = *(volatile DWORD *)0x4ED284u;
+	if (tick >= 0 && g_blk_rec && pc >= 0x10000u)
+	{
+		fwrite(&tick, 4, 1, g_blk_rec); fwrite(block, 0x4048, 1, g_blk_rec);
+		fwrite((void *)(pc + 0x14), 0x94, 1, g_blk_rec); fwrite((void *)0x4E9BD4u, 0x358, 1, g_blk_rec); fwrite((void *)(*(volatile DWORD *)0x4E7408u + 4), 4, 1, g_blk_rec);
+		g_blk_n++; if (!(g_blk_n % 300)) fflush(g_blk_rec);
+	}
+	if (tick >= 0 && g_blk_play && pc >= 0x10000u)
+	{
+		while (g_blk_play_tick < tick && fread(&g_blk_play_tick, 4, 1, g_blk_play) == 1 && fread(g_blk_buf, 0x4048, 1, g_blk_play) == 1 && fread(g_blk_extra, BLK_EXTRA, 1, g_blk_play) == 1) {}
+		if (g_blk_play_tick == tick)
+		{
+			memcpy(block, g_blk_buf, 0x4048);
+			if (h2n_env_int("H2N_BLOCKPLAY_PC", 1)) memcpy((void *)(pc + 0x14), g_blk_extra, 0x94);
+			if (h2n_env_int("H2N_BLOCKPLAY_CAM", 1)) memcpy((void *)0x4E9BD4u, g_blk_extra + 0x94, 0x358);
+			if (h2n_env_int("H2N_BLOCKPLAY_SEED", 1)) memcpy((void *)(*(volatile DWORD *)0x4E7408u + 4), g_blk_extra + 0x94 + 0x358, 4);
+			g_blk_set++;
+		}
+		else g_blk_miss++;
+		if (g_trace_file && !((g_blk_set + g_blk_miss) % 1000)) fprintf(g_trace_file, "  blocks put back %u, missing %u\n", g_blk_set, g_blk_miss);
+	}
+	{   /* (interp.c h2n_ip_tick_before) the unused stack cleared again: the file written here, or read, leaves different
+	       locals behind for the tick that follows (H2N_TICK_SCRUB=0: as before) */
+		static int on = -1; int h2n_async_step(void); void h2n_scrub_stack(unsigned bytes);
+		if (on < 0) on = h2n_env_int("H2N_TICK_SCRUB", 1) ? 1 : 0;
+		if (on && h2n_async_step()) h2n_scrub_stack(0x40000);
+	}
+	((block_apply_fn)(void *)game_block_apply)(block);
+}
+static void block_hook(void)
+{
+	static int done;
+	const char *rec = getenv("H2N_BLOCKREC"), *play = getenv("H2N_BLOCKPLAY");
+	BYTE *at, *from = (BYTE *)game_loop_tick_fn;
+	DWORD was;
+	if (done) return;
+	done = 1;
+	if (rec && *rec) g_blk_rec = h2n_real_fopen(rec, "wb");
+	if (play && *play) g_blk_play = h2n_real_fopen(play, "rb");
+	if (!g_blk_rec && !g_blk_play) return;
+	VirtualProtect(from, 0x100, PAGE_EXECUTE_READWRITE, &was);
+	for (at = from; at < from + 0x100; at++)
+		if (at[0] == 0xE8 && at + 5 + *(long *)(at + 1) == (BYTE *)game_block_apply)
+		{
+			*(long *)(at + 1) = (long)((BYTE *)(void *)block_take - (at + 5));
+			h2n_log("replay: the tick's simulation block %s (call at %p)\n", g_blk_play ? "put back from H2N_BLOCKPLAY" : "written to H2N_BLOCKREC", (void *)at);
+			break;
+		}
+	VirtualProtect(from, 0x100, was, &was);
+	FlushInstructionCache(GetCurrentProcess(), from, 0x100);
+}
+void __cdecl h2n_rec_tick_control(void)
+{
+	block_hook();
+	static int last = -1;
+	DWORD g = *(volatile DWORD *)0x4ED284u, k;
+	int tick;
+	if (g_pc_n < 0) pc_load();
+	if (g_pc_n > 0 && g >= 0x10000u && (tick = h2n_autotest_tick()) >= 0 && tick < g_pc_n && tick != last && g_pc_rows[tick][0])
+	{
+		for (k = 0; k < 37; k++) *(volatile DWORD *)(g + 0x14 + k * 4) = g_pc_rows[tick][k];
+		g_pc_set++;
+	}
+	if (!g_trace_file || g < 0x10000u || (tick = h2n_autotest_tick()) < 0) return;
+	fprintf(g_trace_file, "  pc %d%s", tick, tick == last ? " again" : "");
+	last = tick;
+	for (k = 0; k < 0x94; k += 4) fprintf(g_trace_file, " %08lx", (unsigned long)*(volatile DWORD *)(g + 0x14 + k));
+	fprintf(g_trace_file, "\n");
 }
 /* (interp.c h2n_look_end, each frame's look) the frame's seconds and the game's own look, before the mouse */
 void __cdecl h2n_rec_trace_look(float dt, const float *out, const unsigned *sample, const float *extra)

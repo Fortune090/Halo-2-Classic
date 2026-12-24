@@ -394,7 +394,29 @@ static void clock_note_other_thread(void *from);
 static DWORD clock_read(void *from, int waits);
 static DWORD __stdcall game_tick_count(void) { return clock_read(__builtin_return_address(0), 1); }
 static DWORD __stdcall pump_tick_count(void) { return clock_read(__builtin_return_address(0), 0); }   /* (the sound's pump, run again and again while a load is waited for - as often as the disk's speed makes: never a wait on the clock) */
-static DWORD clock_read(void *from, int waits)          /* (whole milliseconds a blank since the last call: the same steps however many blanks came before) */
+/* (testing, H2N_CLOCKLOG=from,to) the game's clock reads of those ticks: where from and what they got, logged at the end */
+static struct { int tick; void *from; DWORD v; } g_cl[4096]; static volatile LONG g_cl_n; static int g_cl_from = -2, g_cl_to;
+int h2n_autotest_tick(void);
+void h2n_clock_log_report(void);
+static void clock_log(void *from, DWORD v)
+{
+	int t; LONG i;
+	if (g_cl_from == -2) { const char *e = getenv("H2N_CLOCKLOG"); g_cl_from = -1; if (e && *e && sscanf(e, "%d,%d", &g_cl_from, &g_cl_to) != 2) g_cl_from = -1; }
+	if (g_cl_from < 0) return;
+	t = h2n_autotest_tick();
+	if (t > g_cl_to) { static LONG done; if (!InterlockedExchange(&done, 1)) h2n_clock_log_report(); return; }
+	if (t < g_cl_from) return;
+	i = InterlockedIncrement(&g_cl_n) - 1;
+	if (i < 4096) { g_cl[i].tick = t; g_cl[i].from = from; g_cl[i].v = v; }
+}
+void h2n_clock_log_report(void)
+{
+	LONG i, n = g_cl_n < 4096 ? g_cl_n : 4096;
+	for (i = 0; i < n; i++) h2n_log("clocklog %d %08lx %08lx\n", g_cl[i].tick, (unsigned long)(ULONG_PTR)g_cl[i].from, (unsigned long)g_cl[i].v);
+}
+static DWORD clock_read_(void *from, int waits);
+static DWORD clock_read(void *from, int waits) { DWORD v = clock_read_(from, waits); clock_log(from, v); return v; }
+static DWORD clock_read_(void *from, int waits)
 {
 	int hz = h2n_refresh > 0 ? h2n_refresh : 60;
 	__int64 v;
@@ -519,19 +541,26 @@ static void clock_note_other_thread(void *from)       /* (the first 16 places ot
 }
 static int clock_calls_to(char *code, unsigned size, char *thunk, char *imp, void *to)   /* calls to thunk (E8) or through imp (FF 15) in [code, code + size), pointed at to */
 {
+	/* (each call made writable on its own: one protect over the whole code put the first page's protection back on all of
+	   it, and took away the writes of another thread patching code at the same time - main.c at start) */
 	unsigned char *at = (unsigned char *)code, *end = at + size;
 	int n = 0;
 	DWORD was;
-	if (!VirtualProtect(code, size, PAGE_EXECUTE_READWRITE, &was)) return 0;
 	for (; at + 6 <= end; at++)
 	{
 		if (at[0] == 0xe8 && at + 5 + *(long *)(at + 1) == (unsigned char *)thunk)
-		{ *(long *)(at + 1) = (long)((unsigned char *)to - (at + 5)); n++; at += 4; }
+		{
+			if (!VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &was)) continue;
+			*(long *)(at + 1) = (long)((unsigned char *)to - (at + 5)); n++;
+			VirtualProtect(at, 5, was, &was); FlushInstructionCache(GetCurrentProcess(), at, 5); at += 4;
+		}
 		else if (imp && at[0] == 0xff && at[1] == 0x15 && *(DWORD *)(at + 2) == (DWORD)(ULONG_PTR)imp)
-		{ at[0] = 0xe8; *(long *)(at + 1) = (long)((unsigned char *)to - (at + 5)); at[5] = 0x90; n++; at += 5; }
+		{
+			if (!VirtualProtect(at, 6, PAGE_EXECUTE_READWRITE, &was)) continue;
+			at[0] = 0xe8; *(long *)(at + 1) = (long)((unsigned char *)to - (at + 5)); at[5] = 0x90; n++;
+			VirtualProtect(at, 6, was, &was); FlushInstructionCache(GetCurrentProcess(), at, 6); at += 5;
+		}
 	}
-	VirtualProtect(code, size, was, &was);
-	FlushInstructionCache(GetCurrentProcess(), code, size);
 	return n;
 }
 static void game_clocks_install(void)
@@ -633,8 +662,34 @@ static void local_seed_reset(void)
 	h = (h ^ (frame++ << 20)) * 0x27D4EB2Fu;
 	*(volatile DWORD *)(g + 4) = h ^ (h >> 15);
 }
+/* (record / replay, before each tick: interp.c h2n_ip_tick_before) the local seed as a 60 Hz run's tick finds it - the
+ * second frame's end reseeding (frame 1 of the tick) - whatever the frame rate: the tick draws on it too (a dialogue
+ * line's permutation, 0x20f2d0 -> sound_choose_permutation), and at 120 Hz the frame before a tick is the tick's fourth.
+ * Off by default (H2N_SEED_TICK=1: on): per-frame code sometimes draws on the seed between a frame's end and the tick,
+ * so it changes a 60 Hz run (Outskirts from tick 2987); a per-tick recording keeps the tick's own seed instead (input.c). */
+static int async_step(void);
+void __cdecl h2n_local_seed_tick(void)
+{
+	static int on = -1;
+	DWORD g = *(volatile DWORD *)0x4E7408u, t = *(volatile DWORD *)0x510C54u, h;
+	if (on < 0) on = h2n_env_int("H2N_SEED_TICK", 0) ? 1 : 0;
+	if (!on || !async_step() || g < 0x10000u || t < 0x10000u) return;
+	h = (*(volatile DWORD *)g ^ 0x9E3779B9u) * 0x85EBCA6Bu;
+	h = (h ^ *(volatile DWORD *)(t + 8)) * 0xC2B2AE35u;
+	h = (h ^ (1u << 20)) * 0x27D4EB2Fu;
+	*(volatile DWORD *)(g + 4) = h ^ (h >> 15);
+}
+/* (main.c, just before the game's entry) the fixed step's first look, and its patching of the game's code, on the main
+ * thread once main.c's own patching is done: the first ReleaseSemaphore / SwitchToThread of a layer thread (these are this
+ * program's for all its code) used to start it while main.c still patched code, and a write of one faulted (rarely) */
+static volatile LONG g_async_allowed;
+static int async_step(void);
+void h2n_async_step_start(void) { g_async_allowed = 1; async_step(); }
 static int async_step(void)
 {
+	static volatile LONG once;   /* (first asked for by whichever thread gets here first: the others wait for the answer) */
+	if (g_async_step < 0 && !g_async_allowed) return 0;
+	if (g_async_step < 0 && InterlockedCompareExchange(&once, 1, 0) != 0) { while (g_async_step < 0) Sleep(0); }
 	if (g_async_step < 0)
 	{
 		const char *force = getenv("H2N_ASYNCSTEP");
@@ -687,7 +742,8 @@ BOOL __stdcall h2n_SwitchToThread(void) __asm__("_SwitchToThread@0");
 BOOL __stdcall h2n_SwitchToThread(void)
 {
 	if (g_async_step < 0) async_step();
-	if (g_async_step && g_async_pending && GetCurrentThreadId() == g_main_tid) async_flush();   /* (the main thread waits for its work: function_120d50) */
+	if (g_async_step > 0 && g_async_pending && GetCurrentThreadId() == g_main_tid) async_flush();   /* (the main thread waits for its work: function_120d50) */
+	if (!g_real_switch) g_real_switch = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SwitchToThread");
 	return g_real_switch();
 }
 static int main_in_vblank_wait(void)
