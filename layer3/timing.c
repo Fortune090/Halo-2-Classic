@@ -1181,7 +1181,14 @@ unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsign
 		static int told;
 		if (!told++) h2n_log("       fixed step (H2N_FIXEDSTEP): every frame is %u vertical blank(s) of game time, whatever it took\n", waits ? waits : 1);
 		if (async_step()) { if (!g_main_tid) g_main_tid = g_clock_tid = GetCurrentThreadId(); async_flush(); local_seed_reset(); }   /* (record / replay) the frame's end: the loader's work done */
-		for (unsigned i = 0; i < (waits ? waits : 1u); i++) vblank_fire();
+		unsigned blanks = waits ? waits : 1u;
+		{	/* (replay, input.c) seeking forward: the frame is as many ticks of game time as the seek runs a frame */
+			int __cdecl h2n_seek_ticks(void);
+			int k = h2n_seek_ticks();
+			unsigned want = k > 0 ? (unsigned)(k * (h2n_refresh > 0 ? h2n_refresh : 60) + 29) / 30u : 0;
+			if (want > blanks) blanks = want;
+		}
+		for (unsigned i = 0; i < blanks; i++) vblank_fire();
 	}
 	else
 	{
