@@ -1305,7 +1305,7 @@ static void th_frame(unsigned waits)
 	while (tick >= 0 && g_th_script_at < g_th_script_n && tick >= g_th_script[g_th_script_at].tick)
 	{
 		const th_step *s = &g_th_script[g_th_script_at++];
-		if (s->speed == -1) { th_set(1, g_th_speed, tick, "H2N_THEATRE_SCRIPT"); g_th_pause_left = s->frames ? s->frames : 1; }
+		if (s->speed == -1) { th_set(1, g_th_speed, tick, "H2N_THEATRE_SCRIPT"); g_th_pause_left = (s->frames ? s->frames : 1) + 1; }   /* (+1: counted down on this frame too) */
 		else th_set(0, s->speed == -2 ? g_th_speed : s->speed, tick, "H2N_THEATRE_SCRIPT");
 	}
 	if (g_th_paused && g_th_pause_left && !--g_th_pause_left) th_set(0, g_th_speed, tick, "the script's pause over");
