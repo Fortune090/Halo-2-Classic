@@ -246,6 +246,7 @@ void __cdecl h2n_input_live(void) { g_binds_read = 0; g_mouse_sens = g_mouse_zoo
 /* gfx9.c: the mouse moved (raw input counts) or its wheel turned, while the game's window has the pointer */
 void __cdecl h2n_mouse_raw(long dx, long dy)
 {
+	{ void __cdecl h2n_fc_mouse(long dx, long dy); h2n_fc_mouse(dx, dy); }   /* (interp.c: the theatre's free camera reads them in a replay) */
 	if (!g_mouse_capture || (!dx && !dy)) return;
 	InterlockedExchangeAdd(&g_mouse_dx, dx); InterlockedExchangeAdd(&g_mouse_dy, dy);
 	g_km_last = 1; g_mouse_used = 1;
@@ -1409,6 +1410,8 @@ static void rec_mouse(long *dx, long *dy)
 	while (g_rp_mouse_at < g_rp_mouse_n && g_rp_mice[g_rp_mouse_at].tick < tick) g_rp_mouse_at++;
 	if (g_rp_mouse_at < g_rp_mouse_n && g_rp_mice[g_rp_mouse_at].tick == tick) { *dx = g_rp_mice[g_rp_mouse_at].dx; *dy = g_rp_mice[g_rp_mouse_at].dy; g_rp_mouse_at++; }
 }
+/* (interp.c, the free camera) 1 a replay, 0 not, -1 not known yet */
+int __cdecl h2n_replaying(void) { return g_rec < 0 ? -1 : g_rec == 2; }
 /* (timing.c, every frame) the level over: the recording closed; a replay played to its end: 1 = stop the run */
 int __cdecl h2n_record_frame(void)
 {
