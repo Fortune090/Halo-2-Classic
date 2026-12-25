@@ -1356,7 +1356,10 @@ int __cdecl h2n_seek_ticks(void)
 /* render_draw_and_present_frame's call of render_draw_game_views: left out while seeking forward */
 static void seek_draw_views(void)
 {
-	if (h2n_seek_ticks() > 0 && (g_seek_draw_every <= 0 || g_seek_frames % (unsigned)g_seek_draw_every)) return;
+	/* (but drawn while the game waits for textures or geometry - 0x4e6470, 0x4e64a0, frames the draw counts down, and
+	   the ticks wait for: left out, no frame would ever be shown again) */
+	int loading = *(volatile long *)0x4e6470u > 0 || *(volatile long *)0x4e64a0u > 0;
+	if (!loading && h2n_seek_ticks() > 0 && (g_seek_draw_every <= 0 || g_seek_frames % (unsigned)g_seek_draw_every)) return;
 	if (g_seek_target >= 0) g_seek_drawn++;
 	((void (*)(void))(void *)game_draw_views)();
 }
