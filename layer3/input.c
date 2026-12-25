@@ -496,8 +496,17 @@ void h2n_pad_rumble_stop(void)
  * the first tick they differ at is logged ("out of step"). The run stops when the recording is over.
  * Both want a fixed-step run (H2N_FIXEDSTEP=1, H2N_HZ=60) with the same seed: the game is the same from the same input
  * only when each of its ticks is the same number of frames.
- * The file: one line of text ("H2REC 1 map=... diff=... seed=... sens=... zoom=... invert=..."), then entries of
- * 'P' tick flags pad (26 bytes), 'M' tick dx dy (13), 'C' tick x y z yaw pitch (25), 'E' tick (5). ---- */
+ * The file: one line of text ("H2REC 2 map=... diff=... seed=... sens=... zoom=... invert=... ticks=1"), then entries of
+ * 'P' tick flags pad (26 bytes), 'M' tick dx dy (13), 'C' tick x y z yaw pitch (25), 'E' tick (5), and (version 2) each
+ * level tick's state 'T' tick length payload (9 + length): what the tick takes in - the simulation block game_loop_tick
+ * hands on (0x4048 bytes: the players' actions, the units' controls, the game time and seed), local player 0's control
+ * entry, its camera record and the local seed (see block_take). A replay of a version-2 file lays each tick's state over
+ * the game's, so it keeps step at any rate and with smoothing, whatever the recording was made at; the controller's
+ * readings still go in (the menus, a cutscene skipped) and the position checks still say whether it keeps step.
+ * The payload: a byte (1: a key tick, against zeros - one each 1800 ticks, to seek from; 0: against the tick before),
+ * then runs of (bytes the same, varint; bytes changed, varint; those bytes).
+ * H2N_REPLAY_CONVERT=<file> (with H2N_REPLAY): writes the recording again as version 2, its ticks' states taken from
+ * the replay; H2N_REPLAY_TICKS=0: a version-2 file replayed from its readings alone. ---- */
 int __cdecl h2n_autotest_tick(void);
 int __cdecl h2n_player_check(float *v);                 /* interp.c: port 1's player's position and facing */
 static int g_rec = -1;                                  /* -1 not looked, 0 off, 1 recording, 2 replaying */
@@ -513,6 +522,66 @@ static rec_pad_entry g_rp_cur;
 static unsigned char g_rp_flags_now(void) { return g_rp_cur.flags; }
 static unsigned g_rp_skipped, g_rp_reused, g_rp_checked, g_rp_off, g_rp_over, g_rp_off_tick;
 static float g_rp_worst;
+/* (version 2) each tick's state */
+#define TS_BLOCK 0x4048
+#define TS_EXTRA (0x94 + 0x358 + 4)
+#define TS_SIZE (TS_BLOCK + TS_EXTRA)
+#define TS_KEY_EVERY 1800
+typedef struct { int tick; const unsigned char *payload; unsigned len; } rec_tick_entry;
+int h2n_env_int(const char *name, int otherwise);
+static rec_tick_entry *g_ts; static unsigned g_ts_n, g_ts_at, g_ts_used, g_ts_missed; static int g_ts_cur_tick = -1;
+static unsigned char *g_rp_data;                        /* (the file, kept: the ticks' payloads point into it) */
+static unsigned char g_ts_state[TS_SIZE], g_ts_prev[TS_SIZE], g_ts_play[TS_SIZE], g_ts_out[TS_SIZE + TS_SIZE / 8 + 64];
+static int g_ts_last_key = -TS_KEY_EVERY; static unsigned g_ts_written, g_ts_bytes;
+static FILE *g_conv_file; static unsigned char g_conv_end[5]; static int g_conv_has_end;
+static unsigned char *ts_varint(unsigned char *o, unsigned v) { while (v >= 0x80) { *o++ = (unsigned char)(v | 0x80); v >>= 7; } *o++ = (unsigned char)v; return o; }
+static const unsigned char *ts_get_varint(const unsigned char *p, const unsigned char *end, unsigned *v)
+{
+	unsigned r = 0, shift = 0;
+	while (p < end && shift < 32) { unsigned char b = *p++; r |= (unsigned)(b & 0x7f) << shift; if (!(b & 0x80)) { *v = r; return p; } shift += 7; }
+	*v = 0; return NULL;
+}
+/* cur against prev (or zeros, key): the payload in g_ts_out, its length returned */
+static unsigned ts_encode(const unsigned char *cur, const unsigned char *prev, int key)
+{
+	static const unsigned char zeros[TS_SIZE];
+	unsigned char *o = g_ts_out;
+	unsigned i = 0;
+	if (key) prev = zeros;
+	*o++ = (unsigned char)(key ? 1 : 0);
+	while (i < TS_SIZE)
+	{
+		unsigned same = i, from, to, run = 0;
+		while (i < TS_SIZE && cur[i] == prev[i]) i++;
+		if (i >= TS_SIZE) break;                            /* (the rest the same: nothing more) */
+		from = i;
+		for (; i < TS_SIZE; i++)                            /* (changed bytes, until four the same in a row) */
+		{
+			if (cur[i] != prev[i]) run = 0;
+			else if (++run == 4) break;
+		}
+		to = i < TS_SIZE ? i - 3 : TS_SIZE - run;
+		o = ts_varint(o, from - same); o = ts_varint(o, to - from);
+		memcpy(o, cur + from, to - from); o += to - from;
+		i = to;
+	}
+	return (unsigned)(o - g_ts_out);
+}
+static int ts_decode(const unsigned char *p, unsigned len, unsigned char *state)
+{
+	const unsigned char *end = p + len;
+	unsigned at = 0, same, changed;
+	if (!len) return 0;
+	if (*p++ & 1) memset(state, 0, TS_SIZE);
+	while (p < end)
+	{
+		if (!(p = ts_get_varint(p, end, &same)) || !(p = ts_get_varint(p, end, &changed))) return 0;
+		at += same;
+		if (at + changed > TS_SIZE || p + changed > end) return 0;
+		memcpy(state + at, p, changed); p += changed; at += changed;
+	}
+	return 1;
+}
 static void put32(unsigned char *b, unsigned v) { memcpy(b, &v, 4); }
 static unsigned get32(const unsigned char *b) { unsigned v; memcpy(&v, b, 4); return v; }
 static void rec_write(const unsigned char *b, unsigned n)
@@ -527,9 +596,16 @@ static void rec_end(int tick, const char *why)
 	if (!g_rec_file) return;
 	b[0] = 'E'; put32(b + 1, (unsigned)tick); rec_write(b, 5);
 	fclose(g_rec_file); g_rec_file = NULL;
-	h2n_log("recording: over at level tick %d (%s): %u entries\n", tick, why, g_rec_entries);
+	h2n_log("recording: over at level tick %d (%s): %u entries, %u ticks' states (%u bytes, %.1f a tick)\n", tick, why, g_rec_entries, g_ts_written, g_ts_bytes, g_ts_written ? (double)g_ts_bytes / g_ts_written : 0.0);
 }
-static void __cdecl rec_at_exit(void) { if (g_rec == 1) rec_end((int)g_rec_last_tick, "the program closed"); }
+static void conv_end(void)
+{
+	if (!g_conv_file) return;
+	if (g_conv_has_end) fwrite(g_conv_end, 1, 5, g_conv_file);
+	fclose(g_conv_file); g_conv_file = NULL;
+	h2n_log("replay: written again: %u ticks' states, %u bytes (%.1f a tick)\n", g_ts_written, g_ts_bytes, g_ts_written ? (double)g_ts_bytes / g_ts_written : 0.0);
+}
+static void __cdecl rec_at_exit(void) { if (g_rec == 1) rec_end((int)g_rec_last_tick, "the program closed"); conv_end(); }
 FILE *h2n_real_fopen(const char *name, const char *mode);
 static void replay_load(const char *name)
 {
@@ -543,7 +619,7 @@ static void replay_load(const char *name)
 	fclose(f);
 	end = data + size;
 	for (p = data; p < end && *p != '\n'; p++) {}
-	if (p >= end || size < 6 || memcmp(data, "H2REC 1", 7)) { free(data); h2n_log("replay: %s is not a recording of this build's kind\n", name); return; }
+	if (p >= end || size < 6 || (memcmp(data, "H2REC 1", 7) && memcmp(data, "H2REC 2", 7))) { free(data); h2n_log("replay: %s is not a recording of this build's kind\n", name); return; }
 	*p = 0;
 	{
 		const char *s;
@@ -551,7 +627,13 @@ static void replay_load(const char *name)
 		g_rp_zoom = (s = strstr((char *)data, " zoom=")) ? (float)atof(s + 6) : 1.0f;
 		g_rp_invert = (s = strstr((char *)data, " invert=")) ? atoi(s + 8) : 0;
 		h2n_log("replay: %s (%s)\n", name, (char *)data);
-		if ((s = strstr((char *)data, " hz=")) && atoi(s + 4) > 0)     /* (made at another rate: each frame another share of a tick - it cannot keep step) */
+		if ((s = getenv("H2N_REPLAY_CONVERT")) && *s)
+		{	/* (written again as version 2: the header, the readings and checks now, the ticks' states as the replay runs) */
+			g_conv_file = h2n_real_fopen(s, "wb");
+			if (!g_conv_file) h2n_log("replay: %s cannot be written (H2N_REPLAY_CONVERT)\n", s);
+			else { fprintf(g_conv_file, "H2REC 2%s%s\n", (char *)data + 7, strstr((char *)data, " ticks=") ? "" : " ticks=1"); h2n_log("replay: written again with each tick's state to %s\n", s); }
+		}
+		if (!memcmp(data, "H2REC 1", 7) && (s = strstr((char *)data, " hz=")) && atoi(s + 4) > 0)     /* (made at another rate: each frame another share of a tick - it cannot keep step) */
 		{
 			const char *now = getenv("H2N_HZ");
 			if (!now || atoi(now) != atoi(s + 4)) h2n_log("replay: WARNING: recorded at %d vertical blanks a second, replayed at %s (H2N_HZ): it will not keep step\n", atoi(s + 4), now ? now : "the default");
@@ -560,13 +642,15 @@ static void replay_load(const char *name)
 	p++;
 	{
 		/* counted first, then filled */
-		unsigned pads = 0, mice = 0, checks = 0, pass;
+		unsigned pads = 0, mice = 0, checks = 0, ticks = 0, pass;
 		for (pass = 0; pass < 2; pass++)
 		{
 			unsigned char *q = p;
-			unsigned a = 0, b = 0, c = 0;
+			unsigned a = 0, b = 0, c = 0, d = 0;
 			if (pass)
 			{
+				g_ts = (rec_tick_entry *)calloc(ticks + 1, sizeof(rec_tick_entry));
+				if (!g_ts) { free(data); h2n_log("replay: no memory for it\n"); return; }
 				g_rp_pads = (rec_pad_entry *)calloc(pads + 1, sizeof(rec_pad_entry));
 				g_rp_mice = (rec_mouse_entry *)calloc(mice + 1, sizeof(rec_mouse_entry));
 				g_rp_checks = (rec_check_entry *)calloc(checks + 1, sizeof(rec_check_entry));
@@ -587,17 +671,38 @@ static void replay_load(const char *name)
 				}
 				else if (*q == 'M' && q + 13 <= end) { if (pass) { g_rp_mice[b].tick = tick; g_rp_mice[b].dx = (long)get32(q + 5); g_rp_mice[b].dy = (long)get32(q + 9); } b++; q += 13; }
 				else if (*q == 'C' && q + 25 <= end) { if (pass) { g_rp_checks[c].tick = tick; memcpy(g_rp_checks[c].v, q + 5, 20); } c++; q += 25; }
-				else if (*q == 'E' && q + 5 <= end) { if (pass) g_rp_end_tick = (unsigned)tick; q += 5; }
+				else if (*q == 'E' && q + 5 <= end) { if (pass) { g_rp_end_tick = (unsigned)tick; memcpy(g_conv_end, q, 5); g_conv_has_end = 1; } q += 5; continue; }
+				else if (*q == 'T' && q + 9 <= end && q + 9 + get32(q + 5) <= end)
+				{
+					unsigned len = get32(q + 5);
+					if (pass) { g_ts[d].tick = tick; g_ts[d].payload = q + 9; g_ts[d].len = len; }
+					d++; q += 9 + len; continue;
+				}
 				else break;                                   /* (cut short: what was written before is used) */
 			}
-			pads = a; mice = b; checks = c;
+			pads = a; mice = b; checks = c; ticks = d;
 		}
-		g_rp_pad_n = pads; g_rp_mouse_n = mice; g_rp_check_n = checks;
+		if (g_conv_file)
+		{	/* (the readings and checks copied as they are; the old ticks' states, and the end, left out) */
+			unsigned char *q = p;
+			while (q < end)
+			{
+				unsigned n = *q == 'P' ? 26 : *q == 'M' ? 13 : *q == 'C' ? 25 : *q == 'E' ? 5 : *q == 'T' && q + 9 <= end ? 9 + get32(q + 5) : 0;
+				if (!n || q + n > end) break;
+				if (*q != 'T' && *q != 'E') fwrite(q, 1, n, g_conv_file);
+				q += n;
+			}
+			fflush(g_conv_file);
+		}
+		g_rp_pad_n = pads; g_rp_mouse_n = mice; g_rp_check_n = checks; g_ts_n = ticks;
+		if (ticks && !h2n_env_int("H2N_REPLAY_TICKS", 1)) { h2n_log("replay: its %u ticks' states not used (H2N_REPLAY_TICKS=0)\n", ticks); g_ts_n = 0; }
+		else if (ticks) h2n_log("replay: %u ticks' states (version 2): each tick's input laid over the game's, at any rate\n", ticks);
 		if (!g_rp_end_tick && pads) g_rp_end_tick = (unsigned)g_rp_pads[pads - 1].tick;
 		h2n_log("replay: %u controller readings, %u mouse readings, %u position checks, up to level tick %u (%.1f minutes)\n", pads, mice, checks, g_rp_end_tick, g_rp_end_tick / 1800.0);
 	}
-	free(data);
+	if (g_ts_n) g_rp_data = data; else free(data);
 	g_rec = 2;
+	if (g_conv_file) atexit(rec_at_exit);
 }
 static void rec_init(void)
 {
@@ -609,7 +714,7 @@ static void rec_init(void)
 		const char *map = getenv("H2N_AUTOSTART"), *diff = getenv("H2N_AUTODIFF"), *seed = getenv("H2N_AUTOSEED"), *fixed = getenv("H2N_FIXEDSTEP");
 		g_rec_file = h2n_real_fopen(record, "wb");
 		if (!g_rec_file) { h2n_log("recording: %s cannot be written\n", record); return; }
-		fprintf(g_rec_file, "H2REC 1 map=%s diff=%s seed=%s sens=%g zoom=%g invert=%d hz=%s fixedstep=%s interp=%d\n", map ? map : "-", diff ? diff : "0", seed ? seed : "1",
+		fprintf(g_rec_file, "H2REC 2 map=%s diff=%s seed=%s sens=%g zoom=%g invert=%d hz=%s fixedstep=%s interp=%d ticks=1\n", map ? map : "-", diff ? diff : "0", seed ? seed : "1",
 			h2n_mouse_sensitivity(), h2n_mouse_zoom(), h2n_mouse_invert(), getenv("H2N_HZ") ? getenv("H2N_HZ") : "-", fixed ? fixed : "0", getenv("H2N_INTERP") ? atoi(getenv("H2N_INTERP")) : 1);
 		g_rec = 1;
 		atexit(rec_at_exit);
@@ -944,7 +1049,7 @@ typedef void (__attribute__((stdcall)) *block_apply_fn)(BYTE *block);
 static FILE *g_blk_rec, *g_blk_play; static unsigned g_blk_n, g_blk_set, g_blk_miss;
 static int g_blk_play_tick = -1; static BYTE g_blk_buf[0x4048];
 int h2n_env_int(const char *name, int otherwise);
-#define BLK_EXTRA (0x94 + 0x358 + 4)  /* (after the block: local player 0's control entry, *(0x4ED284) + 0x14, its camera record, 0x4E9BD4, the local seed *(0x4E7408) + 4) */
+#define BLK_EXTRA TS_EXTRA  /* (after the block: local player 0's control entry, *(0x4ED284) + 0x14, its camera record, 0x4E9BD4, the local seed *(0x4E7408) + 4) */
 static BYTE g_blk_extra[BLK_EXTRA];
 static void __attribute__((stdcall)) block_take(BYTE *block)
 {
@@ -955,6 +1060,37 @@ static void __attribute__((stdcall)) block_take(BYTE *block)
 		fwrite(&tick, 4, 1, g_blk_rec); fwrite(block, 0x4048, 1, g_blk_rec);
 		fwrite((void *)(pc + 0x14), 0x94, 1, g_blk_rec); fwrite((void *)0x4E9BD4u, 0x358, 1, g_blk_rec); fwrite((void *)(*(volatile DWORD *)0x4E7408u + 4), 4, 1, g_blk_rec);
 		g_blk_n++; if (!(g_blk_n % 300)) fflush(g_blk_rec);
+	}
+	if (tick >= 0 && pc >= 0x10000u && ((g_rec == 1 && g_rec_file) || g_conv_file))
+	{	/* (version 2) the tick's state, against the one before */
+		FILE *out = g_conv_file ? g_conv_file : g_rec_file;
+		unsigned char head[9]; unsigned len; int key = tick - g_ts_last_key >= TS_KEY_EVERY || tick < g_ts_last_key;
+		memcpy(g_ts_state, block, TS_BLOCK); memcpy(g_ts_state + TS_BLOCK, (void *)(pc + 0x14), 0x94);
+		memcpy(g_ts_state + TS_BLOCK + 0x94, (void *)0x4E9BD4u, 0x358); memcpy(g_ts_state + TS_BLOCK + 0x94 + 0x358, (void *)(*(volatile DWORD *)0x4E7408u + 4), 4);
+		if (key) g_ts_last_key = tick;
+		len = ts_encode(g_ts_state, g_ts_prev, key);
+		head[0] = 'T'; put32(head + 1, (unsigned)tick); put32(head + 5, len);
+		fwrite(head, 1, 9, out); fwrite(g_ts_out, 1, len, out);
+		memcpy(g_ts_prev, g_ts_state, TS_SIZE);
+		g_ts_written++; g_ts_bytes += 9 + len;
+		if (!(g_ts_written % 300)) fflush(out);
+	}
+	if (tick >= 0 && pc >= 0x10000u && g_rec == 2 && g_ts_n)
+	{	/* (version 2 replay) the recording's state for this tick laid over the game's */
+		while (g_ts_at < g_ts_n && g_ts[g_ts_at].tick <= tick)
+		{
+			if (!ts_decode(g_ts[g_ts_at].payload, g_ts[g_ts_at].len, g_ts_play)) h2n_log("replay: tick %d's state is damaged\n", g_ts[g_ts_at].tick);
+			g_ts_cur_tick = g_ts[g_ts_at++].tick;
+		}
+		if (g_ts_cur_tick == tick)
+		{
+			memcpy(block, g_ts_play, TS_BLOCK);
+			memcpy((void *)(pc + 0x14), g_ts_play + TS_BLOCK, 0x94);
+			memcpy((void *)0x4E9BD4u, g_ts_play + TS_BLOCK + 0x94, 0x358);
+			memcpy((void *)(*(volatile DWORD *)0x4E7408u + 4), g_ts_play + TS_BLOCK + 0x94 + 0x358, 4);
+			g_ts_used++;
+		}
+		else g_ts_missed++;
 	}
 	if (tick >= 0 && g_blk_play && pc >= 0x10000u)
 	{
@@ -986,15 +1122,16 @@ static void block_hook(void)
 	DWORD was;
 	if (done) return;
 	done = 1;
+	if (g_rec < 0) rec_init();
 	if (rec && *rec) g_blk_rec = h2n_real_fopen(rec, "wb");
 	if (play && *play) g_blk_play = h2n_real_fopen(play, "rb");
-	if (!g_blk_rec && !g_blk_play) return;
+	if (!g_blk_rec && !g_blk_play && g_rec != 1 && !g_conv_file && !g_ts_n) return;
 	VirtualProtect(from, 0x100, PAGE_EXECUTE_READWRITE, &was);
 	for (at = from; at < from + 0x100; at++)
 		if (at[0] == 0xE8 && at + 5 + *(long *)(at + 1) == (BYTE *)game_block_apply)
 		{
 			*(long *)(at + 1) = (long)((BYTE *)(void *)block_take - (at + 5));
-			h2n_log("replay: the tick's simulation block %s (call at %p)\n", g_blk_play ? "put back from H2N_BLOCKPLAY" : "written to H2N_BLOCKREC", (void *)at);
+			h2n_log("replay: the tick's simulation block %s (call at %p)\n", g_blk_play ? "put back from H2N_BLOCKPLAY" : g_blk_rec ? "written to H2N_BLOCKREC" : g_rec == 1 || g_conv_file ? "recorded each tick" : "laid over from the recording", (void *)at);
 			break;
 		}
 	VirtualProtect(from, 0x100, was, &was);
@@ -1080,6 +1217,12 @@ static void rec_pad(h2n_pad *pad)
 	if (g_rp_pad_at < g_rp_pad_n && g_rp_pads[g_rp_pad_at].tick == tick) g_rp_cur = g_rp_pads[g_rp_pad_at++];
 	else g_rp_reused++;                                     /* (more readings in this tick than when it was recorded: the last one again) */
 	*pad = g_rp_cur.pad;
+	{	/* (per-tick test) H2N_REPLAY_INPUT=0: an idle controller - only the per-tick file (H2N_BLOCKPLAY) drives the game,
+		   while the recording's position checks still say whether it stays in step */
+		static int input_on = -1;
+		if (input_on < 0) { input_on = h2n_env_int("H2N_REPLAY_INPUT", 1) ? 1 : 0; if (!input_on) h2n_log("replay: the recording's controller readings not used (H2N_REPLAY_INPUT=0)\n"); }
+		if (!input_on) memset(pad, 0, sizeof(*pad));
+	}
 	rec_check(tick);
 	rec_trace(tick);
 }
@@ -1097,6 +1240,7 @@ static void rec_mouse(long *dx, long *dy)
 		return;
 	}
 	*dx = *dy = 0;
+	if (!h2n_env_int("H2N_REPLAY_INPUT", 1)) return;
 	while (g_rp_mouse_at < g_rp_mouse_n && g_rp_mice[g_rp_mouse_at].tick < tick) g_rp_mouse_at++;
 	if (g_rp_mouse_at < g_rp_mouse_n && g_rp_mice[g_rp_mouse_at].tick == tick) { *dx = g_rp_mice[g_rp_mouse_at].dx; *dy = g_rp_mice[g_rp_mouse_at].dy; g_rp_mouse_at++; }
 }
@@ -1116,5 +1260,7 @@ over:
 	h2n_log("replay: over at level tick %u of %u: %u position checks, %s (largest difference %.4f%s); readings: %u passed over, %u held over\n",
 		g_rec_last_tick, g_rp_end_tick, g_rp_checked, g_rp_off ? "OUT OF STEP" : "in step all the way", g_rp_worst, g_rp_off ? ", first at the tick above" : "", g_rp_skipped, g_rp_reused);
 	if (g_rp_off) h2n_log("replay: first out of step at level tick %u\n", g_rp_off_tick);
+	if (g_ts_n) h2n_log("replay: ticks' states laid over %u ticks, %u ticks without one\n", g_ts_used, g_ts_missed);
+	conv_end();
 	return 1;
 }

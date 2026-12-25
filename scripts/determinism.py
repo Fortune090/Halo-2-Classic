@@ -77,14 +77,14 @@ def recording(name):
     path = os.path.abspath(path)
     with open(path, "rb") as f:
         head = f.readline().decode("latin-1").split()
-    if head[:2] != ["H2REC", "1"]:
+    if head[:1] != ["H2REC"] or head[1:2] not in (["1"], ["2"]):
         sys.exit("%s is not a recording" % path)
     fields = dict(x.split("=", 1) for x in head[2:] if "=" in x)
     env = {"H2N_REPLAY": path, "H2N_AUTOSTART": fields.get("map", "03b_newmombasa"), "H2N_AUTODIFF": fields.get("diff", "0"),
            "H2N_AUTOSEED": fields.get("seed", "1"), "H2N_INTERP": fields.get("interp", "1"),
            "H2N_HZ": fields.get("hz", "60") if fields.get("hz", "60").isdigit() else "60",   # (the rate it was recorded at: a frame is 1/hz s of game time)
            "H2N_SECONDS": "0", "H2N_STOPFRAME": "0"}
-    minutes = os.path.getsize(path) / 39.0 / float(env["H2N_HZ"]) / 60.0      # (~39 bytes a frame)
+    minutes = autotest.recording_minutes(path, float(env["H2N_HZ"]))
     return path, fields, env, minutes
 
 

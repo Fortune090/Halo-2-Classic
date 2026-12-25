@@ -42,6 +42,18 @@ BASE_ENV = {
 }
 
 
+def recording_minutes(path, hz):
+    """a recording's length: its end entry's level tick (30 a second), or (cut short) a guess from its size"""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if size > 5:
+            f.seek(size - 5)
+            tail = f.read(5)
+            if tail[:1] == b"E":
+                return int.from_bytes(tail[1:], "little") / 1800.0
+    return size / 39.0 / hz / 60.0                                               # (version 1: ~39 bytes a frame)
+
+
 def menu_keys(hz=60):
     """the sign-in presses at the same game time whatever the rate (record.cmd scales them the same way)"""
     return ",".join("%s@f%d" % (k, f * hz // 60) for k, f in (("start", 900), ("a", 1300), ("a", 1700)))
@@ -157,14 +169,14 @@ def main():
         path = os.path.abspath(path)
         with open(path, "rb") as f:
             head = f.readline().decode("latin-1").split()
-        if head[:2] != ["H2REC", "1"]:
+        if head[:1] != ["H2REC"] or head[1:2] not in (["1"], ["2"]):
             sys.exit("%s is not a recording" % path)
         fields = dict(x.split("=", 1) for x in head[2:] if "=" in x)
         replay_env = {"H2N_REPLAY": path, "H2N_AUTOSTART": fields.get("map", "03b_newmombasa"), "H2N_AUTODIFF": fields.get("diff", "0"),
                       "H2N_AUTOSEED": fields.get("seed", "1"), "H2N_INTERP": fields.get("interp", "1"),          # (smoothing as it was recorded: it changes what the game does)
                       "H2N_HZ": fields.get("hz", "60") if fields.get("hz", "60").isdigit() else "60",   # (the rate it was recorded at: a frame is 1/hz s of game time)
                       "H2N_SECONDS": "0", "H2N_STOPFRAME": "0"}                    # (it stops itself at the recording's end)
-        minutes = os.path.getsize(path) / 39.0 / 60.0 / 60.0                      # (~39 bytes a frame, 60 frames a second)
+        minutes = recording_minutes(path, 60.0)
         args.timeout = max(args.timeout, int(minutes * 60 * 1.3) + 600)
         print("replay: %s (%s, about %.1f minutes)" % (path, " ".join(head[2:]), minutes))
     if args.keys is None:
