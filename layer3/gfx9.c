@@ -5864,14 +5864,10 @@ void gx_frame_counts(unsigned *draws, unsigned *skipped, unsigned *uploads)
  * put back afterwards (a state block, and the target and depth surfaces, which a state block does not hold). */
 static int g_fps_wanted = -1;                 /* the FPS counter (H2N_FPS; s10u: settable while the game runs) */
 static IDirect3DStateBlock9 *g_fps_block;
+static void dots_text(const char *text, int right);
 static void fps_overlay(void)
 {
-	static const unsigned short glyph[10] = { 0x7b6f, 0x2c97, 0x73e7, 0x73cf, 0x5bc9, 0x79cf, 0x79ef, 0x7249, 0x7bef, 0x7bcf };  /* 3x5, row by row */
 	static DWORD start, frames, shown;
-	struct dot { float x, y, z, rhw; DWORD colour; } v[6 * 96];
-	IDirect3DSurface9 *back = NULL, *target = NULL, *depth = NULL;
-	unsigned n = 0, digits;
-	float d, x0, y0;
 	char text[12];
 	DWORD now = GetTickCount();
 	if (g_fps_wanted < 0) g_fps_wanted = h2n_env_int("H2N_FPS", 0) ? 1 : 0;
@@ -5879,22 +5875,44 @@ static void fps_overlay(void)
 	frames++;
 	if (!start) start = now;
 	if (now - start >= 500) { shown = (DWORD)(frames * 1000.0 / (now - start) + 0.5); frames = 0; start = now; }
-	if (!g_fps_block && FAILED(IDirect3DDevice9_CreateStateBlock(g_device, D3DSBT_ALL, &g_fps_block))) { g_fps_wanted = 0; h2n_log("       picture: H2N_FPS: no state block, no counter\n"); return; }
 	snprintf(text, sizeof(text), "%lu", (unsigned long)(shown > 99999 ? 99999 : shown));
-	digits = (unsigned)strlen(text);
+	dots_text(text, 0);
+}
+/* (theatre, timing.c) a replay paused, slowed or hurried: "||", "1/2", "4x", ">>" in the top right corner */
+const char *__cdecl h2n_theatre_label(void);
+static void theatre_overlay(void)
+{
+	const char *label = g_device ? h2n_theatre_label() : NULL;
+	if (label) dots_text(label, 1);
+}
+/* a few letters in dots of a 3x5 font, on black, in the picture's top left (right = 0) or top right corner */
+static void dots_text(const char *text, int right)
+{
+	static const unsigned short glyph[10] = { 0x7b6f, 0x2c97, 0x73e7, 0x73cf, 0x5bc9, 0x79cf, 0x79ef, 0x7249, 0x7bef, 0x7bcf };  /* 3x5, row by row */
+	struct dot { float x, y, z, rhw; DWORD colour; } v[6 * 96];
+	IDirect3DSurface9 *back = NULL, *target = NULL, *depth = NULL;
+	unsigned n = 0, digits = (unsigned)strlen(text);
+	float d, x0, y0;
+	if (digits > 6) digits = 6;
+	if (!g_fps_block && FAILED(IDirect3DDevice9_CreateStateBlock(g_device, D3DSBT_ALL, &g_fps_block))) { g_fps_wanted = 0; h2n_log("       picture: H2N_FPS: no state block, no counter\n"); return; }
 	d = (float)(g_window_height / 180 > 2 ? g_window_height / 180 : 2);
 	x0 = d * 2; y0 = d * 2;
+	if (right) x0 = (float)(g_new_window ? g_picture_rect.right - g_picture_rect.left : (LONG)g_window_width) - d * 2 - digits * 4 * d + d;
 	if (g_new_window) { x0 += (float)g_picture_rect.left; y0 += (float)g_picture_rect.top; }
 #define H2N_QUAD(l, t, r, b, c) do { struct dot q[6] = { { l, t, 0, 1, c }, { r, t, 0, 1, c }, { l, b, 0, 1, c }, { r, t, 0, 1, c }, { r, b, 0, 1, c }, { l, b, 0, 1, c } }; \
 		memcpy(v + n, q, sizeof(q)); n += 6; } while (0)
 	H2N_QUAD(x0 - d, y0 - d, x0 + digits * 4 * d, y0 + 6 * d, 0xff000000u);
 	for (unsigned c = 0; c < digits; c++)
+	{
+		char ch = text[c];
+		unsigned g = ch >= '0' && ch <= '9' ? glyph[ch - '0'] : ch == '/' ? 0x12a4 : ch == 'x' ? 0x0aa8 : ch == '|' ? 0x2492 : ch == '>' ? 0x4454 : 0;
 		for (int bit = 0; bit < 15; bit++)
-			if (glyph[text[c] - '0'] >> (14 - bit) & 1)
+			if (g >> (14 - bit) & 1)
 			{
 				float l = x0 + c * 4 * d + (bit % 3) * d, t = y0 + (bit / 3) * d;
 				H2N_QUAD(l, t, l + d, t + d, 0xffffffffu);
 			}
+	}
 #undef H2N_QUAD
 	IDirect3DStateBlock9_Capture(g_fps_block);
 	IDirect3DDevice9_GetRenderTarget(g_device, 0, &target);
@@ -5971,7 +5989,12 @@ static void frame_limit_wait(void)
 		else h2n_log("       picture: Frame Limit off (uncapped)\n");
 	}
 	if (!g_limit) return;
-	period = g_limit_freq / g_limit;
+	{	/* (theatre, timing.c) a replay hurried: more frames a second; as fast as it goes: none held */
+		double __cdecl h2n_theatre_pace(double limit);
+		double rate = h2n_theatre_pace((double)g_limit);
+		if (rate <= 0.0) { g_limit_due = 0; return; }
+		period = (LONGLONG)((double)g_limit_freq / rate);
+	}
 	QueryPerformanceCounter(&now);
 	if (!g_limit_due || now.QuadPart - g_limit_due > period * 4) { g_limit_due = now.QuadPart + period; return; }   /* (first frame, or far behind: start again) */
 	for (;;)
@@ -6277,6 +6300,7 @@ static void gx_present_now(const gx_surface *back, int tick)     /* (tick: the a
 		}
 		else IDirect3DDevice9_ColorFill(g_device, window_surface, NULL, 0);
 		fps_overlay();                           /* (s9v: H2N_FPS; before a shot, so the shot has it too) */
+		theatre_overlay();                       /* (a replay paused, slowed or hurried) */
 		if (shot)
 		{
 			char name[64];

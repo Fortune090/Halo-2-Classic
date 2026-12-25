@@ -332,15 +332,24 @@ static void h2n_watch(void)
 BOOL __stdcall h2n_SwitchToThread(void) __asm__("_SwitchToThread@0");
 static int g_fixed_step = -1;
 static int fixed_step(void) { if (g_fixed_step < 0) g_fixed_step = h2n_env_int("H2N_FIXEDSTEP", 0) ? 1 : 0; return g_fixed_step; }
+/* (theatre, replay) how much game time each vertical blank of this frame is, in quarters of a blank: 4 normally, 0 while
+   the replay is paused, 1 or 2 in slow motion, more when fast (see the theatre's section, before h2n_present). The game's
+   clocks - its milliseconds (clock_read) and the sound's mix - go by these quarters, not by the blanks, so they keep with
+   the game's own time whatever the speed: g_th_adjust sums each blank's quarters less 4 (0 at normal speed, so the clocks
+   are then exactly as before). */
+static volatile LONG g_th_q = 4, g_th_adjust;
+static int g_th_on;                                     /* (the theatre runs: a replay under the fixed step) */
 static void vblank_fire(void)
 {
 	struct vblank_data data;
+	LONG q = g_th_q;
+	if (q != 4) InterlockedExchangeAdd(&g_th_adjust, q - 4);   /* (before the game's count: a clock read that sees it moved sees this too) */
 	data.vblank = (DWORD)InterlockedIncrement(&g_vblanks);
 	data.flags = 0;
 	if (g_swaps_shown != g_swaps_asked) { g_swaps_shown = g_swaps_asked; data.flags = 1; }   /* D3DVBLANK_SWAPDONE */
 	data.swap = (DWORD)g_swaps_shown;
 	if (g_callback) g_callback(&data);
-	{ void __cdecl apu_game_vblank(double seconds); apu_game_vblank(1.0 / (h2n_refresh > 0 ? h2n_refresh : 60)); }   /* (record / replay: the sound on the game's clock, apu.c) */
+	{ void __cdecl apu_game_vblank(double seconds); double s = 1.0 / (h2n_refresh > 0 ? h2n_refresh : 60); apu_game_vblank(q == 4 ? s : s * q * 0.25); }   /* (record / replay: the sound on the game's clock, apu.c; none while paused) */
 }
 /* (fixed step) a frame late by more than 250 ms gets a vertical blank from the clock only while the game's main thread is
  * waiting for one (in main_time_wait_for_vblank's spin): a frame that is only busy (loading part of the level) gets none.
@@ -392,6 +401,7 @@ extern int h2n_v15;
 extern char g_controller_update[] __asm__("?input_update_all@@YIXXZ");
 extern char g_get_tick_count_thunk[] __asm__("_GetTickCount@0");
 static __int64 g_tc_vblanks = -1;
+static LONG g_tc_adjust;                                /* (theatre: g_th_adjust as the clock last read it) */
 static DWORD g_tc_now = 0x10000000, g_tc_start = 0x10000000;
 static volatile DWORD g_tc_extra;                       /* (milliseconds given to waits: see game_tick_count) */
 static DWORD g_tc_spin, g_clock_tid;
@@ -436,12 +446,20 @@ static DWORD clock_read_(void *from, int waits)
 	static void *last_from;
 	if (!waits) from = NULL;
 	if (from != last_from) { last_from = from; g_tc_spin = 0; }   /* (a wait on the clock reads it from one place, again and again: the main loop run many times in a blank while a map loads - as many as the disk's speed makes - reads it from many, and is no wait) */
-	if (g_tc_vblanks >= 0 && v > g_tc_vblanks)
+	LONG adjust = g_th_adjust, da = adjust - g_tc_adjust;
+	if (g_tc_vblanks >= 0 && (v > g_tc_vblanks || da))
 	{	/* (at 60 a blank is 16 ms, as recordings made at 60 were; at another rate (H2N_HZ=120: 8.33) the fraction is carried, so
-		   the game's milliseconds keep up with its blanks) */
+		   the game's milliseconds keep up with its blanks. (theatre) The blanks of a paused, slowed or hurried frame are worth
+		   less or more of the game's time: da, in quarters of a blank - none while paused, so nothing the game times moves) */
 		static unsigned __int64 frac;
-		if (hz == 60) g_tc_now += (DWORD)((v - g_tc_vblanks) * 16);
-		else { frac += (unsigned __int64)(v - g_tc_vblanks) * 1000u; g_tc_now += (DWORD)(frac / (unsigned)hz); frac %= (unsigned)hz; }
+		__int64 quarters = (v > g_tc_vblanks ? (v - g_tc_vblanks) * 4 : 0) + da;
+		if (!da) { if (hz == 60) g_tc_now += (DWORD)((v - g_tc_vblanks) * 16); else { frac += (unsigned __int64)(v - g_tc_vblanks) * 1000u; g_tc_now += (DWORD)(frac / (unsigned)hz); frac %= (unsigned)hz; } }
+		else if (quarters > 0)
+		{
+			if (hz == 60) g_tc_now += (DWORD)(quarters * 4);
+			else { frac += (unsigned __int64)quarters * 250u; g_tc_now += (DWORD)(frac / (unsigned)hz); frac %= (unsigned)hz; }
+		}
+		g_tc_adjust = adjust;
 		g_tc_spin = 0;
 	}
 	else if (waits && ++g_tc_spin > CLOCK_SPIN)
@@ -595,7 +613,7 @@ static int io_stall_rule(void)          /* (H2N_IOSTALL=0: the watchdog's old ru
 static void controller_clock_install(void)
 {
 	int n;
-	g_tc_vblanks = GAME_VBLANKS;
+	g_tc_vblanks = GAME_VBLANKS; g_tc_adjust = g_th_adjust;
 	if (tick_calls_install(g_controller_update, 0x30))
 	{
 		*(volatile DWORD *)0x4E61BCu = g_tc_now;    /* (its last update's time, on the same clock) */
@@ -1169,6 +1187,149 @@ void __cdecl h2n_frame_status(char *text, unsigned size)
 	snprintf(text, size, "frame %u, vertical blanks %ld (the game's %ld, its last frame's %ld), %ld ms since the last frame", g_frames, (long)g_vblanks,
 		(long)GAME_VBLANKS, (long)GAME_LAST_FRAME, (long)((LONG)GetTickCount() - g_last_frame_ms));
 }
+/* ---- (theatre) a replay's playback controls: pause, slow motion, fast ----
+ * During a replay under the fixed step (H2N_REPLAY, H2N_FIXEDSTEP=1) the frames go on being drawn at any speed - the
+ * smoothing, the camera and what is drawn keep working - while the game is told that each frame is less or more of its
+ * time. A frame's seconds are the vertical blanks it took / the rate (main_time_advance_frame); its call in the main
+ * loop is pointed at th_advance_frame, which scales them: 0 while paused (no tick runs: the game's time update turns no
+ * seconds into no ticks and keeps its leftover, so the in-between frames hold still), 1/4 or 1/2 in slow motion (as a
+ * replay at 240 or 120 frames a second sees them: a tick every 8 or 4 frames, smooth), 2x and more when fast. The blanks
+ * themselves are fired as always (the game's frame pacing waits for them), and the game's other clocks - its
+ * milliseconds, the controllers' held times, the sound's time and mix - go by the same quarters (g_th_q, vblank_fire,
+ * clock_read): paused, nothing the game times moves and no sound is mixed (silence).
+ * What a replay lays over the game is matched by level tick (block_take, rec_pad), so frames without a tick only hold the
+ * last reading. Fast is kept to at most one tick a frame (the controller is read once a frame: a second tick in one frame
+ * would pass a reading over - a cutscene's skip, a menu's press); beyond that it asks the Frame Limit (H2N_FPSLIMIT, the
+ * replay's real speed) for more frames a second, and "as fast as it goes" lifts the limit.
+ * Keys (the keyboard, read directly - the controller and mouse are the recording's): Space pauses and resumes, [ and ]
+ * go slower and faster (1/4, 1/2, normal, 2x, 4x, as fast as it goes; from a pause they resume), Backspace is normal
+ * speed. The state is logged ("theatre: ...") and, when not normal, shown in the window's top right corner (gfx9.c).
+ * Tests: H2N_THEATRE_SCRIPT=pause@1500:300,slow2@2500,normal@3000,fast4@4000,max@5000,normal@6000 - at those level
+ * ticks: pause (for that many frames, 300 if not given: no tick passes while paused), resume, slow2, slow4, normal,
+ * fast2, fast4, max. H2N_THEATRE=0 turns the controls off. */
+#define TH_NORMAL 2
+static const struct { LONG q; const char *name, *label; } g_th_speeds[] = {
+	{ 1, "1/4 speed", "1/4" }, { 2, "1/2 speed", "1/2" }, { 4, "normal speed", NULL }, { 8, "2x speed", "2x" }, { 16, "4x speed", "4x" }, { 0, "as fast as it goes", ">>" } };
+#define TH_SPEEDS ((int)(sizeof(g_th_speeds) / sizeof(g_th_speeds[0])))
+static int g_th_speed = TH_NORMAL, g_th_paused;
+static volatile LONG g_th_rate_x4 = 4;                  /* (the Frame Limit's multiple, in quarters; 0: no limit) */
+static unsigned g_th_pause_left, g_th_since_frame;
+static int g_th_since_tick;
+typedef struct { int tick; int speed; unsigned frames; } th_step;        /* (speed: -1 pause, -2 resume) */
+static th_step g_th_script[64];
+static int g_th_script_n, g_th_script_at;
+extern char g_main_loop_frame[] __asm__("?main_loop_run_frame@@YIXXZ");
+extern char g_advance_frame[] __asm__("?main_time_advance_frame@@YIMXZ");
+void *gx_window_handle(void);
+static float __attribute__((fastcall)) th_advance_frame(void)
+{
+	float dt = ((float (__attribute__((fastcall)) *)(void))(void *)g_advance_frame)();
+	LONG q = g_th_q;
+	if (q == 4) return dt;
+	dt *= (float)q * 0.25f;
+	if (q > 4 && dt > 1.0f / 30.0f) dt = 1.0f / 30.0f;  /* (fast: never two ticks in one frame - a loading wait's blanks are in this frame's too) */
+	return dt;
+}
+static void th_install(void)
+{
+	BYTE *at, *from = (BYTE *)g_main_loop_frame;
+	DWORD was;
+	const char *script = getenv("H2N_THEATRE_SCRIPT");
+	VirtualProtect(from, 0x400, PAGE_EXECUTE_READWRITE, &was);
+	for (at = from; at < from + 0x400; at++)
+		if (at[0] == 0xE8 && at + 5 + *(long *)(at + 1) == (BYTE *)g_advance_frame)
+		{
+			*(long *)(at + 1) = (long)((BYTE *)(void *)th_advance_frame - (at + 5));
+			break;
+		}
+	VirtualProtect(from, 0x400, was, &was);
+	FlushInstructionCache(GetCurrentProcess(), from, 0x400);
+	if (at >= from + 0x400) { h2n_log("theatre: WARNING: main_time_advance_frame's call not found in main_loop_run_frame: no playback controls\n"); g_th_on = 0; return; }
+	h2n_log("theatre: playback controls on (Space pause, [ ] slower / faster, Backspace normal speed; the frame's seconds scaled at %p)\n", (void *)at);
+	while (script && *script && g_th_script_n < 64)
+	{
+		static const char *const names[] = { "slow4", "slow2", "normal", "fast2", "fast4", "max" };
+		th_step *s = &g_th_script[g_th_script_n];
+		char word[16]; int n = 0, k;
+		while (*script && *script != '@' && *script != ',' && n < 15) word[n++] = *script++;
+		word[n] = 0;
+		if (*script != '@') break;
+		s->tick = (int)strtol(script + 1, (char **)&script, 10);
+		s->frames = 300;
+		if (*script == ':') s->frames = (unsigned)strtoul(script + 1, (char **)&script, 10);
+		s->speed = !strcmp(word, "pause") ? -1 : !strcmp(word, "resume") ? -2 : -3;
+		for (k = 0; k < TH_SPEEDS && s->speed == -3; k++) if (!strcmp(word, names[k])) s->speed = k;
+		if (s->speed == -3) h2n_log("theatre: H2N_THEATRE_SCRIPT: '%s' is not a control (pause, resume, slow4, slow2, normal, fast2, fast4, max)\n", word);
+		else g_th_script_n++;
+		while (*script && *script != ',') script++;
+		if (*script == ',') script++;
+	}
+	if (g_th_script_n) h2n_log("theatre: %d scripted controls (H2N_THEATRE_SCRIPT)\n", g_th_script_n);
+}
+static void th_set(int paused, int speed, int tick, const char *why)
+{
+	if (paused == g_th_paused && speed == g_th_speed) return;
+	h2n_log("theatre: %s at level tick %d, frame %u (%s; %u frames and %d ticks since the last change)\n", paused ? "paused" : g_th_speeds[speed].name, tick, g_frames, why,
+		g_frames - g_th_since_frame, tick - g_th_since_tick);
+	g_th_paused = paused; g_th_speed = speed; g_th_since_frame = g_frames; g_th_since_tick = tick;
+}
+static int th_key(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+/* (h2n_present, each frame of the fixed step, before its blanks are fired) the controls read, the frame's speed set */
+static void th_frame(unsigned waits)
+{
+	static int looked;
+	int tick, hz = h2n_refresh > 0 ? h2n_refresh : 60;
+	LONG q, q_max;
+	if (!looked) { looked = 1; g_th_on = getenv("H2N_REPLAY") && *getenv("H2N_REPLAY") && h2n_env_int("H2N_THEATRE", 1) && !h2n_v15; if (g_th_on) th_install(); }
+	if (!g_th_on) return;
+	tick = h2n_autotest_tick();
+	{	/* the keys, on their press, while the window has the focus */
+		static int was[4];
+		static const int vk[4] = { VK_SPACE, VK_OEM_4, VK_OEM_6, VK_BACK };
+		void *window = gx_window_handle();
+		int focused = !window || GetForegroundWindow() == (HWND)window, k;
+		for (k = 0; k < 4; k++)
+		{
+			int down = focused && th_key(vk[k]);
+			if (down && !was[k])
+			{
+				if (k == 0) th_set(!g_th_paused, g_th_speed, tick, "Space");
+				else if (k == 1) th_set(0, g_th_paused ? g_th_speed : g_th_speed > 0 ? g_th_speed - 1 : 0, tick, "[");
+				else if (k == 2) th_set(0, g_th_paused ? g_th_speed : g_th_speed < TH_SPEEDS - 1 ? g_th_speed + 1 : TH_SPEEDS - 1, tick, "]");
+				else th_set(0, TH_NORMAL, tick, "Backspace");
+				if (g_th_paused) g_th_pause_left = 0;
+			}
+			was[k] = down;
+		}
+	}
+	while (tick >= 0 && g_th_script_at < g_th_script_n && tick >= g_th_script[g_th_script_at].tick)
+	{
+		const th_step *s = &g_th_script[g_th_script_at++];
+		if (s->speed == -1) { th_set(1, g_th_speed, tick, "H2N_THEATRE_SCRIPT"); g_th_pause_left = s->frames ? s->frames : 1; }
+		else th_set(0, s->speed == -2 ? g_th_speed : s->speed, tick, "H2N_THEATRE_SCRIPT");
+	}
+	if (g_th_paused && g_th_pause_left && !--g_th_pause_left) th_set(0, g_th_speed, tick, "the script's pause over");
+	/* the frame's game time: none while paused; fast, at most a tick (30 a second) a frame */
+	q_max = (LONG)(4 * hz / (30 * (waits ? waits : 1)));
+	if (q_max < 4) q_max = 4;
+	if (tick < 0) { q = 4; g_th_rate_x4 = 4; }           /* (not in a level: menus, loads - at normal speed, whatever was asked) */
+	else if (g_th_paused) { q = 0; g_th_rate_x4 = 4; }
+	else if (!g_th_speeds[g_th_speed].q) { q = q_max; g_th_rate_x4 = 0; }
+	else { q = g_th_speeds[g_th_speed].q < q_max ? g_th_speeds[g_th_speed].q : q_max; g_th_rate_x4 = q < 4 ? 4 : 4 * g_th_speeds[g_th_speed].q / q; }
+	g_th_q = q;
+}
+/* (gfx9.c, the Frame Limit) the frames a second to hold the replay to at the theatre's speed: limit as set, 0 = none */
+double __cdecl h2n_theatre_pace(double limit)
+{
+	LONG r = g_th_rate_x4;
+	return r == 4 ? limit : limit * r * 0.25;
+}
+/* (gfx9.c) what the window's corner shows: NULL at normal speed */
+const char *__cdecl h2n_theatre_label(void)
+{
+	if (!g_th_on || h2n_autotest_tick() < 0) return NULL;
+	return g_th_paused ? "||" : g_th_speeds[g_th_speed].label;
+}
 unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsigned count)
 {
 	unsigned waits = interval & 0x7fffffffu;
@@ -1181,6 +1342,7 @@ unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsign
 		static int told;
 		if (!told++) h2n_log("       fixed step (H2N_FIXEDSTEP): every frame is %u vertical blank(s) of game time, whatever it took\n", waits ? waits : 1);
 		if (async_step()) { if (!g_main_tid) g_main_tid = g_clock_tid = GetCurrentThreadId(); async_flush(); local_seed_reset(); }   /* (record / replay) the frame's end: the loader's work done */
+		th_frame(waits);                            /* (theatre) the frame's speed: how much game time its blanks are */
 		for (unsigned i = 0; i < (waits ? waits : 1u); i++) vblank_fire();
 	}
 	else
