@@ -1375,8 +1375,12 @@ static void seek_draw_views(void)
 {
 	/* (but drawn while the game waits for textures or geometry - 0x4e6470, 0x4e64a0, frames the draw counts down, and
 	   the ticks wait for: left out, no frame would ever be shown again) */
-	int loading = *(volatile long *)0x4e6470u > 0 || *(volatile long *)0x4e64a0u > 0;
-	if (!loading && h2n_seek_ticks() > 0 && (g_seek_draw_every <= 0 || g_seek_frames % (unsigned)g_seek_draw_every)) return;
+	int loading = *(volatile long *)0x4e6470u > 0 || *(volatile long *)0x4e64a0u > 0, seeking = h2n_seek_ticks() > 0;
+	if (!loading && seeking && (g_seek_draw_every <= 0 || g_seek_frames % (unsigned)g_seek_draw_every)) return;
+	/* (and a frame drawn while seeking, far from the last, may not find room for its geometry: the cache would be
+	   emptied (geometry_cache_recover_from_failed_loads, from the draw, when 0x4e64b0 says a load failed), and the
+	   emptying waits on the loader, which the replay's fixed step runs only at its own points - a minute's stall) */
+	if (seeking) *(volatile unsigned char *)0x4e64b0u = 0;
 	if (g_seek_target >= 0) g_seek_drawn++;
 	((void (*)(void))(void *)game_draw_views)();
 }
@@ -1442,6 +1446,7 @@ static void seek_poll(int tick)
 		h2n_log("replay: seek: at level tick %d (asked %d, from %d%s) after %.2f s: %u frames (%u drawn), %d ticks run, %.0f a second\n", tick, g_seek_target, g_seek_from,
 			g_seek_how == 1 ? ", back by the level restart" : g_seek_how == 2 ? ", back by loading the level again" : "", took, g_seek_frames, g_seek_drawn, ran, took > 0 ? ran / took : 0.0);
 		g_seek_target = -1;
+		*(volatile unsigned char *)0x4e64b0u = 0;           /* (a geometry load failed while seeking: not the cache's emptying now - seek_draw_views) */
 	}
 	for (k = 0; k < g_seek_script_n; k++)
 	{
