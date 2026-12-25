@@ -6569,7 +6569,8 @@ int __cdecl gx_rt_busy(unsigned stamp)
 	if (!g_rt || !stamp || (LONG)(stamp - (unsigned)g_rt_recorded) > 0) return 0;      /* (not one of ours) */
 	return !rt_done_upto((LONG)stamp);
 }
-void __cdecl gx_rt_wait(unsigned stamp) { if (rt_recording() && gx_rt_busy(stamp)) rt_wait(2, (LONG)stamp); }
+void __cdecl h2n_swap_enter(void); void __cdecl h2n_swap_leave(void);
+void __cdecl gx_rt_wait(unsigned stamp) { if (rt_recording() && gx_rt_busy(stamp)) { h2n_swap_enter(); rt_wait(2, (LONG)stamp); h2n_swap_leave(); } }
 int __cdecl gx_rt_device_busy(void) { return g_rt && g_rt_executed != g_rt_recorded; }
 
 /* ---- the render thread ---- */

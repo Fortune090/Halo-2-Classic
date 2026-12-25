@@ -1003,6 +1003,16 @@ static void block_hook(void)
 void __cdecl h2n_rec_tick_control(void)
 {
 	block_hook();
+	if (g_rec > 0)
+	{	/* (record / replay) a frame that runs more than one level tick: the pad is read once a frame, so the second tick's
+		   reading would be passed over - say where, with the frames' state */
+		static unsigned last_frame = ~0u, said; static int last_tick = -1;
+		unsigned __cdecl h2n_frames(void); void __cdecl h2n_frame_status(char *text, unsigned size);
+		unsigned f = h2n_frames(); int t = h2n_autotest_tick();
+		if (t >= 0 && f == last_frame && t != last_tick && said++ < 40)
+		{ char text[200]; h2n_frame_status(text, sizeof(text)); h2n_log("replay: level tick %d runs in the same frame as tick %d: %s\n", t, last_tick, text); }
+		last_frame = f; last_tick = t;
+	}
 	static int last = -1;
 	DWORD g = *(volatile DWORD *)0x4ED284u, k;
 	int tick;
@@ -1055,7 +1065,18 @@ static void rec_pad(h2n_pad *pad)
 		rec_trace(tick);                                    /* (H2N_REPLAY_TRACE while recording too: a recording's trace against its replay's) */
 		return;
 	}
-	while (g_rp_pad_at < g_rp_pad_n && g_rp_pads[g_rp_pad_at].tick < tick) { g_rp_pad_at++; g_rp_skipped++; }
+	{	/* (a level tick gone by with no reading: its readings are passed over - say where, with the frames' state) */
+		static int last_read = -1; static unsigned said;
+		unsigned before = g_rp_skipped;
+		while (g_rp_pad_at < g_rp_pad_n && g_rp_pads[g_rp_pad_at].tick < tick) { g_rp_pad_at++; g_rp_skipped++; }
+		if (g_rp_skipped != before && said++ < 40)
+		{
+			char text[200]; void __cdecl h2n_frame_status(char *text, unsigned size);
+			h2n_frame_status(text, sizeof(text));
+			h2n_log("replay: %u reading(s) passed over at level tick %d (the last reading at tick %d): %s\n", g_rp_skipped - before, tick, last_read, text);
+		}
+		last_read = tick;
+	}
 	if (g_rp_pad_at < g_rp_pad_n && g_rp_pads[g_rp_pad_at].tick == tick) g_rp_cur = g_rp_pads[g_rp_pad_at++];
 	else g_rp_reused++;                                     /* (more readings in this tick than when it was recorded: the last one again) */
 	*pad = g_rp_cur.pad;

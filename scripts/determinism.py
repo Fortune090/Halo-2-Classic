@@ -238,6 +238,11 @@ def check_recording(name, conditions, args, say):
         elif not r["over"] and r["first_off"] is not None:
             verdict += ", OUT OF STEP with the recording from level tick %d" % r["first_off"]
         say("  %-16s %5d ticks  %s" % (os.path.basename(d), len(t), verdict.replace("replay: ", "")))
+        m = re.search(r"readings: (\d+) passed over", r["over"] or "")
+        if not args.compare_only and (r["first_off"] is not None or "OUT OF STEP" in (r["over"] or "") or (m and int(m.group(1)))):
+            kept = os.path.join(OUT, "kept", "%s_%s_%s" % (base, time.strftime("%Y%m%d-%H%M%S"), os.path.basename(d)))
+            shutil.copytree(d, kept)                                          # (the next run empties the folder: a glitch's evidence kept)
+            say("                   kept in %s" % kept)
         for line in r["lines"]:
             say("                   " + line)
         if r["crash"]:

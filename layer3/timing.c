@@ -34,6 +34,12 @@ static unsigned g_totals[32];
 static HANDLE g_main_thread;
 static DWORD g_main_stack_top;      /* (s10p) the main thread's esp when the watchdog started: how deep its stack goes */
 static volatile LONG g_last_frame_ms;
+/* (record / replay) the main thread inside the frame's swap, or waiting for the render thread: Present can be held for
+   seconds there (a UAC prompt or the lock screen takes the display to another desktop) with the main thread idle, and the
+   clock's after-5-s blank then made the next frame run two level ticks - a reading passed over, the replay out of step */
+static volatile LONG g_main_swapping;
+void __cdecl h2n_swap_enter(void) { InterlockedIncrement(&g_main_swapping); }
+void __cdecl h2n_swap_leave(void) { InterlockedDecrement(&g_main_swapping); }
 void h2n_report_thread(HANDLE thread, const char *why);
 double h2n_seconds(void);
 void h2n_files_report(void);
@@ -847,10 +853,17 @@ static DWORD WINAPI vblank_thread(void *unused)
 					if (!stalled && fired < 40 && (late / 1000) % 5 == 0) h2n_log("       fixed step: %ld ms without a frame, the game busy (at %08lx): no blank given\n", late, (unsigned long)main_eip());
 					cpu_mark = cpu; mark_at = GetTickCount();
 				}
-				if (g_last_frame_ms && late > 30 && (GAME_VBLANKS < GAME_LAST_FRAME - 1 || (late > 5000 && stalled)) && (main_in_vblank_wait() || (late > 5000 && stalled)))
+				static int guard = -1;
+				if (guard < 0) guard = h2n_env_int("H2N_SWAPGUARD", 1);   /* (H2N_SWAPGUARD=0: the old rule, to show the fault) */
+				if (guard && g_main_swapping && late > 30)
+				{
+					static unsigned said; static LONG told_at;
+					if (late > 1000 && told_at != g_last_frame_ms && said++ < 20) { told_at = g_last_frame_ms; h2n_log("       fixed step: over a second without a frame, its present held (another desktop?): no blank given while it is\n"); }
+				}
+				else if (g_last_frame_ms && late > 30 && (GAME_VBLANKS < GAME_LAST_FRAME - 1 || (late > 5000 && stalled)) && (main_in_vblank_wait() || (late > 5000 && stalled)))
 				{
 					async_flush();
-					if (fired++ < 8 || (fired % 500) == 0) h2n_log("       fixed step: a loading wait; vertical blank %lu given (%lu so far)%s\n", (unsigned long)g_vblanks + 1, (unsigned long)fired, late > 5000 ? " - after 5 s without a frame, the game idle" : "");
+					{ int __cdecl h2n_autotest_tick(void); int lt = h2n_autotest_tick(); if (fired++ < 8 || (fired % 500) == 0 || lt >= 0) h2n_log("       fixed step: a loading wait; vertical blank %lu given (%lu so far, level tick %d, frame %u, %ld ms late, the game's blanks %ld, its last frame's %ld)%s\n", (unsigned long)g_vblanks + 1, (unsigned long)fired, lt, g_frames, late, (long)GAME_VBLANKS, (long)GAME_LAST_FRAME, late > 5000 ? " - after 5 s without a frame, the game idle" : ""); }
 					vblank_fire();
 					SetEvent(g_tick);
 				}
@@ -1149,6 +1162,12 @@ static void movie_watch(void)
 	if (!movie) return;
 	frame = movie[3]; frames = movie[2];
 	if ((g_frames - started) % 300 == 299) h2n_log("       movie: on its frame %u of %u after %u frames presented\n", frame, frames, g_frames - started + 1);
+}
+/* (replay, input.c) where the frames stand, for a line about a reading passed over */
+void __cdecl h2n_frame_status(char *text, unsigned size)
+{
+	snprintf(text, size, "frame %u, vertical blanks %ld (the game's %ld, its last frame's %ld), %ld ms since the last frame", g_frames, (long)g_vblanks,
+		(long)GAME_VBLANKS, (long)GAME_LAST_FRAME, (long)((LONG)GetTickCount() - g_last_frame_ms));
 }
 unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsigned count)
 {

@@ -666,9 +666,20 @@ DWORD *WINAPI D3DDevice_MakeSpace() { TRACE(("  d3d MakeSpace (put %#lx)\n", g_d
 
 /* presenting */
 extern "C" void __cdecl h2n_perf(int point);   /* timing.c (s9q) */
+extern "C" void __cdecl h2n_swap_enter(void);  /* timing.c: the fixed step's clock gives no blank while the swap is held */
+extern "C" void __cdecl h2n_swap_leave(void);
+extern "C" int __cdecl h2n_autotest_tick(void);
+static void swap_test_stall(void)
+{	/* (test) H2N_TEST_STALL=tick,ms: hold the swap at that level tick, as a UAC prompt holds Present */
+	static int tick = -2, ms;
+	if (tick == -2) { const char *e = getenv("H2N_TEST_STALL"); tick = -1; if (e && *e) { tick = atoi(e); const char *c = strchr(e, ','); ms = c ? atoi(c + 1) : 8000; } }
+	if (tick >= 0 && h2n_autotest_tick() >= tick) { h2n_log("       test: the swap held %d ms at level tick %d\n", ms, h2n_autotest_tick()); tick = -1; Sleep(ms); }
+}
 DWORD WINAPI D3DDevice_Swap(DWORD Flags)
 {
 	h2n_perf(7);                                   /* (s9q: the swap starts) */
+	h2n_swap_enter();
+	swap_test_stall();
 	TRACE(("  d3d Swap (put %#lx)\n", g_device_block[0] - (DWORD)g_push_buffer));
 	push_restart();
 	g_d3d.swaps++;
@@ -690,6 +701,7 @@ DWORD WINAPI D3DDevice_Swap(DWORD Flags)
 		}
 	}
 	h2n_present(g_d3d.interval, g_counters, C_COUNT);
+	h2n_swap_leave();
 	memset(g_counters, 0, sizeof(g_counters));
 	push_reset();
 	return g_d3d.swaps;
