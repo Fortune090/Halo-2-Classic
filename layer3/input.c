@@ -1236,12 +1236,27 @@ static void effects_hook(BYTE *from)
 extern char game_options_apply_fn[] __asm__("?game_options_apply@@YIXPBUs_game_options@@@Z");
 extern char game_map_begin_fn[] __asm__("?game_map_begin@@YGXPBUs_game_options@@@Z");
 static int g_seek_restart; static unsigned seek_level_seed(void); static void seek_level_started(void);
+/* (a replay's seek back) the game state's memory as the level's first start found it: a data array's records are only
+   marked free when a map ends (record_pool_release_all keeps their bytes), and the rest of the game state holds what the
+   last map left, so a level started again over the memory it played in is the same game but not the same memory - and
+   whatever reads a byte the start does not write would see another one. Its start gets the first start's memory back. */
+#define SEEK_STATE_SIZE 0x3fe000
+static unsigned char *g_seek_state; static DWORD g_seek_state_base;
 static void __attribute__((fastcall)) options_apply(BYTE *options)
 {
+	DWORD base = *(volatile DWORD *)(0x4e3b60u + 0x2520);
+	if (options && g_rec == 2 && !g_rec_seen && base >= 0x10000u)
+	{	/* (each map's start before the level's first tick: the level's own is the last) */
+		if (!g_seek_state) g_seek_state = (unsigned char *)malloc(SEEK_STATE_SIZE);
+		if (g_seek_state) { memcpy(g_seek_state, (void *)(ULONG_PTR)base, SEEK_STATE_SIZE); g_seek_state_base = base; }
+	}
 	if (options && g_seek_restart)
-	{	/* (a seek back) the level started again: its first start's seed, not the next map's 'S' */
+	{	/* (a seek back) the level started again: its first start's memory and seed, not the next map's 'S' */
 		unsigned seed = seek_level_seed();
-		h2n_log("replay: seek: the level starts again with its seed %08x (its options had %08x)\n", seed, *(unsigned *)(options + 0x10));
+		int put = g_seek_state && base == g_seek_state_base && h2n_env_int("H2N_SEEK_STATE", 1);
+		if (put) memcpy((void *)(ULONG_PTR)base, g_seek_state, SEEK_STATE_SIZE);
+		h2n_log("replay: seek: the level starts again with its seed %08x (its options had %08x)%s\n", seed, *(unsigned *)(options + 0x10),
+			put ? ", over the game state's memory as its first start had it" : ", over the game state's memory as it is (H2N_SEEK_STATE=0, or none kept)");
 		*(unsigned *)(options + 0x10) = seed;
 		seek_level_started();
 	}
@@ -1289,12 +1304,14 @@ static void options_hook(void)
  * gives each such frame the vertical blanks of that many ticks (h2n_seek_ticks). Every tick still has its state laid
  * over it from the recording in block_take, and the frame's other work (the readings, the cameras, the sound, the frame
  * update) is still done, so the game at the target is the replay's.
- * Back: the game has no rewind, so the level is started again - H2N_SEEK_BACK=reset (the default): the game's own level
- * restart (main_restart_current_map, asked for through main_globals.reset_map); reload: loaded again from the disc with
- * the options H2N_AUTOSTART started it with (main_request_map_change); a seek back after the next map has started is a
- * reload - the replay's place in the recording put back to its start (each list from its first entry, the ticks'
- * states from the key tick at 0), its level ticks counted from 0 again (pcopts.c), and then forward to the target. The
- * level's start gets the seed it first started with (H2N_AUTOSEED), not the next map's 'S'.
+ * Back: the game has no rewind, so the level is started again - H2N_SEEK_BACK=reload (the default): loaded again with
+ * the options H2N_AUTOSTART started it with (main_request_map_change); reset: the game's own level restart
+ * (main_restart_current_map, asked for through main_globals.reset_map - its geometry cache, still full of the level,
+ * may run low and be emptied, which under the replay's fixed step stalls a minute); a seek back after the next map has
+ * started is a reload. The level starts over the game state's memory as its first start had it (options_apply) and with
+ * the seed it first started with (H2N_AUTOSEED), not the next map's 'S'; the replay's place in the recording is put back
+ * to its start (each list from its first entry, the ticks' states from the key tick at 0), its level ticks count from 0
+ * again (pcopts.c), and then it goes forward to the target.
  * Keys (the game's window in front): Right 30 s forward, Left 30 s back, Home the start. Tests: H2N_SEEK_SCRIPT=
  * fwd@1000:4000,back@5000:2000 (at level tick 1000 forward to tick 4000; at 5000 back to 2000; fwd@T and back@T 30 s,
  * home@T the start), each once; H2N_SEEK_START=<tick>: forward to that tick from the replay's start. ---- */
@@ -1325,7 +1342,7 @@ static void seek_init(void)
 	g_seek_tpf = h2n_env_int("H2N_SEEK_TPF", 1) >= 2 ? 2 : 1;
 	g_seek_draw_every = h2n_env_int("H2N_SEEK_DRAW_EVERY", 30);
 	v = getenv("H2N_SEEK_BACK");
-	g_seek_back = v && !strcmp(v, "reload") ? 2 : 1;
+	g_seek_back = v && !strcmp(v, "reset") ? 1 : 2;
 	if ((v = getenv("H2N_SEEK_SCRIPT")) && *v)
 	{
 		while (*v && g_seek_script_n < 32)
