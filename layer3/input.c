@@ -503,6 +503,9 @@ void h2n_pad_rumble_stop(void)
  * entry, its camera record and the local seed (see block_take). A replay of a version-2 file lays each tick's state over
  * the game's, so it keeps step at any rate and with smoothing, whatever the recording was made at; the controller's
  * readings still go in (the menus, a cutscene skipped) and the position checks still say whether it keeps step.
+ * 'S' tick seed (9): a map started after the level's first (the next mission, game_map_begin), the random seed its
+ * options gave the game - made at the level's end from the clocks and rand(), so another run's differs; a replay
+ * hands the recorded ones to its map starts in turn.
  * The payload: a byte (1: a key tick, against zeros - one each 1800 ticks, to seek from; 0: against the tick before),
  * then runs of (bytes the same, varint; bytes changed, varint; those bytes).
  * H2N_REPLAY_CONVERT=<file> (with H2N_REPLAY): writes the recording again as version 2, its ticks' states taken from
@@ -534,7 +537,9 @@ static unsigned char *g_rp_data;                        /* (the file, kept: the 
 static unsigned char g_ts_state[TS_SIZE], g_ts_prev[TS_SIZE], g_ts_play[TS_SIZE], g_ts_out[TS_SIZE + TS_SIZE / 8 + 64];
 static int g_ts_last_key = -TS_KEY_EVERY; static unsigned g_ts_written, g_ts_bytes;
 static FILE *g_conv_file; static unsigned char g_conv_end[5]; static int g_conv_has_end;
-static int g_rp_fxseed;                                 /* (the recording's header says fxseed=1: effects_hook) */
+static int g_rp_fxseed;
+typedef struct { int tick; unsigned seed; } rec_seed_entry;
+static rec_seed_entry *g_rp_seeds; static unsigned g_rp_seed_n, g_rp_seed_at;                                 /* (the recording's header says fxseed=1: effects_hook) */
 static unsigned char *ts_varint(unsigned char *o, unsigned v) { while (v >= 0x80) { *o++ = (unsigned char)(v | 0x80); v >>= 7; } *o++ = (unsigned char)v; return o; }
 static const unsigned char *ts_get_varint(const unsigned char *p, const unsigned char *end, unsigned *v)
 {
@@ -650,13 +655,15 @@ static void replay_load(const char *name)
 	p++;
 	{
 		/* counted first, then filled */
-		unsigned pads = 0, mice = 0, checks = 0, ticks = 0, pass;
+		unsigned pads = 0, mice = 0, checks = 0, ticks = 0, seeds = 0, pass;
 		for (pass = 0; pass < 2; pass++)
 		{
 			unsigned char *q = p;
-			unsigned a = 0, b = 0, c = 0, d = 0;
+			unsigned a = 0, b = 0, c = 0, d = 0, e = 0;
 			if (pass)
 			{
+				g_rp_seeds = (rec_seed_entry *)calloc(seeds + 1, sizeof(rec_seed_entry));
+				if (!g_rp_seeds) { free(data); h2n_log("replay: no memory for it\n"); return; }
 				g_ts = (rec_tick_entry *)calloc(ticks + 1, sizeof(rec_tick_entry));
 				if (!g_ts) { free(data); h2n_log("replay: no memory for it\n"); return; }
 				g_rp_pads = (rec_pad_entry *)calloc(pads + 1, sizeof(rec_pad_entry));
@@ -680,6 +687,7 @@ static void replay_load(const char *name)
 				else if (*q == 'M' && q + 13 <= end) { if (pass) { g_rp_mice[b].tick = tick; g_rp_mice[b].dx = (long)get32(q + 5); g_rp_mice[b].dy = (long)get32(q + 9); } b++; q += 13; }
 				else if (*q == 'C' && q + 25 <= end) { if (pass) { g_rp_checks[c].tick = tick; memcpy(g_rp_checks[c].v, q + 5, 20); } c++; q += 25; }
 				else if (*q == 'E' && q + 5 <= end) { if (pass) { g_rp_end_tick = (unsigned)tick; memcpy(g_conv_end, q, 5); g_conv_has_end = 1; } q += 5; continue; }
+				else if (*q == 'S' && q + 9 <= end) { if (pass) { g_rp_seeds[e].tick = tick; g_rp_seeds[e].seed = get32(q + 5); } e++; q += 9; continue; }
 				else if (*q == 'T' && q + 9 <= end && q + 9 + get32(q + 5) <= end)
 				{
 					unsigned len = get32(q + 5);
@@ -688,21 +696,22 @@ static void replay_load(const char *name)
 				}
 				else break;                                   /* (cut short: what was written before is used) */
 			}
-			pads = a; mice = b; checks = c; ticks = d;
+			pads = a; mice = b; checks = c; ticks = d; seeds = e;
 		}
 		if (g_conv_file)
 		{	/* (the readings copied as they are; the checks, the old ticks' states and the end left out - the checks are this run's, rec_check) */
 			unsigned char *q = p;
 			while (q < end)
 			{
-				unsigned n = *q == 'P' ? 26 : *q == 'M' ? 13 : *q == 'C' ? 25 : *q == 'E' ? 5 : *q == 'T' && q + 9 <= end ? 9 + get32(q + 5) : 0;
+				unsigned n = *q == 'P' ? 26 : *q == 'M' ? 13 : *q == 'C' ? 25 : *q == 'E' ? 5 : *q == 'S' ? 9 : *q == 'T' && q + 9 <= end ? 9 + get32(q + 5) : 0;
 				if (!n || q + n > end) break;
 				if (*q == 'P' || *q == 'M') fwrite(q, 1, n, g_conv_file);
 				q += n;
 			}
 			fflush(g_conv_file);
 		}
-		g_rp_pad_n = pads; g_rp_mouse_n = mice; g_rp_check_n = checks; g_ts_n = ticks;
+		g_rp_pad_n = pads; g_rp_mouse_n = mice; g_rp_check_n = checks; g_ts_n = ticks; g_rp_seed_n = seeds;
+		if (seeds) h2n_log("replay: %u later map starts' seeds\n", seeds);
 		if (ticks && !h2n_env_int("H2N_REPLAY_TICKS", 1)) { h2n_log("replay: its %u ticks' states not used (H2N_REPLAY_TICKS=0)\n", ticks); g_ts_n = 0; }
 		else if (ticks) h2n_log("replay: %u ticks' states (version 2): each tick's input laid over the game's, at any rate\n", ticks);
 		if (!g_rp_end_tick && pads) g_rp_end_tick = (unsigned)g_rp_pads[pads - 1].tick;
@@ -1157,6 +1166,49 @@ static void effects_hook(BYTE *from)
 	FlushInstructionCache(GetCurrentProcess(), from, 0x300);
 	if (at >= from + 0x300) h2n_log("replay: WARNING: effects_advance_tick's call not found in game_loop_tick\n");
 }
+/* (record / replay) the seeds of the maps started after the level's first: game_map_begin's call of game_options_apply
+ * goes through options_apply, which writes the seed down ('S') or puts the recording's back into the options */
+extern char game_options_apply_fn[] __asm__("?game_options_apply@@YIXPBUs_game_options@@@Z");
+extern char game_map_begin_fn[] __asm__("?game_map_begin@@YGXPBUs_game_options@@@Z");
+static void __attribute__((fastcall)) options_apply(BYTE *options)
+{
+	if (options && g_rec_seen)
+	{
+		unsigned seed = *(unsigned *)(options + 0x10);
+		if (g_rec == 2 && g_rp_seed_at < g_rp_seed_n)
+		{
+			seed = g_rp_seeds[g_rp_seed_at].seed;
+			h2n_log("replay: a map starts after level tick %u: its seed %08x from the recording (it made %08x; recorded after tick %d)\n",
+				g_rec_last_tick, seed, *(unsigned *)(options + 0x10), g_rp_seeds[g_rp_seed_at].tick);
+			*(unsigned *)(options + 0x10) = seed;
+			g_rp_seed_at++;
+		}
+		else h2n_log("%s: a map starts after level tick %u with seed %08x\n", g_rec == 1 ? "recording" : "replay", g_rec_last_tick, seed);
+		if ((g_rec == 1 && g_rec_file) || g_conv_file)
+		{
+			unsigned char b[9];
+			b[0] = 'S'; put32(b + 1, g_rec_last_tick); put32(b + 5, seed);
+			if (g_conv_file) fwrite(b, 1, 9, g_conv_file); else rec_write(b, 9);
+		}
+	}
+	((void (__attribute__((fastcall)) *)(BYTE *))(void *)game_options_apply_fn)(options);
+}
+static void options_hook(void)
+{
+	BYTE *at, *from = (BYTE *)game_map_begin_fn;
+	DWORD was;
+	if (g_rec <= 0) return;
+	VirtualProtect(from, 0x80, PAGE_EXECUTE_READWRITE, &was);
+	for (at = from; at < from + 0x80; at++)
+		if (at[0] == 0xE8 && at + 5 + *(long *)(at + 1) == (BYTE *)game_options_apply_fn)
+		{
+			*(long *)(at + 1) = (long)((BYTE *)(void *)options_apply - (at + 5));
+			break;
+		}
+	VirtualProtect(from, 0x80, was, &was);
+	FlushInstructionCache(GetCurrentProcess(), from, 0x80);
+	if (at >= from + 0x80) h2n_log("replay: WARNING: game_options_apply's call not found in game_map_begin\n");
+}
 static void block_hook(void)
 {
 	static int done;
@@ -1167,6 +1219,7 @@ static void block_hook(void)
 	done = 1;
 	if (g_rec < 0) rec_init();
 	effects_hook((BYTE *)game_loop_tick_fn);
+	options_hook();
 	if (rec && *rec) g_blk_rec = h2n_real_fopen(rec, "wb");
 	if (play && *play) g_blk_play = h2n_real_fopen(play, "rb");
 	if (!g_blk_rec && !g_blk_play && g_rec != 1 && !g_conv_file && !g_ts_n) return;
