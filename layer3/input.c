@@ -681,7 +681,31 @@ static void trace_pools(FILE *out, int tick)
 			   them: only the header is hashed (salt, fixed, tag, object), not the frame-counted idle_ticks (+6), the
 			   origin (+0x10) or the nodes (+0x1c) */
 			int antenna = !strcmp(name, "antenna");
-			for (k = 0; k + 4 <= bytes; k += 4)
+			/* the object looping sounds: the ambience loops (type 0 with a source, sound_looping_paths.cpp) are faded by
+			   each frame's seconds toward targets from the listener's place and freed when silent, so they start and end
+			   on frames, and the loops made after them take other slots and salts; every loop's state and flags follow
+			   the listener each frame (object_looping_sound_update), and a loop told to stop (flags bit 1) is freed when its
+			   fade has played out. Only the sound reads them: the hash is of the live loops not stopping, but the ambience
+			   ones, in any order - each one's type and tag, and the owner and named value of an
+			   object's loop (1) or the end time of a timed one (4) */
+			int loops = each == 0x18 && !strcmp(name, "object looping sounds");
+			if (loops)
+			{
+				DWORD sum = 0, live = 0;
+				for (k = 0; k + 0x18 <= bytes; k += 0x18)
+				{
+					const unsigned char *r = (const unsigned char *)(ULONG_PTR)(data + k);
+					DWORD one = 2166136261u, type = r[3], v[4], n = 2, j;
+					if (!*(const unsigned short *)r || (r[4] & 2) || (type == 0 && (signed char)r[0x14] != -1)) continue;
+					v[0] = type; v[1] = *(const DWORD *)(r + 0xc);
+					if (type == 1) { v[2] = *(const DWORD *)(r + 0x10); v[3] = *(const DWORD *)(r + 0x14); n = 4; }
+					if (type == 4) { v[2] = *(const DWORD *)(r + 0x10); n = 3; }
+					for (j = 0; j < n; j++) { one ^= v[j]; one *= 16777619u; }
+					sum += one; live++;
+				}
+				hash = (hash ^ sum) * 16777619u; hash = (hash ^ live) * 16777619u;
+			}
+			for (k = 0; !loops && k + 4 <= bytes; k += 4)
 			{
 				DWORD w = *(const DWORD *)(ULONG_PTR)(data + k), o = k % each;
 				if (antenna && o >= 0x10) continue;
