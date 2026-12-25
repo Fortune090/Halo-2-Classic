@@ -1309,15 +1309,17 @@ extern void PC_FASTCALL g_game_change(const void *options) __asm__("?main_reques
 extern void *PC_FASTCALL g_level_find(const char *name) __asm__("?level_find_campaign_by_filename@@YIPAUs_entry_a@@PBD@Z");
 extern void __stdcall g_local_players(void *entries, void *address, void *count) __asm__("?player_slots_list_local_players@@YGXPAX00@Z");
 unsigned __cdecl h2n_frames(void);
-static int g_at_phase;                /* 0 not started, 1 started (the menu's level still up), 2 the autostarted level is running */
+static int g_at_phase;                /* 0 not started, 1 started (the menu's level still up), 2 the autostarted level is running,
+                                         3 (a replay's seek back) the level started again, waiting for its map's start */
 static DWORD g_at_last_tick;
 static int g_at_saw_inactive;
+static DWORD g_at_offset, g_at_last;   /* (the level's ticks counted on across the game's own restarts of its tick) */
 /* (autotest) the game tick of the level H2N_AUTOSTART started, from its start; -1 before it: pictures, presses and the stop
    of a test keyed to this are at the same point of the game whatever the loading or the menus took */
 int __cdecl h2n_autotest_tick(void)
 {
 	DWORD time;
-	if (g_at_phase < 1 || h2n_v15) return -1;
+	if (g_at_phase < 1 || g_at_phase == 3 || h2n_v15) return -1;
 	time = *(DWORD *)0x510C54u;                             /* the game time globals (1.0): +0 active, +8 the tick */
 	if (g_at_phase == 1)
 	{
@@ -1334,17 +1336,27 @@ int __cdecl h2n_autotest_tick(void)
 	if (!time || !*(unsigned char *)time) return -1;
 	{
 		/* the game's tick starts again within the level (after its opening cutscene): keep counting on from where it was */
-		static DWORD offset, last;
 		DWORD tick = *(DWORD *)(time + 8);
-		if (tick < last)
+		if (tick < g_at_last)
 		{
-			offset += last + 1;
-			h2n_log("autotest: the game's tick started again (frame %u): level tick %lu from here\n", h2n_frames(), (unsigned long)offset);
+			g_at_offset += g_at_last + 1;
+			h2n_log("autotest: the game's tick started again (frame %u): level tick %lu from here\n", h2n_frames(), (unsigned long)g_at_offset);
 		}
-		last = tick;
-		return (int)(offset + tick);
+		g_at_last = tick;
+		return (int)(g_at_offset + tick);
 	}
 }
+/* (a replay's seek back, input.c) the level is started again: no level tick until its map starts (h2n_autotest_level_begin,
+   from game_map_begin), then they count from 0 as at its first start */
+void __cdecl h2n_autotest_level_restart(void) { if (g_at_phase >= 2) g_at_phase = 3; }
+void __cdecl h2n_autotest_level_begin(void)
+{
+	if (g_at_phase != 3) return;
+	g_at_phase = 2; g_at_offset = g_at_last = 0;
+	h2n_log("autotest: the level started again (frame %u); ticks count from 0\n", h2n_frames());
+}
+static const char *g_at_path; static unsigned char *g_at_options;
+static int autostart_options(unsigned char *options, const char *path, unsigned *waited_p);
 void __cdecl h2n_autostart_poll(void)
 {
 	static int state = -1;            /* -1 not looked, 0 off/done, 1 waiting */
@@ -1353,8 +1365,6 @@ void __cdecl h2n_autostart_poll(void)
 	static char path[0x104];
 	static unsigned char options[0x1118 + 16];
 	unsigned char *view;
-	long count = 0, *entry;
-	unsigned char address[8];
 	const char *name;
 	if (state == 0) return;
 	if (state < 0)
@@ -1370,12 +1380,35 @@ void __cdecl h2n_autostart_poll(void)
 	}
 	view = *(unsigned char **)H2N_VA(0x4e6948u, 0u);          /* the game options (state at +8: 3 = the main menu) */
 	if (!view || *(long *)(view + 8) != 3) return;
-	memset(options, 0, sizeof(options));
+	if (!autostart_options(options, path, &waited)) return;
+	g_at_last_tick = *(DWORD *)0x510C54u ? *(DWORD *)(*(DWORD *)0x510C54u + 8) : 0;
+	g_at_phase = 1;
+	g_game_change(options);
+	g_at_path = path; g_at_options = options;
+	state = 0;
+}
+/* (a replay's seek back, input.c) the autostarted level loaded again from the start, with the same options: 0 if it was
+   never started */
+int __cdecl h2n_autostart_again(void)
+{
+	unsigned waited = 1;
+	if (!g_at_path || !autostart_options(g_at_options, g_at_path, &waited)) return 0;
+	h2n_autotest_level_restart();
+	g_game_change(g_at_options);
+	return 1;
+}
+static int autostart_options(unsigned char *options, const char *path, unsigned *waited_p)
+{
+	long count = 0, *entry;
+	unsigned char address[8];
+	unsigned waited = *waited_p;
+	memset(options, 0, 0x1118 + 16);
 	g_local_players(options + 0x2d4, address, &count);
 	if (count <= 0)
 	{
 		if (waited++ % 600 == 0) h2n_log("autotest: the main menu is up; waiting for a signed in player\n");
-		return;
+		*waited_p = waited;
+		return 0;
 	}
 	g_options_new(options);
 	options[0] = 1; options[1] = options[2] = options[3] = 0;              /* the state: campaign */
@@ -1394,8 +1427,5 @@ void __cdecl h2n_autostart_poll(void)
 	options[0x12d] = count <= 1;                                             /* single player */
 	h2n_log("autotest: starting %s (level keys %ld %ld%s), difficulty %d, %ld player(s), seed %u\n", path, *(long *)(options + 0x14), *(long *)(options + 0x18),
 		entry ? "" : " - not in the campaign table", (int)*(short *)(options + 0x12a), count, *(unsigned *)(options + 0x10));
-	g_at_last_tick = *(DWORD *)0x510C54u ? *(DWORD *)(*(DWORD *)0x510C54u + 8) : 0;
-	g_at_phase = 1;
-	g_game_change(options);
-	state = 0;
+	return 1;
 }

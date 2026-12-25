@@ -46,6 +46,7 @@ static int g_live_shots;                    /* "name*N+shots": every frame of th
 static unsigned g_live_button;
 static volatile LONG g_mouse_tdx, g_mouse_tdy;  /* (tests) mouse counts from the key file: "mouse <dx> <dy>" */
 static int g_km_last, g_mouse_used;
+int __cdecl h2n_seek_ticks(void);
 static int g_rec; static float g_rp_sens, g_rp_zoom; static int g_rp_invert; static unsigned char g_rp_flags_now(void);   /* (the recorder, at the end) */
 static void rec_pad(h2n_pad *pad); static void rec_mouse(long *dx, long *dy);
 static void apply_press(h2n_pad *pad, int *lx, int *ly, int *rx, int *ry)
@@ -1236,9 +1237,32 @@ static void effects_hook(BYTE *from)
  * goes through options_apply, which writes the seed down ('S') or puts the recording's back into the options */
 extern char game_options_apply_fn[] __asm__("?game_options_apply@@YIXPBUs_game_options@@@Z");
 extern char game_map_begin_fn[] __asm__("?game_map_begin@@YGXPBUs_game_options@@@Z");
+static int g_seek_restart; static unsigned seek_level_seed(void); static void seek_level_started(void);
+/* (a replay's seek back) the game state's memory as the level's first start found it: a data array's records are only
+   marked free when a map ends (record_pool_release_all keeps their bytes), and the rest of the game state holds what the
+   last map left, so a level started again over the memory it played in is the same game but not the same memory - and
+   whatever reads a byte the start does not write would see another one. Its start gets the first start's memory back. */
+#define SEEK_STATE_SIZE 0x3fe000
+static unsigned char *g_seek_state; static DWORD g_seek_state_base;
 static void __attribute__((fastcall)) options_apply(BYTE *options)
 {
-	if (options && g_rec_seen)
+	DWORD base = *(volatile DWORD *)(0x4e3b60u + 0x2520);
+	if (options && g_rec == 2 && !g_rec_seen && base >= 0x10000u)
+	{	/* (each map's start before the level's first tick: the level's own is the last) */
+		if (!g_seek_state) g_seek_state = (unsigned char *)malloc(SEEK_STATE_SIZE);
+		if (g_seek_state) { memcpy(g_seek_state, (void *)(ULONG_PTR)base, SEEK_STATE_SIZE); g_seek_state_base = base; }
+	}
+	if (options && g_seek_restart)
+	{	/* (a seek back) the level started again: its first start's memory and seed, not the next map's 'S' */
+		unsigned seed = seek_level_seed();
+		int put = g_seek_state && base == g_seek_state_base && h2n_env_int("H2N_SEEK_STATE", 1);
+		if (put) memcpy((void *)(ULONG_PTR)base, g_seek_state, SEEK_STATE_SIZE);
+		h2n_log("replay: seek: the level starts again with its seed %08x (its options had %08x)%s\n", seed, *(unsigned *)(options + 0x10),
+			put ? ", over the game state's memory as its first start had it" : ", over the game state's memory as it is (H2N_SEEK_STATE=0, or none kept)");
+		*(unsigned *)(options + 0x10) = seed;
+		seek_level_started();
+	}
+	else if (options && g_rec_seen)
 	{
 		unsigned seed = *(unsigned *)(options + 0x10);
 		if (g_rec == 2 && g_rp_seed_at < g_rp_seed_n)
@@ -1275,6 +1299,176 @@ static void options_hook(void)
 	FlushInstructionCache(GetCurrentProcess(), from, 0x80);
 	if (at >= from + 0x80) h2n_log("replay: WARNING: game_options_apply's call not found in game_map_begin\n");
 }
+/* ---- (replay, version 2) seeking: another point of the replay ----
+ * Forward: the ticks run as the replay runs them, one a frame, with the draw of the game's views left out (but one frame
+ * in H2N_SEEK_DRAW_EVERY=30, to show where it is) and the sound's effects image too (apu.c), until the target tick:
+ * h2n_present gives each such frame the vertical blanks of a tick (h2n_seek_ticks). Every tick still has its state laid
+ * over it from the recording in block_take, and the frame's other work (the readings, the cameras, the voices, the frame
+ * update) is still done, so the game at the target is the replay's. (H2N_SEEK_TPF=2: two ticks a frame, the most the
+ * game's clock runs in one - every other tick's reading, position check and trace line passed over, and not exact: an
+ * object looping sound, faded by the frames, was freed a tick apart in a test.)
+ * Back: the game has no rewind, so the level is loaded again with the options H2N_AUTOSTART started it with
+ * (main_request_map_change), over the game state's memory as its first start had it (options_apply) and with the seed
+ * it first started with (H2N_AUTOSEED), not the next map's 'S'; the replay's place in the recording is put back to its
+ * start (each list from its first entry, the ticks' states from the key tick at 0), its level ticks count from 0 again
+ * (pcopts.c), and then it goes forward to the target. (Not the game's own level restart, main_restart_current_map:
+ * it keeps the players through players_prepare_for_map_reset, in the game state's memory, so that memory cannot be put
+ * back, and without it the data arrays keep the bytes of the run before; its geometry cache, still full, also ran low
+ * and was emptied, which under the replay's fixed step stalls a minute.)
+ * Keys (the game's window in front): Right 30 s forward, Left 30 s back, Home the start. Tests: H2N_SEEK_SCRIPT=
+ * fwd@1000:4000,back@5000:2000 (at level tick 1000 forward to tick 4000; at 5000 back to 2000; fwd@T and back@T 30 s,
+ * home@T the start), each once; H2N_SEEK_START=<tick>: forward to that tick from the replay's start. ---- */
+extern char game_draw_views[] __asm__("?render_draw_game_views@@YIXXZ");
+extern char game_draw_and_present[] __asm__("?render_draw_and_present_frame@@YIXXZ");
+void __cdecl h2n_autotest_level_begin(void); int __cdecl h2n_autostart_again(void);
+#define SEEK_STEP 900                                   /* (30 s of ticks) */
+static int g_seek_target = -1, g_seek_from, g_seek_tpf = 1, g_seek_draw_every = 30, g_seek_back;   /* (back: the level loaded again for it) */
+static unsigned g_seek_frames, g_seek_drawn, g_seek_n;
+static LARGE_INTEGER g_seek_t0;
+typedef struct { char kind; int at, to, done; } seek_step;   /* (kind: f forward, b back, h home; to -1: 30 s) */
+static seek_step g_seek_script[32]; static int g_seek_script_n;
+static unsigned seek_level_seed(void) { return (unsigned)h2n_env_int("H2N_AUTOSEED", 1); }
+static void seek_level_started(void) { g_seek_restart = 0; h2n_autotest_level_begin(); }
+static double seek_seconds(void)
+{
+	LARGE_INTEGER now, f;
+	QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
+	return (double)(now.QuadPart - g_seek_t0.QuadPart) / (double)f.QuadPart;
+}
+static void seek_init(void)
+{
+	static int done;
+	const char *v;
+	if (done) return;
+	done = 1;
+	g_seek_tpf = h2n_env_int("H2N_SEEK_TPF", 1) >= 2 ? 2 : 1;
+	g_seek_draw_every = h2n_env_int("H2N_SEEK_DRAW_EVERY", 30);
+	if ((v = getenv("H2N_SEEK_SCRIPT")) && *v)
+	{
+		while (*v && g_seek_script_n < 32)
+		{
+			seek_step *st = &g_seek_script[g_seek_script_n];
+			char *end;
+			st->kind = !strncmp(v, "fwd", 3) ? 'f' : !strncmp(v, "back", 4) ? 'b' : !strncmp(v, "home", 4) ? 'h' : 0;
+			v = strchr(v, '@');
+			if (!st->kind || !v) break;
+			st->at = (int)strtol(v + 1, &end, 10); st->to = -1; st->done = 0;
+			if (*end == ':') st->to = (int)strtol(end + 1, &end, 10);
+			g_seek_script_n++;
+			v = *end == ',' ? end + 1 : end;
+		}
+		h2n_log("replay: seek: %d scripted seeks (H2N_SEEK_SCRIPT)\n", g_seek_script_n);
+	}
+	if ((v = getenv("H2N_SEEK_START")) && atoi(v) > 0) { g_seek_target = atoi(v); g_seek_from = 0; g_seek_back = 0; g_seek_t0.QuadPart = 0; g_seek_n++; h2n_log("replay: seek: forward to level tick %d from the start (H2N_SEEK_START)\n", g_seek_target); }
+	h2n_log("replay: seek: Right / Left 30 s forward / back, Home the start; %d tick(s) a frame while seeking\n", g_seek_tpf);
+}
+/* (timing.c h2n_present) the ticks this frame should run while seeking forward: 0 when not */
+int __cdecl h2n_seek_ticks(void)
+{
+	int tick;
+	if (g_seek_target < 0 || g_seek_restart) return 0;
+	tick = h2n_autotest_tick();
+	return tick >= 0 && tick < g_seek_target ? g_seek_tpf : 0;
+}
+/* render_draw_and_present_frame's call of render_draw_game_views: left out while seeking forward */
+static void seek_draw_views(void)
+{
+	/* (but drawn while the game waits for textures or geometry - 0x4e6470, 0x4e64a0, frames the draw counts down, and
+	   the ticks wait for: left out, no frame would ever be shown again) */
+	int loading = *(volatile long *)0x4e6470u > 0 || *(volatile long *)0x4e64a0u > 0, seeking = h2n_seek_ticks() > 0;
+	if (!loading && seeking && (g_seek_draw_every <= 0 || g_seek_frames % (unsigned)g_seek_draw_every)) return;
+	/* (and a frame drawn while seeking, far from the last, may not find room for its geometry: the cache would be
+	   emptied (geometry_cache_recover_from_failed_loads, from the draw, when 0x4e64b0 says a load failed), and the
+	   emptying waits on the loader, which the replay's fixed step runs only at its own points - a minute's stall) */
+	if (seeking) *(volatile unsigned char *)0x4e64b0u = 0;
+	if (g_seek_target >= 0) g_seek_drawn++;
+	((void (*)(void))(void *)game_draw_views)();
+}
+static int call_redirect(BYTE *from, unsigned span, void *callee, void *to)
+{
+	BYTE *at;
+	DWORD was;
+	int found = 0;
+	VirtualProtect(from, span, PAGE_EXECUTE_READWRITE, &was);
+	for (at = from; at + 5 <= from + span; at++)
+		if (at[0] == 0xE8 && at + 5 + *(long *)(at + 1) == (BYTE *)callee) { *(long *)(at + 1) = (long)((BYTE *)to - (at + 5)); found = 1; break; }
+	VirtualProtect(from, span, was, &was);
+	FlushInstructionCache(GetCurrentProcess(), from, span);
+	return found;
+}
+static void seek_hook(void)
+{
+	if (g_rec != 2 || !g_ts_n) return;
+	seek_init();
+	if (!call_redirect((BYTE *)game_draw_and_present, 0x60, game_draw_views, (void *)seek_draw_views)) h2n_log("replay: seek: WARNING: render_draw_game_views's call not found in render_draw_and_present_frame: the views are drawn while seeking\n");
+}
+static void seek_forward(int tick, int to)
+{
+	if (to < 0) to = (g_seek_target > tick ? g_seek_target : tick) + SEEK_STEP;
+	if (g_rp_end_tick && to > (int)g_rp_end_tick) to = (int)g_rp_end_tick;
+	if (to <= tick) return;
+	if (g_seek_target < 0) { g_seek_from = tick; g_seek_back = 0; QueryPerformanceCounter(&g_seek_t0); g_seek_frames = g_seek_drawn = 0; }
+	g_seek_target = to; g_seek_n++;
+	h2n_log("replay: seek: forward from level tick %d to %d\n", tick, to);
+}
+static void seek_back(int tick, int to)
+{
+	if (to > tick) { seek_forward(tick, to); return; }
+	if (to < 0) to = 0;
+	if (!h2n_autostart_again()) { h2n_log("replay: seek: back to level tick %d: the level cannot be started again (not autostarted)\n", to); return; }
+	/* the replay from its start */
+	g_ts_at = 0; g_ts_cur_tick = -1;
+	if (g_ts_n && g_ts[0].len && !(g_ts[0].payload[0] & 1)) h2n_log("replay: seek: WARNING: the first tick's state is not a key tick\n");
+	g_rp_pad_at = g_rp_mouse_at = g_rp_check_at = g_rp_seed_at = 0;
+	memset(&g_rp_cur, 0, sizeof(g_rp_cur));
+	g_rec_last_check = ~0u;
+	g_seek_restart = 1; g_seek_back = 1; g_seek_from = tick; g_seek_target = to; g_seek_n++;
+	QueryPerformanceCounter(&g_seek_t0); g_seek_frames = g_seek_drawn = 0;
+	h2n_log("replay: seek: back from level tick %d to %d: the level loaded again from its start\n", tick, to);
+}
+/* (each frame of a replay, h2n_record_frame) the keys and the script; a seek forward that has got there */
+static void seek_poll(int tick)
+{
+	static int held[3];
+	static const int keys[3] = { VK_RIGHT, VK_LEFT, VK_HOME };
+	int k, down;
+	seek_init();
+	if (tick < 0 || g_seek_restart) return;
+	if (g_seek_target >= 0) g_seek_frames++;
+	if (g_seek_target >= 0 && !g_seek_t0.QuadPart) QueryPerformanceCounter(&g_seek_t0);
+	if (g_seek_target >= 0 && tick >= g_seek_target)
+	{
+		double took = seek_seconds();
+		int ran = tick - (g_seek_back ? 0 : g_seek_from);
+		h2n_log("replay: seek: at level tick %d (asked %d, from %d%s) after %.2f s: %u frames (%u drawn), %d ticks run, %.0f a second\n", tick, g_seek_target, g_seek_from,
+			g_seek_back ? ", back by loading the level again" : "", took, g_seek_frames, g_seek_drawn, ran, took > 0 ? ran / took : 0.0);
+		g_seek_target = -1;
+		*(volatile unsigned char *)0x4e64b0u = 0;           /* (a geometry load failed while seeking: not the cache's emptying now - seek_draw_views) */
+	}
+	for (k = 0; k < g_seek_script_n; k++)
+	{
+		seek_step *st = &g_seek_script[k];
+		if (st->done || tick < st->at) continue;
+		st->done = 1;
+		if (st->kind == 'f') seek_forward(tick, st->to);
+		else if (st->kind == 'b') seek_back(tick, st->to >= 0 ? st->to : tick - SEEK_STEP);
+		else seek_back(tick, 0);
+		return;
+	}
+	if (!gx_window_handle() || !window_focused()) { held[0] = held[1] = held[2] = 0; return; }
+	for (k = 0; k < 3; k++)
+	{
+		down = (GetAsyncKeyState(keys[k]) & 0x8000) != 0;
+		if (down && !held[k])
+		{
+			int at = g_seek_target >= 0 ? g_seek_target : tick;    /* (pressed again while seeking: from where it is going) */
+			if (k == 0) seek_forward(tick, at + SEEK_STEP);
+			else if (k == 1) seek_back(tick, at - SEEK_STEP);
+			else seek_back(tick, 0);
+		}
+		held[k] = down;
+	}
+}
 static void block_hook(void)
 {
 	static int done;
@@ -1286,6 +1480,7 @@ static void block_hook(void)
 	if (g_rec < 0) rec_init();
 	effects_hook((BYTE *)game_loop_tick_fn);
 	options_hook();
+	seek_hook();
 	if (rec && *rec) g_blk_rec = h2n_real_fopen(rec, "wb");
 	if (play && *play) g_blk_play = h2n_real_fopen(play, "rb");
 	if (!g_blk_rec && !g_blk_play && g_rec != 1 && !g_conv_file && !g_ts_n) return;
@@ -1309,7 +1504,7 @@ void __cdecl h2n_rec_tick_control(void)
 		static unsigned last_frame = ~0u, said; static int last_tick = -1;
 		unsigned __cdecl h2n_frames(void); void __cdecl h2n_frame_status(char *text, unsigned size);
 		unsigned f = h2n_frames(); int t = h2n_autotest_tick();
-		if (t >= 0 && f == last_frame && t != last_tick && said++ < 40)
+		if (t >= 0 && f == last_frame && t != last_tick && h2n_seek_ticks() <= 0 && said++ < 40)
 		{ char text[200]; h2n_frame_status(text, sizeof(text)); h2n_log("replay: level tick %d runs in the same frame as tick %d: %s\n", t, last_tick, text); }
 		last_frame = f; last_tick = t;
 	}
@@ -1372,7 +1567,7 @@ static void rec_pad(h2n_pad *pad)
 		static int last_read = -1; static unsigned said;
 		unsigned before = g_rp_skipped;
 		while (g_rp_pad_at < g_rp_pad_n && g_rp_pads[g_rp_pad_at].tick < tick) { g_rp_pad_at++; g_rp_skipped++; }
-		if (g_rp_skipped != before && said++ < 40)
+		if (g_rp_skipped != before && h2n_seek_ticks() <= 0 && said++ < 40)   /* (seeking: a tick a frame passes over the rest, as it should) */
 		{
 			char text[200]; void __cdecl h2n_frame_status(char *text, unsigned size);
 			h2n_frame_status(text, sizeof(text));
@@ -1418,6 +1613,8 @@ int __cdecl h2n_record_frame(void)
 	int tick;
 	if (g_rec <= 0 || g_rp_over) return g_rp_over;
 	tick = h2n_autotest_tick();
+	if (g_rec == 2 && g_ts_n) seek_poll(tick);
+	if (g_seek_restart) { g_rec_idle_from = 0; return 0; }   /* (a seek back: the level starting again) */
 	if (tick >= 0) { if (g_rec == 2 && g_rp_pad_at >= g_rp_pad_n && (unsigned)tick > g_rp_end_tick + 30) goto over; return 0; }
 	if (!g_rec_seen) return 0;
 	if (!g_rec_idle_from) g_rec_idle_from = h2n_frames();

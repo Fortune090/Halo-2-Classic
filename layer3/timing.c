@@ -1275,6 +1275,7 @@ static void th_set(int paused, int speed, int tick, const char *why)
 }
 static int th_key(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 /* (h2n_present, each frame of the fixed step, before its blanks are fired) the controls read, the frame's speed set */
+int __cdecl h2n_seek_ticks(void);
 static void th_frame(unsigned waits)
 {
 	static int looked;
@@ -1312,7 +1313,8 @@ static void th_frame(unsigned waits)
 	/* the frame's game time: none while paused; fast, at most a tick (30 a second) a frame */
 	q_max = (LONG)(4 * hz / (30 * (waits ? waits : 1)));
 	if (q_max < 4) q_max = 4;
-	if (tick < 0) { q = 4; g_th_rate_x4 = 4; }           /* (not in a level: menus, loads - at normal speed, whatever was asked) */
+	if (h2n_seek_ticks() > 0) { q = 4; g_th_rate_x4 = 0; }   /* (seeking, input.c: a tick a frame at the game's own speed, unlimited; a pause or speed holds for after) */
+	else if (tick < 0) { q = 4; g_th_rate_x4 = 4; }           /* (not in a level: menus, loads - at normal speed, whatever was asked) */
 	else if (g_th_paused) { q = 0; g_th_rate_x4 = 4; }
 	else if (!g_th_speeds[g_th_speed].q) { q = q_max; g_th_rate_x4 = 0; }
 	else { q = g_th_speeds[g_th_speed].q < q_max ? g_th_speeds[g_th_speed].q : q_max; g_th_rate_x4 = q < 4 ? 4 : 4 * g_th_speeds[g_th_speed].q / q; }
@@ -1342,8 +1344,14 @@ unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsign
 		static int told;
 		if (!told++) h2n_log("       fixed step (H2N_FIXEDSTEP): every frame is %u vertical blank(s) of game time, whatever it took\n", waits ? waits : 1);
 		if (async_step()) { if (!g_main_tid) g_main_tid = g_clock_tid = GetCurrentThreadId(); async_flush(); local_seed_reset(); }   /* (record / replay) the frame's end: the loader's work done */
-		th_frame(waits);                            /* (theatre) the frame's speed: how much game time its blanks are */
-		for (unsigned i = 0; i < (waits ? waits : 1u); i++) vblank_fire();
+		unsigned blanks = waits ? waits : 1u;
+		th_frame(waits);                            /* (theatre) the frame's speed: how much game time its blanks are (normal while seeking) */
+		{	/* (replay, input.c) seeking forward: the frame is as many ticks of game time as the seek runs a frame */
+			int k = h2n_seek_ticks();
+			unsigned want = k > 0 ? (unsigned)(k * (h2n_refresh > 0 ? h2n_refresh : 60) + 29) / 30u : 0;
+			if (want > blanks) blanks = want;
+		}
+		for (unsigned i = 0; i < blanks; i++) vblank_fire();
 	}
 	else
 	{

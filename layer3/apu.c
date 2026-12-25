@@ -778,18 +778,30 @@ static short clip16(float s)
    makes frame n + 1 here; the speakers of frame n go out after both, and the effect returns of frame n + 2 read the GP
    output of frame n (one frame later than the console's, 0.7 ms). */
 void h2n_report_thread(HANDLE thread, const char *why);   /* main.c */
+int __cdecl h2n_seek_ticks(void);
 static void render(short *pcm, int frames)
 {
 	int f, i;
 	LARGE_INTEGER t0, t1, t2;
+	/* (a replay seeking forward, input.c) nothing is heard: the voices are still played - what the game sees of them
+	   (a voice finished, a slot free) comes from them - but the effects image, most of the mix's time and seen by the
+	   game in nothing, is left out, and the speakers are silent */
+	int quiet = h2n_seek_ticks() > 0;
 	for (f = 0; f < frames; f++)
 	{
 		QueryPerformanceCounter(&t0);
-		SetEvent(g_gp_go);
+		if (!quiet) SetEvent(g_gp_go);
 		EnterCriticalSection(&g_lock);
 		frame_vp();
 		LeaveCriticalSection(&g_lock);
 		QueryPerformanceCounter(&t1);
+		if (quiet)
+		{
+			memset(pcm + f * FRAME * g_output_channels, 0, (size_t)FRAME * g_output_channels * 2);
+			memcpy(g_gp_in, g_mix, sizeof(g_gp_in));
+			g_frames_mixed += 1;
+			continue;
+		}
 		{
 			/* (the effects thread not done in 2 s: where it is, a few times - a stall the game's clocked mixing waits on) */
 			static int said;
