@@ -503,6 +503,9 @@ void h2n_pad_rumble_stop(void)
  * entry, its camera record and the local seed (see block_take). A replay of a version-2 file lays each tick's state over
  * the game's, so it keeps step at any rate and with smoothing, whatever the recording was made at; the controller's
  * readings still go in (the menus, a cutscene skipped) and the position checks still say whether it keeps step.
+ * 'Q' (packed reading, 3+): varint ticks since the reading before, a byte of the fields that changed (1 flags, 2 buttons,
+ * 4 the analog buttons, 8/16/32/64 the sticks lx ly rx ry), then those: flags 1 byte, buttons 4, analog 8, each stick
+ * as a zigzag varint of its change - readings are written only when they change, against the one before ('P' or 'Q').
  * 'S' tick seed (9): a map started after the level's first (the next mission, game_map_begin), the random seed its
  * options gave the game - made at the level's end from the clocks and rand(), so another run's differs; a replay
  * hands the recorded ones to its map starts in turn.
@@ -538,7 +541,6 @@ static unsigned char g_ts_state[TS_SIZE], g_ts_prev[TS_SIZE], g_ts_play[TS_SIZE]
 static int g_ts_last_key = -TS_KEY_EVERY; static unsigned g_ts_written, g_ts_bytes;
 static FILE *g_conv_file; static unsigned char g_conv_end[5]; static int g_conv_has_end;
 static int g_rp_fxseed, g_rp_nocam;                     /* (fxseed=1: effects_hook; cam=0: no camera record in the ticks' states) */
-static unsigned char g_rec_last_pad[21]; static int g_rec_pad_any;   /* (the last reading written: an unchanged one is left out) */
 typedef struct { int tick; unsigned seed; } rec_seed_entry;
 static rec_seed_entry *g_rp_seeds; static unsigned g_rp_seed_n, g_rp_seed_at;                                 /* (the recording's header says fxseed=1: effects_hook) */
 static unsigned char *ts_varint(unsigned char *o, unsigned v) { while (v >= 0x80) { *o++ = (unsigned char)(v | 0x80); v >>= 7; } *o++ = (unsigned char)v; return o; }
@@ -591,6 +593,50 @@ static int ts_decode(const unsigned char *p, unsigned len, unsigned char *state)
 }
 static void put32(unsigned char *b, unsigned v) { memcpy(b, &v, 4); }
 static unsigned get32(const unsigned char *b) { unsigned v; memcpy(&v, b, 4); return v; }
+/* the controller's readings packed ('Q'): a reading's 21 bytes are flags, buttons (4), analog (8), lx ly rx ry (2 each);
+   the writer and each reader keep the reading before and its tick */
+static unsigned char g_q_prev[21]; static int g_q_tick;
+static unsigned char *q_varint(unsigned char *o, unsigned v) { while (v >= 0x80) { *o++ = (unsigned char)(v | 0x80); v >>= 7; } *o++ = (unsigned char)v; return o; }
+static unsigned q_encode(int tick, const unsigned char *pay, unsigned char *out)   /* 0: unchanged, nothing to write */
+{
+	static const unsigned char at[7] = { 0, 1, 5, 13, 15, 17, 19 }, len[7] = { 1, 4, 8, 2, 2, 2, 2 };
+	unsigned char *o = out, mask = 0;
+	unsigned k;
+	for (k = 0; k < 7; k++) if (memcmp(pay + at[k], g_q_prev + at[k], len[k])) mask |= (unsigned char)(1u << k);
+	if (!mask) return 0;
+	if (tick < g_q_tick) { out[0] = 'P'; put32(out + 1, (unsigned)tick); memcpy(out + 5, pay, 21); o = out + 26; }   /* (the ticks went back: in full) */
+	else
+	{
+		*o++ = 'Q'; o = q_varint(o, (unsigned)(tick - g_q_tick)); *o++ = mask;
+		for (k = 0; k < 3; k++) if (mask & (1u << k)) { memcpy(o, pay + at[k], len[k]); o += len[k]; }
+		for (k = 3; k < 7; k++) if (mask & (1u << k))
+		{
+			short now, was; int d; memcpy(&now, pay + at[k], 2); memcpy(&was, g_q_prev + at[k], 2);
+			d = (int)now - (int)was; o = q_varint(o, d >= 0 ? (unsigned)d << 1 : ((unsigned)(-d) << 1) - 1);
+		}
+	}
+	memcpy(g_q_prev, pay, 21); g_q_tick = tick;
+	return (unsigned)(o - out);
+}
+/* a 'P' or 'Q' at q into pay/tick (the reader's reading before); the entry's end, or NULL if it is cut short */
+static unsigned char *q_read(unsigned char *q, const unsigned char *end, int *tick, unsigned char *pay)
+{
+	static const unsigned char at[7] = { 0, 1, 5, 13, 15, 17, 19 }, len[7] = { 1, 4, 8, 2, 2, 2, 2 };
+	const unsigned char *r;
+	unsigned v, k, mask;
+	if (*q == 'P') { if (q + 26 > end) return NULL; *tick = (int)get32(q + 1); memcpy(pay, q + 5, 21); return q + 26; }
+	if (!(r = ts_get_varint(q + 1, end, &v)) || r >= end) return NULL;
+	*tick += (int)v; mask = *r++;
+	for (k = 0; k < 3; k++) if (mask & (1u << k)) { if (r + len[k] > end) return NULL; memcpy(pay + at[k], r, len[k]); r += len[k]; }
+	for (k = 3; k < 7; k++) if (mask & (1u << k))
+	{
+		short was; int d;
+		if (!(r = ts_get_varint(r, end, &v))) return NULL;
+		d = (v & 1) ? -(int)((v + 1) >> 1) : (int)(v >> 1);
+		memcpy(&was, pay + at[k], 2); was = (short)(was + d); memcpy(pay + at[k], &was, 2);
+	}
+	return (unsigned char *)r;
+}
 static void rec_write(const unsigned char *b, unsigned n)
 {
 	if (!g_rec_file) return;
@@ -662,6 +708,8 @@ static void replay_load(const char *name)
 		{
 			unsigned char *q = p;
 			unsigned a = 0, b = 0, c = 0, d = 0, e = 0;
+			int q_tick = 0; unsigned char q_pay[21];
+			memset(q_pay, 0, sizeof(q_pay));
 			if (pass)
 			{
 				g_rp_seeds = (rec_seed_entry *)calloc(seeds + 1, sizeof(rec_seed_entry));
@@ -676,15 +724,17 @@ static void replay_load(const char *name)
 			while (q < end)
 			{
 				int tick = q + 5 <= end ? (int)get32(q + 1) : 0;
-				if (*q == 'P' && q + 26 <= end)
+				if (*q == 'P' || *q == 'Q')
 				{
+					unsigned char *next = q_read(q, end, &q_tick, q_pay);
+					if (!next) break;
 					if (pass)
 					{
 						rec_pad_entry *e = &g_rp_pads[a];
-						e->tick = tick; e->flags = q[5]; e->pad.buttons = get32(q + 6); memcpy(e->pad.analog, q + 10, 8);
-						memcpy(&e->pad.lx, q + 18, 2); memcpy(&e->pad.ly, q + 20, 2); memcpy(&e->pad.rx, q + 22, 2); memcpy(&e->pad.ry, q + 24, 2);
+						e->tick = q_tick; e->flags = q_pay[0]; e->pad.buttons = get32(q_pay + 1); memcpy(e->pad.analog, q_pay + 5, 8);
+						memcpy(&e->pad.lx, q_pay + 13, 2); memcpy(&e->pad.ly, q_pay + 15, 2); memcpy(&e->pad.rx, q_pay + 17, 2); memcpy(&e->pad.ry, q_pay + 19, 2);
 					}
-					a++; q += 26;
+					a++; q = next; continue;
 				}
 				else if (*q == 'M' && q + 13 <= end) { if (pass) { g_rp_mice[b].tick = tick; g_rp_mice[b].dx = (long)get32(q + 5); g_rp_mice[b].dy = (long)get32(q + 9); } b++; q += 13; }
 				else if (*q == 'C' && q + 25 <= end) { if (pass) { g_rp_checks[c].tick = tick; memcpy(g_rp_checks[c].v, q + 5, 20); } c++; q += 25; }
@@ -703,11 +753,20 @@ static void replay_load(const char *name)
 		if (g_conv_file)
 		{	/* (the readings copied as they are; the checks, the old ticks' states and the end left out - the checks are this run's, rec_check) */
 			unsigned char *q = p;
+			int q_tick = 0; unsigned char q_pay[21], out[64];
+			memset(q_pay, 0, sizeof(q_pay));
 			while (q < end)
 			{
-				unsigned n = *q == 'P' ? 26 : *q == 'M' ? 13 : *q == 'C' ? 25 : *q == 'E' ? 5 : *q == 'S' ? 9 : *q == 'T' && q + 9 <= end ? 9 + get32(q + 5) : 0;
+				unsigned n;
+				if (*q == 'P' || *q == 'Q')
+				{
+					unsigned char *next = q_read(q, end, &q_tick, q_pay);
+					if (!next) break;
+					if ((n = q_encode(q_tick, q_pay, out))) fwrite(out, 1, n, g_conv_file);
+					q = next; continue;
+				}
+				n = *q == 'M' ? 13 : *q == 'C' ? 25 : *q == 'E' ? 5 : *q == 'S' ? 9 : *q == 'T' && q + 9 <= end ? 9 + get32(q + 5) : 0;
 				if (!n || q + n > end) break;
-				if (*q == 'P' && (!g_rec_pad_any || memcmp(g_rec_last_pad, q + 5, 21))) { fwrite(q, 1, n, g_conv_file); memcpy(g_rec_last_pad, q + 5, 21); g_rec_pad_any = 1; }
 				if (*q == 'M' && (get32(q + 5) || get32(q + 9))) fwrite(q, 1, n, g_conv_file);
 				q += n;
 			}
@@ -1301,8 +1360,10 @@ static void rec_pad(h2n_pad *pad)
 		put32(b + 6, pad->buttons); memcpy(b + 10, pad->analog, 8);
 		memcpy(b + 18, &pad->lx, 2); memcpy(b + 20, &pad->ly, 2); memcpy(b + 22, &pad->rx, 2); memcpy(b + 24, &pad->ry, 2);
 		rec_check(tick);
-		if (!g_rec_pad_any || memcmp(g_rec_last_pad, b + 5, 21))   /* (an unchanged reading left out: a replay holds the last one) */
-		{ rec_write(b, 26); memcpy(g_rec_last_pad, b + 5, 21); g_rec_pad_any = 1; }
+		{	/* (packed against the reading before; an unchanged one left out - a replay holds the last one) */
+			unsigned char out[64]; unsigned n = q_encode(tick, b + 5, out);
+			if (n) rec_write(out, n);
+		}
 		rec_trace(tick);                                    /* (H2N_REPLAY_TRACE while recording too: a recording's trace against its replay's) */
 		return;
 	}
