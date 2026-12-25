@@ -239,7 +239,8 @@ def check_recording(name, conditions, args, say):
             verdict += ", OUT OF STEP with the recording from level tick %d" % r["first_off"]
         say("  %-16s %5d ticks  %s" % (os.path.basename(d), len(t), verdict.replace("replay: ", "")))
         m = re.search(r"readings: (\d+) passed over", r["over"] or "")
-        if not args.compare_only and (r["first_off"] is not None or "OUT OF STEP" in (r["over"] or "") or (m and int(m.group(1)))):
+        passed = m and int(m.group(1)) and "ticks" not in fields                 # (version 2: the ticks' states drive it, readings passed over are no fault)
+        if not args.compare_only and (r["first_off"] is not None or "OUT OF STEP" in (r["over"] or "") or passed):
             kept = os.path.join(OUT, "kept", "%s_%s_%s" % (base, time.strftime("%Y%m%d-%H%M%S"), os.path.basename(d)))
             shutil.copytree(d, kept)                                          # (the next run empties the folder: a glitch's evidence kept)
             say("                   kept in %s" % kept)
