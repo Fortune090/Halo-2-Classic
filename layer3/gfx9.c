@@ -120,10 +120,11 @@ void __cdecl h2n_mouse_wheel(void);
 void __cdecl h2n_mouse_captured(int on);
 int __cdecl h2n_mouse_wanted(void);
 int __cdecl h2n_km_player(void);
+int __cdecl h2n_fc_holds_mouse(void);             /* (interp.c) the theatre's free camera flies: the mouse is its */
 static int g_mouse_held, g_mouse_raw_ok;
 static void mouse_capture(void)
 {
-	int want = g_window && !g_closed && g_mouse_raw_ok && GetForegroundWindow() == g_window && h2n_km_player() && h2n_mouse_wanted();
+	int want = g_window && !g_closed && g_mouse_raw_ok && GetForegroundWindow() == g_window && ((h2n_km_player() && h2n_mouse_wanted()) || h2n_fc_holds_mouse());
 	if (want)
 	{
 		RECT r;
