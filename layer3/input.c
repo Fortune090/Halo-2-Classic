@@ -518,7 +518,8 @@ void h2n_pad_rumble_stop(void)
 int __cdecl h2n_autotest_tick(void);
 int __cdecl h2n_player_check(float *v);                 /* interp.c: port 1's player's position and facing */
 static int g_rec = -1;                                  /* -1 not looked, 0 off, 1 recording, 2 replaying */
-int __cdecl h2n_rec_live(void) { return g_rec == 1; }    /* (timing.c h2n_rec_leakfix) */
+static int g_film_on, g_film_armed;                     /* (recent films: on now; can be made in this run - see film_wanted) */
+int __cdecl h2n_rec_live(void) { return g_rec == 1 && (!g_film_armed || g_film_on); }   /* (timing.c h2n_rec_leakfix; films armed but off: not recording) */
 static FILE *g_rec_file;
 static unsigned g_rec_entries, g_rec_idle_from, g_rec_seen, g_rec_last_check = ~0u, g_rec_last_tick;
 static float g_rp_sens, g_rp_zoom; static int g_rp_invert;
@@ -664,7 +665,7 @@ static void conv_end(void)
 }
 static void __cdecl rec_at_exit(void) { if (g_rec == 1) rec_end((int)g_rec_last_tick, "the program closed"); conv_end(); }
 static void film_hook(void); static int film_wanted(void); static int film_unpack(const unsigned char *z, unsigned zlen, unsigned raw);
-static int g_film_on, g_rp_film; static char g_rp_film_map[64]; static int call_redirect(BYTE *from, unsigned span, void *callee, void *to);
+static int g_rp_film; static int film_on_now(void); static char g_rp_film_map[64]; static int call_redirect(BYTE *from, unsigned span, void *callee, void *to);
 static int g_film_keep = 20; static char g_film_dir[MAX_PATH];                                      /* (recent films) */
 typedef struct { int tick; unsigned char kind, flags; } rec_req_entry;   /* ('R') a revert (1) or a level restart (2), the main loop's */
 static rec_req_entry *g_rp_reqs; static unsigned g_rp_req_n, g_rp_req_at;
@@ -823,11 +824,12 @@ static void rec_init(void)
 	}
 	else if (film_wanted())
 	{	/* (recent films) recording, with no file until a campaign map starts (film_map_started) */
-		g_rec = 1; g_film_on = 1;
+		g_rec = 1; g_film_armed = 1; g_film_on = film_on_now();
 		atexit(rec_at_exit);
-		h2n_log("film: each campaign mission is recorded to %s (the last %d kept; settings.ini recent_films=0 turns it off)\n", g_film_dir, g_film_keep);
+		h2n_log("film: each campaign mission is recorded to %s while Recent Films is on (now %s; the last %d kept): PC Options / settings.ini recent_films, looked at as each mission starts\n",
+			g_film_dir, g_film_on ? "on" : "off", g_film_keep);
 	}
-	if (g_rec == 1 ? g_film_on : g_rp_film) film_hook();
+	if (g_rec == 1 ? g_film_armed : g_rp_film) film_hook();
 }
 static void rec_check(int tick)
 {
@@ -1234,9 +1236,11 @@ static void __attribute__((stdcall)) block_take(BYTE *block)
  * overrides; older recordings were made without it. */
 extern char game_effects_advance_tick[] __asm__("?effects_advance_tick@@YIXXZ");
 static int g_fx_seed;
+int h2n_rec_leakfix(void);
 static void effects_tick(void)
 {
 	DWORD at = *(volatile DWORD *)0x4E7408u, keep = 0;
+	if (!h2n_rec_leakfix()) { ((void (*)(void))(void *)game_effects_advance_tick)(); return; }   /* (recent films off now: the game's own) */
 	if (at >= 0x10000u) keep = *(volatile DWORD *)(at + 4);
 	((void (*)(void))(void *)game_effects_advance_tick)();
 	if (at >= 0x10000u && at == *(volatile DWORD *)0x4E7408u) *(volatile DWORD *)(at + 4) = keep;
@@ -1353,7 +1357,7 @@ static void __attribute__((fastcall)) options_apply(BYTE *options)
 			g_rp_seed_at++;
 		}
 		else h2n_log("%s: a map starts after level tick %u with seed %08x\n", g_rec == 1 ? "recording" : "replay", g_rec_last_tick, seed);
-		if (((g_rec == 1 && g_rec_file) || g_conv_file) && !g_film_on && !g_rp_film)
+		if (((g_rec == 1 && g_rec_file) || g_conv_file) && !g_film_armed && !g_rp_film)
 		{
 			unsigned char b[9];
 			b[0] = 'S'; put32(b + 1, g_rec_last_tick); put32(b + 5, seed);
@@ -1495,9 +1499,13 @@ static void __attribute__((stdcall)) film_map_started(const BYTE *options)
 	DWORD base = *(volatile DWORD *)(0x4e3b60u + 0x2520);
 	((void (__attribute__((stdcall)) *)(const BYTE *))(void *)game_campaign_started)(options);
 	if (base < 0x10000u) return;
-	if (g_rec == 1 && g_film_on)
-	{
+	if (g_rec == 1 && g_film_armed)
+	{	/* (Recent Films looked at again: PC Options may have changed it since the last mission) */
+		int was = g_film_on;
 		if (g_rec_file) rec_end((int)g_rec_last_tick, "a new map started");
+		g_film_on = film_on_now();
+		if (was != g_film_on) h2n_log("film: Recent Films is %s now\n", g_film_on ? "on" : "off");
+		if (!g_film_on) return;
 		if (!g_film_state) g_film_state = (unsigned char *)malloc(FILM_STATE_SIZE);
 		if (!g_film_state) return;
 		memcpy(g_film_state, (void *)(ULONG_PTR)base, FILM_STATE_SIZE);
@@ -1603,14 +1611,21 @@ static void film_hook(void)
 		h2n_log("film: WARNING: the main loop's revert and restart calls not all found: a film's reverts may not replay\n");
 }
 /* (rec_init) films recorded in this run? */
+/* (each mission's start) Recent Films now: H2N_FILMS=0/1 decides, else settings.ini recent_films (PC Options) */
+static int film_on_now(void)
+{
+	const char *force = getenv("H2N_FILMS");
+	int on = h2n_films_setting(&g_film_keep);
+	return force && *force ? atoi(force) != 0 : on;
+}
+/* (rec_init) films can be made in this run: not 1.5, not H2N_FILMS=0, not an autostarted run (unless H2N_FILMS=1); whether
+   a mission is recorded is film_on_now's, at its start */
 static int film_wanted(void)
 {
 	const char *force = getenv("H2N_FILMS"), *dir = getenv("H2N_FILMS_DIR");
-	int on = h2n_films_setting(&g_film_keep);
 	if (h2n_v15) return 0;
-	if (force && *force) on = atoi(force) != 0;
-	else if ((getenv("H2N_AUTOSTART") && *getenv("H2N_AUTOSTART"))) on = 0;
-	if (!on) return 0;
+	if (force && *force) { if (!atoi(force)) return 0; }
+	else if ((getenv("H2N_AUTOSTART") && *getenv("H2N_AUTOSTART"))) return 0;
 	if (dir && *dir) snprintf(g_film_dir, sizeof(g_film_dir), "%s", dir);
 	else
 	{
@@ -1962,7 +1977,7 @@ int __cdecl h2n_record_frame(void)
 		if (g_rec_idle_from == h2n_frames() || !idle_ms) idle_ms = GetTickCount();
 		if (h2n_frames() - g_rec_idle_from < 300 || (g_rec == 1 && GetTickCount() - idle_ms < 5000)) return 0;
 	}
-	if (g_rec == 1) { rec_end((int)g_rec_last_tick, "no level tick for 5 seconds: the level is over"); if (!g_film_on) g_rec = 0; g_rec_seen = 0; return 0; }
+	if (g_rec == 1) { rec_end((int)g_rec_last_tick, "no level tick for 5 seconds: the level is over"); if (!g_film_armed) g_rec = 0; g_rec_seen = 0; return 0; }
 over:
 	g_rp_over = 1;
 	h2n_log("replay: over at level tick %u of %u: %u position checks, %s (largest difference %.4f%s); readings: %u passed over, %u held over\n",

@@ -164,14 +164,14 @@ static float fov_default_degrees(void) { return 2.0f * atanf(tanf(FOV_HIGH * 0.5
 /* ---- the options ---- */
 enum
 {
-	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_FOV, OPT_BARS, OPT_ZOOM, OPT_SUBS, OPT_VSYNC, OPT_LIMIT, OPT_AA, OPT_ANISO, OPT_SHADOW, OPT_DRAW, OPT_LODS, OPT_STREAM, OPT_HUD, OPT_ICONS, OPT_FPS, OPT_INTRO,
+	OPT_DISPLAY, OPT_SIZE, OPT_SCALE, OPT_ASPECT, OPT_FOV, OPT_BARS, OPT_ZOOM, OPT_SUBS, OPT_VSYNC, OPT_LIMIT, OPT_AA, OPT_ANISO, OPT_SHADOW, OPT_DRAW, OPT_LODS, OPT_STREAM, OPT_HUD, OPT_ICONS, OPT_FPS, OPT_FILMS, OPT_INTRO,
 	OPT_VERSION,
-	OPT_COUNT                               /* twenty-one: the variant category screen's list shows twelve rows and scrolls */
+	OPT_COUNT                               /* twenty-two: the variant category screen's list shows twelve rows and scrolls */
 };
 #define SCALE_MOST 20
 static const char *const k_names[OPT_COUNT] = {
 	"Display Mode", "Resolution", "Render Resolution", "Aspect Ratio", "Field of View", "Cinematic Bars", "Cutscene Zoom", "Subtitle Size", "VSync", "Frame Limit", "Anti-Aliasing",
-	"Anisotropic Filtering", "Shadow Map Size", "Draw Distance", "Increased LODs", "Texture Streaming", "Hi-Res HUD", "Button Icons", "FPS Counter", "Skip Intro", "Game Version" };
+	"Anisotropic Filtering", "Shadow Map Size", "Draw Distance", "Increased LODs", "Texture Streaming", "Hi-Res HUD", "Button Icons", "FPS Counter", "Recent Films", "Skip Intro", "Game Version" };
 static const char *const k_icons[3] = { "auto", "xbox", "playstation" }, *const k_icons_names[3] = { "Automatic", "Xbox", "PlayStation" };
 static const char *const k_display[3] = { "fullscreen", "borderless", "windowed" }, *const k_display_names[3] = { "Full Screen", "Borderless", "Windowed" };
 static const char *const k_aspect[4] = { "4:3", "16:9", "21:9", "32:9" };
@@ -247,7 +247,7 @@ static int h2n_pc_value_count(int option)
 	case OPT_FOV: return 1 + FOV_STEPS;
 	case OPT_ANISO: return 5;
 	case OPT_DRAW: return 4;
-	case OPT_BARS: case OPT_VSYNC: case OPT_LODS: case OPT_STREAM: case OPT_HUD: case OPT_FPS: case OPT_INTRO: return 2;
+	case OPT_BARS: case OPT_VSYNC: case OPT_LODS: case OPT_STREAM: case OPT_HUD: case OPT_FPS: case OPT_FILMS: case OPT_INTRO: return 2;
 	}
 	return 0;
 }
@@ -298,6 +298,7 @@ static int h2n_pc_current(int option)
 	case OPT_HUD: return atoi(ini_get("hud_hires", "0")) ? 1 : 0;
 	case OPT_ICONS: return pick_of(ini_get("button_icons", "auto"), k_icons, 3, 0);
 	case OPT_FPS: return atoi(ini_get("fps_counter", "0")) ? 1 : 0;
+	case OPT_FILMS: return atoi(ini_get("recent_films", "1")) ? 1 : 0;
 	case OPT_INTRO: return atoi(ini_get("skip_intro", "0")) ? 1 : 0;
 	case OPT_VERSION: return !strcmp(ini_get("game_version", "1.0"), "1.5") ? 1 : 0;
 	}
@@ -342,7 +343,7 @@ static void h2n_pc_value_name(int option, int value, wchar16 *out)
 		if (value == 0) snprintf(text, sizeof(text), "Default (%d)", (int)(fov_default_degrees() + 0.5f));
 		else snprintf(text, sizeof(text), "%d", FOV_LEAST + (value - 1) * FOV_STEP);
 		s = text; break;
-	case OPT_BARS: case OPT_VSYNC: case OPT_LODS: case OPT_HUD: case OPT_FPS: case OPT_INTRO: s = k_off_on[value ? 1 : 0]; break;
+	case OPT_BARS: case OPT_VSYNC: case OPT_LODS: case OPT_HUD: case OPT_FPS: case OPT_FILMS: case OPT_INTRO: s = k_off_on[value ? 1 : 0]; break;
 	}
 	to_wide(s, out);
 }
@@ -372,6 +373,7 @@ static void h2n_pc_description(int option, wchar16 *out)
 	case OPT_HUD: s = "Draws the HUD, the motion tracker and menu pictures from sharper, enlarged art."; break;
 	case OPT_ICONS: s = "The buttons shown in the game's text. Automatic shows PlayStation buttons while a PlayStation controller is connected."; break;
 	case OPT_FPS: s = "The frames a second, in the top left corner."; break;
+	case OPT_FILMS: s = "Records each campaign mission you play, to watch again in theatre. The last 20 are kept. Taken from the next mission."; break;
 	case OPT_INTRO: s = "Starts at the menu without the intro video. Taken the next time the game starts."; break;
 	case OPT_VERSION: s = "The game's version: 1.0 or the 1.5 title update. Taken the next time the game starts."; break;
 	}
@@ -415,6 +417,7 @@ static void h2n_pc_choose(int option, int value)
 	case OPT_HUD: ini_set("hud_hires", value ? "1" : "0"); break;
 	case OPT_ICONS: ini_set("button_icons", k_icons[value]); break;
 	case OPT_FPS: ini_set("fps_counter", value ? "1" : "0"); break;
+	case OPT_FILMS: ini_set("recent_films", value ? "1" : "0"); break;
 	case OPT_INTRO: ini_set("skip_intro", value ? "1" : "0"); break;
 	case OPT_VERSION: ini_set("game_version", k_version[value]); break;
 	}
