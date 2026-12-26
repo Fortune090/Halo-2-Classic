@@ -891,6 +891,7 @@ static void fc_script(void)
 	}
 }
 static int fc_key(int code) { return (GetAsyncKeyState(code) & 0x8000) != 0; }
+int __cdecl h2n_thpad(unsigned *held, unsigned *pressed, float *sticks, float *triggers);   /* input.c: the theatre's controller */
 static void fc_hooks(void);
 static void fc_frame(void)                               /* each frame, before the draw: the keys, the mouse, the move */
 {
@@ -905,10 +906,12 @@ static void fc_frame(void)                               /* each frame, before t
 	fc_script();
 	window = gx_window_handle();
 	fg = window && GetForegroundWindow() == (HWND)window;
-	if (fg)
 	{
-		int f = fc_key('F');
+		int f = fg && fc_key('F');
+		unsigned pressed = 0;
+		h2n_thpad(NULL, &pressed, NULL, NULL);                    /* (the controller: only while the window is in front, input.c) */
 		if (f && !g_fc.key_f) { if (!g_fc.on) { fc_from_normal(); fc_set(1, "F"); } else fc_set(0, "F"); }
+		else if (pressed & 8) { if (!g_fc.on) { fc_from_normal(); fc_set(1, "Y"); } else fc_set(0, "Y"); }   /* (the controller's Y) */
 		g_fc.key_f = f;
 	}
 	if (!g_fc.on) return;
@@ -925,6 +928,20 @@ static void fc_frame(void)                               /* each frame, before t
 		mv[0] = (float)(fc_key('W') - fc_key('S')); mv[1] = (float)(fc_key('D') - fc_key('A')); mv[2] = (float)(fc_key('E') - fc_key('Q'));
 		sc = g_fc.speed * (fc_key(VK_SHIFT) ? 4.0f : 1.0f) * (fc_key(VK_CONTROL) ? 0.25f : 1.0f);
 		for (k = 0; k < 3; k++) mv[k] *= sc;
+	}
+	{
+		{	/* the controller: the left stick flies (clicked: four times as fast), the right stick looks (120 degrees a
+			   second at full tilt, slower near the middle), LT down and RT up */
+			unsigned held = 0;
+			float st[4], tr[2];
+			if (h2n_thpad(&held, NULL, st, tr))
+			{
+				float pc = g_fc.speed * ((held & 0x4000) ? 4.0f : 1.0f), look = 120.0f;
+				mv[0] += st[1] * pc; mv[1] += st[0] * pc; mv[2] += (tr[1] - tr[0]) * pc;
+				g_fc.yaw -= st[2] * fabsf(st[2]) * look * dt; g_fc.pitch += st[3] * fabsf(st[3]) * look * dt;
+				if (g_fc.pitch > 89.0f) g_fc.pitch = 89.0f; else if (g_fc.pitch < -89.0f) g_fc.pitch = -89.0f;
+			}
+		}
 	}
 	for (k = 0; k < 3; k++) mv[k] += g_fc.v[k];
 	cy = cosf(g_fc.yaw * 0.01745329f); sy = sinf(g_fc.yaw * 0.01745329f); cp = cosf(g_fc.pitch * 0.01745329f); sp = sinf(g_fc.pitch * 0.01745329f);

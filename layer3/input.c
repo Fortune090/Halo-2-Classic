@@ -59,6 +59,7 @@ static void apply_press(h2n_pad *pad, int *lx, int *ly, int *rx, int *ry)
 	case 4: *ry += 32767; break; case 5: *ry -= 32767; break; case 6: *rx -= 32767; break; case 7: *rx += 32767; break;
 	}
 }
+static unsigned g_thp_test; static int g_thp_test_left;    /* (tests) "th:<button>" in the key file: the theatre's controller (h2n_thpad) */
 static void live_presses(h2n_pad *pad, int *lx, int *ly, int *rx, int *ry, unsigned port)
 {
 	static const char *const sticks[8] = { "forward", "backward", "strafeleft", "straferight", "lookup", "lookdown", "lookleft", "lookright" };
@@ -104,6 +105,14 @@ static void live_presses(h2n_pad *pad, int *lx, int *ly, int *rx, int *ry, unsig
 		g_live_button = 0; g_live_analog = -1; g_live_stick = -1; g_live_port = 0;
 		if (line[0] >= '1' && line[0] <= '4' && line[1] == ':') { g_live_port = line[0] - '1'; memmove(line, line + 2, strlen(line + 2) + 1); }
 		if (!strcmp(line, "shot")) { gx_request_shot(); return; }
+		if (!strncmp(line, "th:", 3))
+		{	/* (tests) a press of the theatre's controller, three frames long */
+			static const char *const names[16] = { "a", "b", "x", "y", "lb", "rb", "lt", "rt", "up", "down", "left", "right", "start", "back", "ls", "rs" };
+			unsigned k;
+			for (k = 0; k < 16 && strcmp(line + 3, names[k]); k++) {}
+			if (k < 16) { g_thp_test = 1u << k; g_thp_test_left = 3; h2n_log("       theatre: \"%s\" from the key file at frame %u\n", line, h2n_frames()); }
+			return;
+		}
 		if (!strcmp(line, "memory")) { h2n_write_stop_file(NULL, "asked for in the key file"); h2n_log("       h2classic_stop.bin written on request (the run goes on)\n"); return; }
 		if (!strcmp(line, "trace")) { gx_request_trace(); return; }      /* as F11: the next two frames are described in the log */
 		if (!strncmp(line, "slowmo ", 7)) { extern void h2n_set_slowmo(int n); h2n_set_slowmo(atoi(line + 7)); return; }   /* (testing only) */
@@ -291,6 +300,57 @@ static int xinput_read(unsigned index, h2n_pad *pad, int *lx, int *ly, int *rx, 
 	pad->analog[AN_LEFT_TRIGGER] = s.left_trigger; pad->analog[AN_RIGHT_TRIGGER] = s.right_trigger;
 	*lx = s.lx; *ly = s.ly; *rx = s.rx; *ry = s.ry;
 	return 1;
+}
+/* ---- (theatre) the controller while a film plays: the game is given the recording's, so port 1's real controller (XInput
+ * and a PlayStation controller read directly; not the keyboard's mapping) is the theatre's. Read once a frame, whoever asks
+ * first: the buttons held, those pressed this frame, the sticks (-1..1, a dead zone taken off) and the triggers (0..1).
+ * Bits: A 1, B 2, X 4, Y 8, LB 0x10, RB 0x20, LT 0x40, RT 0x80, D-pad up 0x100, down 0x200, left 0x400, right 0x800,
+ * Start 0x1000, Back 0x2000, left stick click 0x4000, right 0x8000 (timing.c, interp.c, gfx9.c use the same) ---- */
+static int pc_read(unsigned index, h2n_pad *pad, int *lx, int *ly, int *rx, int *ry);
+static void pc_library(void);
+static struct { unsigned frame, held, pressed; float st[4], tr[2]; int connected, looked; } g_thp;
+static float thp_axis(int v) { float f = (float)v / 32767.0f, dz = 0.24f; if (f > 1.0f) f = 1.0f; if (f < -1.0f) f = -1.0f; return f > dz ? (f - dz) / (1.0f - dz) : f < -dz ? (f + dz) / (1.0f - dz) : 0.0f; }
+int __cdecl h2n_thpad(unsigned *held, unsigned *pressed, float *sticks, float *triggers)
+{
+	unsigned frame = h2n_frames();
+	if (!g_thp.looked || g_thp.frame != frame)
+	{
+		h2n_pad pad;
+		int lx = 0, ly = 0, rx = 0, ry = 0, ok;
+		void *window = gx_window_handle();
+		unsigned b = 0;
+		g_thp.looked = 1; g_thp.frame = frame;
+		memset(&pad, 0, sizeof(pad));
+		pc_library();
+		ok = pc_read(0, &pad, &lx, &ly, &rx, &ry);
+		g_thp.connected = ok;
+		if (!ok || (window && GetForegroundWindow() != (HWND)window)) { memset(&pad, 0, sizeof(pad)); lx = ly = rx = ry = 0; }
+		if (pad.analog[AN_A] > 0x60) b |= 1;
+		if (pad.analog[AN_B] > 0x60) b |= 2;
+		if (pad.analog[AN_X] > 0x60) b |= 4;
+		if (pad.analog[AN_Y] > 0x60) b |= 8;
+		if (pad.analog[AN_WHITE] > 0x60) b |= 0x10;
+		if (pad.analog[AN_BLACK] > 0x60) b |= 0x20;
+		if (pad.analog[AN_LEFT_TRIGGER] > 0x60) b |= 0x40;
+		if (pad.analog[AN_RIGHT_TRIGGER] > 0x60) b |= 0x80;
+		if (pad.buttons & PAD_UP) b |= 0x100;
+		if (pad.buttons & PAD_DOWN) b |= 0x200;
+		if (pad.buttons & PAD_LEFT) b |= 0x400;
+		if (pad.buttons & PAD_RIGHT) b |= 0x800;
+		if (pad.buttons & PAD_START) b |= 0x1000;
+		if (pad.buttons & PAD_BACK) b |= 0x2000;
+		if (pad.buttons & PAD_LEFT_THUMB) b |= 0x4000;
+		if (pad.buttons & PAD_RIGHT_THUMB) b |= 0x8000;
+		if (g_thp_test_left > 0) { b |= g_thp_test; g_thp_test_left--; }
+		g_thp.pressed = b & ~g_thp.held; g_thp.held = b;
+		g_thp.st[0] = thp_axis(lx); g_thp.st[1] = thp_axis(ly); g_thp.st[2] = thp_axis(rx); g_thp.st[3] = thp_axis(ry);
+		g_thp.tr[0] = pad.analog[AN_LEFT_TRIGGER] / 255.0f; g_thp.tr[1] = pad.analog[AN_RIGHT_TRIGGER] / 255.0f;
+	}
+	if (held) *held = g_thp.held;
+	if (pressed) *pressed = g_thp.pressed;
+	if (sticks) memcpy(sticks, g_thp.st, sizeof(g_thp.st));
+	if (triggers) memcpy(triggers, g_thp.tr, sizeof(g_thp.tr));
+	return g_thp.connected;
 }
 static void pc_library(void)
 {
@@ -665,7 +725,7 @@ static void conv_end(void)
 }
 static void __cdecl rec_at_exit(void) { if (g_rec == 1) rec_end((int)g_rec_last_tick, "the program closed"); conv_end(); }
 static void film_hook(void); static int film_wanted(void); static int film_unpack(const unsigned char *z, unsigned zlen, unsigned raw);
-static int g_rp_film; static int film_on_now(void); static int g_th_session; static void theatre_end(const char *why); static void theatre_pad(const h2n_pad *real); static char g_rp_film_map[64]; static int call_redirect(BYTE *from, unsigned span, void *callee, void *to);
+static int g_th_diff; static int g_rp_film; static int film_on_now(void); static int g_th_session; static void theatre_end(const char *why); static void theatre_pad(const h2n_pad *real); static char g_rp_film_map[64]; static int call_redirect(BYTE *from, unsigned span, void *callee, void *to);
 static int g_film_keep = 20; static char g_film_dir[MAX_PATH];                                      /* (recent films) */
 typedef struct { int tick; unsigned char kind, flags; } rec_req_entry;   /* ('R') a revert (1) or a level restart (2), the main loop's */
 static rec_req_entry *g_rp_reqs; static unsigned g_rp_req_n, g_rp_req_at;
@@ -694,6 +754,7 @@ static void replay_load(const char *name)
 		g_rp_nocam = strstr((char *)data, " cam=0") != NULL;
 		g_rp_film = strstr((char *)data, " film=1") != NULL;
 		if ((s = strstr((char *)data, " map=")) != NULL) { size_t k = strcspn(s + 5, " \r\n"); if (k >= sizeof(g_rp_film_map)) k = sizeof(g_rp_film_map) - 1; memcpy(g_rp_film_map, s + 5, k); g_rp_film_map[k] = 0; }
+		if ((s = strstr((char *)data, " diff=")) != NULL) g_th_diff = atoi(s + 6);
 		h2n_log("replay: %s (%s)\n", name, (char *)data);
 		if ((s = getenv("H2N_REPLAY_CONVERT")) && *s)
 		{	/* (written again as version 2: the header, the readings and checks now, the ticks' states as the replay runs) */
@@ -1807,6 +1868,16 @@ static void seek_poll(int tick)
 		else seek_back(tick, 0);
 		return;
 	}
+	{	/* the controller: RB 30 s forward, LB back */
+		unsigned pressed = 0;
+		h2n_thpad(NULL, &pressed, NULL, NULL);
+		if (pressed & 0x30)
+		{
+			int at = g_seek_target >= 0 ? g_seek_target : tick;
+			if (pressed & 0x20) seek_forward(tick, at + SEEK_STEP); else seek_back(tick, at - SEEK_STEP);
+			return;
+		}
+	}
 	if (!gx_window_handle() || !window_focused()) { held[0] = held[1] = held[2] = 0; return; }
 	for (k = 0; k < 3; k++)
 	{
@@ -2143,6 +2214,15 @@ int __cdecl h2n_theatre_films(void)
 		snprintf(g_th_list[g_th_list_n++], MAX_PATH, "%s", names[k]);
 	return g_th_list_n;
 }
+/* (gfx9.c, the theatre's timeline) the film's last tick, its map and difficulty; 0 if no film plays */
+int __cdecl h2n_film_info(const char **map, int *diff)
+{
+	if (g_rec != 2 || !g_rp_end_tick) return 0;
+	if (map) *map = g_rp_film_map[0] ? g_rp_film_map : NULL;
+	if (diff) *diff = g_th_diff;
+	return (int)g_rp_end_tick;
+}
+int __cdecl h2n_seek_goal(void) { return g_seek_target; }
 /* film i's file name (yyyy-mm-dd_hh-mm-ss_map_difficulty.rec), or NULL */
 const char *__cdecl h2n_theatre_film_name(int i) { return i >= 0 && i < g_th_list_n ? g_th_list[i] : NULL; }
 /* film i chosen in the menu: played at the next frame (theatre_frame), out of the menu's own handling */
@@ -2155,5 +2235,8 @@ void __cdecl h2n_theatre_request(int i)
 /* (rec_pad, a replay's reading) the controller's Back while a film plays in the menu's theatre: the film left */
 static void theatre_pad(const h2n_pad *real)
 {
-	if (g_th_session == 1 && real && (real->buttons & PAD_BACK) && !(GetAsyncKeyState(VK_BACK) & 0x8000)) theatre_end("the controller's Back");   /* (Backspace, also Back on the keyboard, is the normal speed key) */
+	unsigned pressed = 0;
+	(void)real;
+	h2n_thpad(NULL, &pressed, NULL, NULL);
+	if (g_th_session == 1 && (pressed & 0x2000)) theatre_end("the controller's Back");   /* (Backspace, also Back on the keyboard, is the normal speed key) */
 }

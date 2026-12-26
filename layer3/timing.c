@@ -1253,6 +1253,11 @@ static const struct { LONG q; const char *name, *label; } g_th_speeds[] = {
 	{ 1, "1/4 speed", "1/4" }, { 2, "1/2 speed", "1/2" }, { 4, "normal speed", NULL }, { 8, "2x speed", "2x" }, { 16, "4x speed", "4x" }, { 0, "as fast as it goes", ">>" } };
 #define TH_SPEEDS ((int)(sizeof(g_th_speeds) / sizeof(g_th_speeds[0])))
 static int g_th_speed = TH_NORMAL, g_th_paused;
+/* (the controller and the timeline) a step of one tick while paused (the tick it steps from; -1 none); the timeline pinned
+   (Start / H), when it was last asked for (a control used), and whether the last control was the keyboard's (its hints) */
+static int g_th_step = -1, g_th_pinned, g_th_kbd = -1;
+static DWORD g_th_shown_at;
+int __cdecl h2n_thpad(unsigned *held, unsigned *pressed, float *sticks, float *triggers);   /* input.c */
 static volatile LONG g_th_rate_x4 = 4;                  /* (the Frame Limit's multiple, in quarters; 0: no limit) */
 static unsigned g_th_pause_left, g_th_since_frame;
 static int g_th_since_tick;
@@ -1328,11 +1333,12 @@ static void th_frame(unsigned waits)
 	if (!g_th_on) return;
 	tick = h2n_autotest_tick();
 	{	/* the keys, on their press, while the window has the focus */
-		static int was[4];
-		static const int vk[4] = { VK_SPACE, VK_OEM_4, VK_OEM_6, VK_BACK };
+		static int was[11];
+		static const int vk[11] = { VK_SPACE, VK_OEM_4, VK_OEM_6, VK_BACK, 'H', VK_OEM_PERIOD, VK_LEFT, VK_RIGHT, VK_HOME, 'F', VK_ESCAPE };   /* (from 6: others' keys, only showing the timeline) */
 		void *window = gx_window_handle();
 		int focused = !window || GetForegroundWindow() == (HWND)window, k;
-		for (k = 0; k < 4; k++)
+		unsigned pressed = 0;
+		for (k = 0; k < 11; k++)
 		{
 			int down = focused && th_key(vk[k]);
 			if (down && !was[k])
@@ -1340,11 +1346,25 @@ static void th_frame(unsigned waits)
 				if (k == 0) th_set(!g_th_paused, g_th_speed, tick, "Space");
 				else if (k == 1) th_set(0, g_th_paused ? g_th_speed : g_th_speed > 0 ? g_th_speed - 1 : 0, tick, "[");
 				else if (k == 2) th_set(0, g_th_paused ? g_th_speed : g_th_speed < TH_SPEEDS - 1 ? g_th_speed + 1 : TH_SPEEDS - 1, tick, "]");
-				else th_set(0, TH_NORMAL, tick, "Backspace");
-				if (g_th_paused) g_th_pause_left = 0;
+				else if (k == 3) th_set(0, TH_NORMAL, tick, "Backspace");
+				else if (k == 4) g_th_pinned = !g_th_pinned;
+				else if (k == 5 && g_th_paused && tick >= 0) g_th_step = tick;
+				if (k < 4 && g_th_paused) g_th_pause_left = 0;
+				g_th_kbd = 1; g_th_shown_at = GetTickCount();
 			}
 			was[k] = down;
 		}
+		/* the controller: A pause / play, D-pad up / down faster / slower, X normal speed, D-pad right one tick on (paused),
+		   Start the timeline pinned or not (LB / RB seek: input.c; Y the free camera: interp.c; Back leaves: input.c) */
+		h2n_thpad(NULL, &pressed, NULL, NULL);
+		if (pressed & 1) th_set(!g_th_paused, g_th_speed, tick, "A");
+		if (pressed & 0x200) th_set(0, g_th_paused ? g_th_speed : g_th_speed > 0 ? g_th_speed - 1 : 0, tick, "D-pad down");
+		if (pressed & 0x100) th_set(0, g_th_paused ? g_th_speed : g_th_speed < TH_SPEEDS - 1 ? g_th_speed + 1 : TH_SPEEDS - 1, tick, "D-pad up");
+		if (pressed & 4) th_set(0, TH_NORMAL, tick, "X");
+		if ((pressed & 0x800) && g_th_paused && tick >= 0) g_th_step = tick;
+		if (pressed & 0x1000) g_th_pinned = !g_th_pinned;
+		if (pressed & 0x1305) g_th_pause_left = g_th_paused ? 0 : g_th_pause_left;
+		if (pressed) { g_th_kbd = 0; g_th_shown_at = GetTickCount(); }
 	}
 	while (tick >= 0 && g_th_script_at < g_th_script_n && tick >= g_th_script[g_th_script_at].tick)
 	{
@@ -1358,7 +1378,8 @@ static void th_frame(unsigned waits)
 	if (q_max < 4) q_max = 4;
 	if (h2n_seek_ticks() > 0) { q = 4; g_th_rate_x4 = 0; }   /* (seeking, input.c: a tick a frame at the game's own speed, unlimited; a pause or speed holds for after) */
 	else if (tick < 0) { q = 4; g_th_rate_x4 = 4; }           /* (not in a level: menus, loads - at normal speed, whatever was asked) */
-	else if (g_th_paused) { q = 0; g_th_rate_x4 = 4; }
+	else if (g_th_paused && g_th_step >= 0 && tick <= g_th_step) { q = q_max; g_th_rate_x4 = 4; }   /* (one tick on: frames at a tick a frame's speed until it has run) */
+	else if (g_th_paused) { q = 0; g_th_rate_x4 = 4; if (g_th_step >= 0) { h2n_log("theatre: one tick on, to level tick %d\n", tick); g_th_step = -1; } }
 	else if (!g_th_speeds[g_th_speed].q) { q = q_max; g_th_rate_x4 = 0; }
 	else { q = g_th_speeds[g_th_speed].q < q_max ? g_th_speeds[g_th_speed].q : q_max; g_th_rate_x4 = q < 4 ? 4 : 4 * g_th_speeds[g_th_speed].q / q; }
 	g_th_q = q;
@@ -1443,6 +1464,21 @@ void __cdecl h2n_playback_timing(int on)
 		playback_rate(0);
 		h2n_log("theatre: playback timing off (the game's own again)\n");
 	}
+}
+/* (gfx9.c) the theatre's timeline: 0 when none is shown (no film, H2N_THEATRE_BAR=0, outside a level); else the level tick,
+   paused, the speed's name, whether pinned, and whether the hints are the keyboard's. Shown while paused, pinned, seeking,
+   or for 4 s after a control was used */
+int __cdecl h2n_seek_ticks(void);
+int __cdecl h2n_theatre_bar(int *tick, int *paused, const char **speed, int *keyboard)
+{
+	static int on = -1;
+	int t;
+	if (on < 0) on = h2n_env_int("H2N_THEATRE_BAR", 1);
+	if (!on || !g_th_on || (t = h2n_autotest_tick()) < 0) return 0;
+	if (!(g_th_pinned || g_th_paused || h2n_seek_ticks() > 0 || (g_th_shown_at && GetTickCount() - g_th_shown_at < 4000))) return 0;
+	if (g_th_kbd < 0) { unsigned held; g_th_kbd = !h2n_thpad(&held, NULL, NULL, NULL); }
+	*tick = t; *paused = g_th_paused; *speed = g_th_speeds[g_th_speed].name; *keyboard = g_th_kbd;
+	return 1;
 }
 /* (gfx9.c) what the window's corner shows: NULL at normal speed */
 const char *__cdecl h2n_theatre_label(void)

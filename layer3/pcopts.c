@@ -819,6 +819,12 @@ static const char *const k_missions[][2] = {
 	{ "06a_sentinelwalls", "Sacred Icon" }, { "06b_floodzone", "Quarantine Zone" }, { "07a_highcharity", "Gravemind" },
 	{ "07b_forerunnership", "High Charity" }, { "08a_deltacliffs", "Uprising" }, { "08b_deltacontrol", "The Great Journey" },
 };
+/* (gfx9.c, the theatre's timeline) a campaign map's mission name, or NULL */
+const char *__cdecl h2n_mission_name(const char *map)
+{
+	for (unsigned k = 0; map && k < sizeof(k_missions) / sizeof(k_missions[0]); k++) if (!_stricmp(map, k_missions[k][0])) return k_missions[k][1];
+	return NULL;
+}
 /* a film's row from its file name (yyyy-mm-dd_hh-mm-ss_map_difficulty.rec): the mission; its difficulty and when */
 static void th_film_texts(int i, wchar16 *name, wchar16 *value)
 {
