@@ -1355,6 +1355,26 @@ void __cdecl h2n_autotest_level_begin(void)
 	g_at_phase = 2; g_at_offset = g_at_last = 0;
 	h2n_log("autotest: the level started again (frame %u); ticks count from 0\n", h2n_frames());
 }
+/* (a film, input.c: recorded from the menus, or replayed) its map has started and its game state is in place: the
+   level's ticks count from 0 at the game's tick now - a mission resumed from a save starts far into the game's own count */
+void __cdecl h2n_autotest_film_begin(void)
+{
+	DWORD time = *(DWORD *)0x510C54u, tick = time ? *(DWORD *)(time + 8) : 0;
+	if (h2n_v15) return;
+	g_at_phase = 2; g_at_offset = 0u - tick; g_at_last = tick;
+	h2n_log("autotest: a film's level started (frame %u, the game's tick %lu); its ticks count from 0\n", h2n_frames(), (unsigned long)tick);
+}
+static const char *g_at_path;
+void __cdecl h2n_autotest_film_end(void) { if (g_at_phase == 2 && !g_at_path) g_at_phase = 0; }   /* (a film's map over: no level ticks until the next; not in an autostarted run) */
+/* (input.c) recent films: settings.ini's recent_films (1 on, the default; 0 off) and recent_films_keep (how many, 20) */
+int __cdecl h2n_films_setting(int *keep)
+{
+	int on;
+	ini_load();
+	on = atoi(ini_get("recent_films", "1")) ? 1 : 0;
+	if (keep) { *keep = atoi(ini_get("recent_films_keep", "20")); if (*keep < 1) *keep = 1; if (*keep > 500) *keep = 500; }
+	return on;
+}
 static const char *g_at_path; static unsigned char *g_at_options;
 static int autostart_options(unsigned char *options, const char *path, unsigned *waited_p);
 void __cdecl h2n_autostart_poll(void)

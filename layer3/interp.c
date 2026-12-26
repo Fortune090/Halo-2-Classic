@@ -294,7 +294,8 @@ extern void __attribute__((fastcall)) game_flag_set(DWORD *flags, long bit, _Boo
 extern _Bool __attribute__((fastcall)) game_object_sleeping(long object) __asm__("?object_is_settling_after_creation@@YI_NJ@Z");
 int h2n_async_step(void);
 static unsigned g_ro_all_objects;
-static int ro_all_on(void) { static int v = -2; if (v == -2) v = h2n_env_int("H2N_RO_ALL", -1); return v >= 0 ? v != 0 : h2n_async_step(); }
+int h2n_rec_leakfix(void);
+static int ro_all_on(void) { static int v = -2; if (v == -2) v = h2n_env_int("H2N_RO_ALL", -1); return v >= 0 ? v != 0 : h2n_rec_leakfix(); }
 static void ro_sample_all(void)
 {
 	DWORD pool = U32(OBJECTS), data, count, i;
@@ -1081,7 +1082,7 @@ static void fx_call(view_effects_fn fn, long user, void *matrix)
 {
 	static DWORD last_tick = 0xffffffffu, calls;
 	DWORD g = U32(0x4E7408u), time = U32(GAME_TIME), tick, kept, h;
-	if (h2n_v15 || !h2n_async_step() || !pointer(g) || !pointer(time)) { fn(user, matrix); return; }
+	if (h2n_v15 || !h2n_rec_leakfix() || !pointer(g) || !pointer(time)) { fn(user, matrix); return; }
 	tick = U32(time + 8);
 	if (tick != last_tick) { last_tick = tick; calls = 0; }
 	h = (U32(g) ^ 0x9E3779B9u) * 0x85EBCA6Bu;
@@ -2599,7 +2600,7 @@ void __cdecl h2n_ip_tick_before(void)
 	       whatever ran since the frame's end - which differs with the frame rate. H2N_TICK_SCRUB=0: as before */
 		static int on = -1; int h2n_async_step(void); void h2n_scrub_stack(unsigned bytes);
 		if (on < 0) on = h2n_env_int("H2N_TICK_SCRUB", 1) ? 1 : 0;
-		if (on && h2n_async_step()) h2n_scrub_stack(0x40000);
+		if (on && h2n_rec_leakfix()) h2n_scrub_stack(0x40000);
 	}
 	h2n_rec_tick_control();                       /* (input.c: the trace's per-tick player control) */
 	{ void __cdecl h2n_local_seed_tick(void); h2n_local_seed_tick(); }   /* (timing.c: the local seed the tick finds, at any frame rate) */

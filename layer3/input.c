@@ -518,6 +518,7 @@ void h2n_pad_rumble_stop(void)
 int __cdecl h2n_autotest_tick(void);
 int __cdecl h2n_player_check(float *v);                 /* interp.c: port 1's player's position and facing */
 static int g_rec = -1;                                  /* -1 not looked, 0 off, 1 recording, 2 replaying */
+int __cdecl h2n_rec_live(void) { return g_rec == 1; }    /* (timing.c h2n_rec_leakfix) */
 static FILE *g_rec_file;
 static unsigned g_rec_entries, g_rec_idle_from, g_rec_seen, g_rec_last_check = ~0u, g_rec_last_tick;
 static float g_rp_sens, g_rp_zoom; static int g_rp_invert;
@@ -662,6 +663,11 @@ static void conv_end(void)
 	h2n_log("replay: written again: %u ticks' states, %u bytes (%.1f a tick)\n", g_ts_written, g_ts_bytes, g_ts_written ? (double)g_ts_bytes / g_ts_written : 0.0);
 }
 static void __cdecl rec_at_exit(void) { if (g_rec == 1) rec_end((int)g_rec_last_tick, "the program closed"); conv_end(); }
+static void film_hook(void); static int film_wanted(void); static int film_unpack(const unsigned char *z, unsigned zlen, unsigned raw);
+static int g_film_on, g_rp_film; static char g_rp_film_map[64]; static int call_redirect(BYTE *from, unsigned span, void *callee, void *to);
+static int g_film_keep = 20; static char g_film_dir[MAX_PATH];                                      /* (recent films) */
+typedef struct { int tick; unsigned char kind, flags; } rec_req_entry;   /* ('R') a revert (1) or a level restart (2), the main loop's */
+static rec_req_entry *g_rp_reqs; static unsigned g_rp_req_n, g_rp_req_at;
 FILE *h2n_real_fopen(const char *name, const char *mode);
 static void replay_load(const char *name)
 {
@@ -684,6 +690,8 @@ static void replay_load(const char *name)
 		g_rp_invert = (s = strstr((char *)data, " invert=")) ? atoi(s + 8) : 0;
 		g_rp_fxseed = (s = strstr((char *)data, " fxseed=")) ? atoi(s + 8) : 0;
 		g_rp_nocam = strstr((char *)data, " cam=0") != NULL;
+		g_rp_film = strstr((char *)data, " film=1") != NULL;
+		if ((s = strstr((char *)data, " map=")) != NULL) { size_t k = strcspn(s + 5, " \r\n"); if (k >= sizeof(g_rp_film_map)) k = sizeof(g_rp_film_map) - 1; memcpy(g_rp_film_map, s + 5, k); g_rp_film_map[k] = 0; }
 		h2n_log("replay: %s (%s)\n", name, (char *)data);
 		if ((s = getenv("H2N_REPLAY_CONVERT")) && *s)
 		{	/* (written again as version 2: the header, the readings and checks now, the ticks' states as the replay runs) */
@@ -705,15 +713,16 @@ static void replay_load(const char *name)
 	p++;
 	{
 		/* counted first, then filled */
-		unsigned pads = 0, mice = 0, checks = 0, ticks = 0, seeds = 0, pass;
+		unsigned pads = 0, mice = 0, checks = 0, ticks = 0, seeds = 0, reqs = 0, pass;
 		for (pass = 0; pass < 2; pass++)
 		{
 			unsigned char *q = p;
-			unsigned a = 0, b = 0, c = 0, d = 0, e = 0;
+			unsigned a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
 			int q_tick = 0; unsigned char q_pay[21];
 			memset(q_pay, 0, sizeof(q_pay));
 			if (pass)
 			{
+				g_rp_reqs = (rec_req_entry *)calloc(reqs + 1, sizeof(rec_req_entry));
 				g_rp_seeds = (rec_seed_entry *)calloc(seeds + 1, sizeof(rec_seed_entry));
 				if (!g_rp_seeds) { free(data); h2n_log("replay: no memory for it\n"); return; }
 				g_ts = (rec_tick_entry *)calloc(ticks + 1, sizeof(rec_tick_entry));
@@ -741,6 +750,13 @@ static void replay_load(const char *name)
 				else if (*q == 'M' && q + 13 <= end) { if (pass) { g_rp_mice[b].tick = tick; g_rp_mice[b].dx = (long)get32(q + 5); g_rp_mice[b].dy = (long)get32(q + 9); } b++; q += 13; }
 				else if (*q == 'C' && q + 25 <= end) { if (pass) { g_rp_checks[c].tick = tick; memcpy(g_rp_checks[c].v, q + 5, 20); } c++; q += 25; }
 				else if (*q == 'E' && q + 5 <= end) { if (pass) { g_rp_end_tick = (unsigned)tick; memcpy(g_conv_end, q, 5); g_conv_has_end = 1; } q += 5; continue; }
+				else if (*q == 'R' && q + 7 <= end) { if (pass && g_rp_reqs) { g_rp_reqs[f].tick = tick; g_rp_reqs[f].kind = q[5]; g_rp_reqs[f].flags = q[6]; } f++; q += 7; continue; }
+				else if (*q == 'G' && q + 9 <= end && q + 9 + get32(q + 5) <= end)
+				{	/* (a film) its start's game state */
+					if (pass && !film_unpack(q + 9, get32(q + 5), get32(q + 1))) { h2n_log("replay: WARNING: the film's start (its game state) cannot be read: it will not keep step\n"); g_rp_film = 0; }
+					else if (pass) h2n_log("replay: a film: its start's game state (%u KB) is loaded at its map's start\n", get32(q + 5) / 1024);
+					q += 9 + get32(q + 5); continue;
+				}
 				else if (*q == 'S' && q + 9 <= end) { if (pass) { g_rp_seeds[e].tick = tick; g_rp_seeds[e].seed = get32(q + 5); } e++; q += 9; continue; }
 				else if (*q == 'T' && q + 9 <= end && q + 9 + get32(q + 5) <= end)
 				{
@@ -750,7 +766,7 @@ static void replay_load(const char *name)
 				}
 				else break;                                   /* (cut short: what was written before is used) */
 			}
-			pads = a; mice = b; checks = c; ticks = d; seeds = e;
+			pads = a; mice = b; checks = c; ticks = d; seeds = e; reqs = f;
 		}
 		if (g_conv_file)
 		{	/* (the readings copied as they are; the checks, the old ticks' states and the end left out - the checks are this run's, rec_check) */
@@ -767,14 +783,16 @@ static void replay_load(const char *name)
 					if ((n = q_encode(q_tick, q_pay, out))) fwrite(out, 1, n, g_conv_file);
 					q = next; continue;
 				}
-				n = *q == 'M' ? 13 : *q == 'C' ? 25 : *q == 'E' ? 5 : *q == 'S' ? 9 : *q == 'T' && q + 9 <= end ? 9 + get32(q + 5) : 0;
+				n = *q == 'M' ? 13 : *q == 'C' ? 25 : *q == 'E' ? 5 : *q == 'S' ? 9 : *q == 'R' ? 7 : (*q == 'T' || *q == 'G') && q + 9 <= end ? 9 + get32(q + 5) : 0;
 				if (!n || q + n > end) break;
+				if (*q == 'G' || *q == 'R') fwrite(q, 1, n, g_conv_file);
 				if (*q == 'M' && (get32(q + 5) || get32(q + 9))) fwrite(q, 1, n, g_conv_file);
 				q += n;
 			}
 			fflush(g_conv_file);
 		}
-		g_rp_pad_n = pads; g_rp_mouse_n = mice; g_rp_check_n = checks; g_ts_n = ticks; g_rp_seed_n = seeds;
+		g_rp_pad_n = pads; g_rp_mouse_n = mice; g_rp_check_n = checks; g_ts_n = ticks; g_rp_seed_n = seeds; g_rp_req_n = reqs;
+		if (reqs) h2n_log("replay: %u reverts or level restarts, carried out at their ticks (the replay's own left out)\n", reqs);
 		if (seeds) h2n_log("replay: %u later map starts' seeds\n", seeds);
 		if (ticks && !h2n_env_int("H2N_REPLAY_TICKS", 1)) { h2n_log("replay: its %u ticks' states not used (H2N_REPLAY_TICKS=0)\n", ticks); g_ts_n = 0; }
 		else if (ticks) h2n_log("replay: %u ticks' states (version 2): each tick's input laid over the game's, at any rate\n", ticks);
@@ -802,6 +820,13 @@ static void rec_init(void)
 		h2n_log("recording: port 1's input to %s from when %s runs%s\n", record, map ? map : "(no H2N_AUTOSTART: nothing will be recorded)",
 			fixed && atoi(fixed) ? "" : " - live (no fixed step): each tick's state recorded, which a replay lays over the game");
 	}
+	else if (film_wanted())
+	{	/* (recent films) recording, with no file until a campaign map starts (film_map_started) */
+		g_rec = 1; g_film_on = 1;
+		atexit(rec_at_exit);
+		h2n_log("film: each campaign mission is recorded to %s (the last %d kept; settings.ini recent_films=0 turns it off)\n", g_film_dir, g_film_keep);
+	}
+	if (g_rec == 1 ? g_film_on : g_rp_film) film_hook();
 }
 static void rec_check(int tick)
 {
@@ -1274,7 +1299,7 @@ static void __attribute__((fastcall)) options_apply(BYTE *options)
 			g_rp_seed_at++;
 		}
 		else h2n_log("%s: a map starts after level tick %u with seed %08x\n", g_rec == 1 ? "recording" : "replay", g_rec_last_tick, seed);
-		if ((g_rec == 1 && g_rec_file) || g_conv_file)
+		if (((g_rec == 1 && g_rec_file) || g_conv_file) && !g_film_on && !g_rp_film)
 		{
 			unsigned char b[9];
 			b[0] = 'S'; put32(b + 1, g_rec_last_tick); put32(b + 5, seed);
@@ -1298,6 +1323,260 @@ static void options_hook(void)
 	VirtualProtect(from, 0x80, was, &was);
 	FlushInstructionCache(GetCurrentProcess(), from, 0x80);
 	if (at >= from + 0x80) h2n_log("replay: WARNING: game_options_apply's call not found in game_map_begin\n");
+}
+/* ---- recent films: each campaign mission played is recorded, as Halo 3's theatre keeps them ----
+ * On by default in a normal run (no H2N_AUTOSTART, H2N_RECORD or H2N_REPLAY): settings.ini recent_films=0 turns it off,
+ * recent_films_keep=20 is how many are kept (the oldest removed), H2N_FILMS=0/1 overrides both (1 also in a test's
+ * autostarted run), H2N_FILMS_DIR the folder (recordings\recent by the program). A film is a live recording (version
+ * 2: each level tick's state, so it plays back at any rate) of one map, from its start to the level's end (the menus,
+ * or the next map: a new film), whatever the menus or the profile were.
+ * Its start is the game state as the map's start left it: main_change_map's call of campaign_on_map_started (where the
+ * campaign's Resume loads its saved game) goes through film_map_started, which then keeps the game state's memory
+ * (0x3fe000 bytes) and loads it again over itself, through the game's own load (game_state_load_from_profile's: the BSP,
+ * the modules' before and after the load, the checkpoint copy), and writes it into the film ('G' raw-length
+ * compressed-length XPRESS-Huffman bytes). A replay starts the film's map (H2N_AUTOSTART from the header) and at the
+ * same call loads the film's memory the same way - the recording and its replay both go on from the same load of the
+ * same bytes, however each got to the map: the menus, a resumed save, another level before it. The level's ticks
+ * count from 0 there (h2n_autotest_film_begin). ---- */
+extern char game_main_change_map[] __asm__("?main_change_map@@YG_NPBUs_session_options@@@Z");
+extern char game_campaign_started[] __asm__("?campaign_on_map_started@@YGXPBUs_campaign_start_options_view@@@Z");
+extern char game_before_load[] __asm__("?game_state_modules_call_before_load@@YIXK@Z");
+extern char game_after_load[] __asm__("?game_state_modules_call_after_load@@YIXK@Z");
+extern char game_structure_change[] __asm__("?structure_change@@YG_NF_N@Z");
+extern char game_write_next_copy[] __asm__("?game_state_write_next_copy@@YIXXZ");
+void __cdecl h2n_autotest_film_begin(void); int __cdecl h2n_films_setting(int *keep); extern int h2n_v15;
+#define FILM_STATE_SIZE 0x3fe000
+static unsigned char *g_film_state;                     /* (recording: the start's memory; a replay: the film's) */
+typedef ULONG (__stdcall *rtl_ws_fn)(USHORT, PULONG, PULONG);
+typedef ULONG (__stdcall *rtl_compress_fn)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, ULONG, PULONG, PVOID);
+typedef ULONG (__stdcall *rtl_decompress_fn)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG, PVOID);
+#define FILM_FORMAT 4                                   /* COMPRESSION_FORMAT_XPRESS_HUFF */
+static void *film_ntdll(const char *name) { return (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), name); }
+static void *film_workspace(void)
+{
+	static void *ws;
+	rtl_ws_fn get = (rtl_ws_fn)film_ntdll("RtlGetCompressionWorkSpaceSize");
+	ULONG a = 0, b = 0;
+	if (!ws && get && !get(FILM_FORMAT, &a, &b)) ws = malloc(a > b ? a : b);
+	return ws;
+}
+/* the game state's memory loaded from buf, as the campaign's Resume loads a saved game (game_state_load_from_profile) */
+static void film_load(const unsigned char *buf, DWORD base)
+{
+	short bsp = (short)*(const long *)(buf + 0x1248);
+	DWORD t0 = GetTickCount();
+	int ok = ((int (__attribute__((stdcall)) *)(short, int))(void *)game_structure_change)(bsp, 1) & 0xff;
+	((void (__attribute__((fastcall)) *)(DWORD))(void *)game_before_load)(0xc);
+	memcpy((void *)(ULONG_PTR)base, buf, FILM_STATE_SIZE);
+	((void (__attribute__((fastcall)) *)(DWORD))(void *)game_after_load)(0xc);
+	((void (__attribute__((fastcall)) *)(void))(void *)game_write_next_copy)();
+	h2n_log("film: the game state loaded at the map's start (BSP %d%s), %lu ms\n", bsp, ok ? "" : " - WARNING: its BSP change failed", (unsigned long)(GetTickCount() - t0));
+}
+/* (the game's own Xbox layer has functions of these names: the system's, from kernel32) */
+static FARPROC film_k32(const char *name) { return GetProcAddress(GetModuleHandleA("kernel32.dll"), name); }
+#define FILM_CALL(type, name) ((type)(void *)film_k32(name))
+typedef BOOL (WINAPI *k_mkdir_fn)(LPCSTR, LPSECURITY_ATTRIBUTES); typedef BOOL (WINAPI *k_del_fn)(LPCSTR);
+typedef HANDLE (WINAPI *k_ff_fn)(LPCSTR, LPWIN32_FIND_DATAA); typedef BOOL (WINAPI *k_fn_fn)(HANDLE, LPWIN32_FIND_DATAA); typedef BOOL (WINAPI *k_fc_fn)(HANDLE);
+static int film_name_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
+/* the oldest films removed, so that with the new one there are g_film_keep */
+static void film_prune(void)
+{
+	static char names[512][MAX_PATH];
+	char pattern[MAX_PATH], path[MAX_PATH];
+	WIN32_FIND_DATAA fd;
+	HANDLE h;
+	int n = 0, k;
+	snprintf(pattern, sizeof(pattern), "%s\\*.rec", g_film_dir);
+	if ((h = FILM_CALL(k_ff_fn, "FindFirstFileA")(pattern, &fd)) == INVALID_HANDLE_VALUE) return;
+	do { if (n < 512 && !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) snprintf(names[n++], MAX_PATH, "%s", fd.cFileName); } while (FILM_CALL(k_fn_fn, "FindNextFileA")(h, &fd));
+	FILM_CALL(k_fc_fn, "FindClose")(h);
+	qsort(names, (size_t)n, MAX_PATH, film_name_cmp);        /* (named by the time they began: the oldest first) */
+	for (k = 0; k < n - (g_film_keep - 1); k++)
+	{
+		snprintf(path, sizeof(path), "%s\\%s", g_film_dir, names[k]);
+		if (FILM_CALL(k_del_fn, "DeleteFileA")(path)) h2n_log("film: %s removed (recent_films_keep=%d)\n", names[k], g_film_keep);
+	}
+}
+/* a new film: its file, header and start's game state; the recorder's place put back to a file's start */
+static void film_open(const BYTE *options, const unsigned char *state)
+{
+	static const char *const diffs[4] = { "easy", "normal", "heroic", "legendary" };
+	const char *path = (const char *)options + 0x1c, *map = strrchr(path, '\\');
+	int diff = *(const short *)(options + 0x12a);
+	char name[MAX_PATH], file[MAX_PATH];
+	SYSTEMTIME now;
+	map = map ? map + 1 : path;
+	GetLocalTime(&now);
+	snprintf(name, sizeof(name), "%04d-%02d-%02d_%02d-%02d-%02d_%s_%s.rec", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, map, diff >= 0 && diff < 4 ? diffs[diff] : "easy");
+	FILM_CALL(k_mkdir_fn, "CreateDirectoryA")(g_film_dir, NULL);
+	film_prune();
+	snprintf(file, sizeof(file), "%s\\%s", g_film_dir, name);
+	g_rec_file = h2n_real_fopen(file, "wb");
+	if (!g_rec_file) { h2n_log("film: %s cannot be written\n", file); return; }
+	fprintf(g_rec_file, "H2REC 2 map=%s diff=%d seed=%u sens=%g zoom=%g invert=%d hz=- fixedstep=0 interp=%d ticks=1 fxseed=1 cam=0 film=1\n", map, diff, *(const unsigned *)(options + 0x10),
+		h2n_mouse_sensitivity(), h2n_mouse_zoom(), h2n_mouse_invert(), getenv("H2N_INTERP") ? atoi(getenv("H2N_INTERP")) : 1);
+	g_rec_entries = 0; g_rec_seen = 0; g_rec_idle_from = 0; g_rec_last_check = ~0u; g_rec_last_tick = 0;
+	memset(g_q_prev, 0, sizeof(g_q_prev)); g_q_tick = 0;
+	memset(g_ts_prev, 0, sizeof(g_ts_prev)); g_ts_last_key = -TS_KEY_EVERY; g_ts_written = g_ts_bytes = 0;
+	{	/* the start's game state, compressed */
+		rtl_compress_fn compress = (rtl_compress_fn)film_ntdll("RtlCompressBuffer");
+		ULONG cap = FILM_STATE_SIZE + FILM_STATE_SIZE / 8 + 4096, got = 0;
+		unsigned char *out = (unsigned char *)malloc(cap), head[9];
+		void *ws = film_workspace();
+		DWORD t0 = GetTickCount();
+		if (!compress || !out || !ws || compress(FILM_FORMAT, (PUCHAR)state, FILM_STATE_SIZE, out, cap, 4096, &got, ws) || !got)
+		{
+			h2n_log("film: WARNING: its start's game state cannot be compressed: the film is not kept\n");
+			fclose(g_rec_file); g_rec_file = NULL; FILM_CALL(k_del_fn, "DeleteFileA")(file); free(out); return;
+		}
+		head[0] = 'G'; put32(head + 1, FILM_STATE_SIZE); put32(head + 5, got);
+		rec_write(head, 9); rec_write(out, got);
+		fflush(g_rec_file);
+		h2n_log("film: recording %s (%s, difficulty %d): its start's game state %lu KB (compressed in %lu ms)\n", file, map, diff, (unsigned long)(got / 1024), (unsigned long)(GetTickCount() - t0));
+		free(out);
+	}
+}
+static void __attribute__((stdcall)) film_map_started(const BYTE *options)
+{
+	DWORD base = *(volatile DWORD *)(0x4e3b60u + 0x2520);
+	((void (__attribute__((stdcall)) *)(const BYTE *))(void *)game_campaign_started)(options);
+	if (base < 0x10000u) return;
+	if (g_rec == 1 && g_film_on)
+	{
+		if (g_rec_file) rec_end((int)g_rec_last_tick, "a new map started");
+		if (!g_film_state) g_film_state = (unsigned char *)malloc(FILM_STATE_SIZE);
+		if (!g_film_state) return;
+		memcpy(g_film_state, (void *)(ULONG_PTR)base, FILM_STATE_SIZE);
+		film_load(g_film_state, base);                      /* (over itself: the replay loads the same bytes the same way) */
+		film_open(options, g_film_state);
+		h2n_autotest_film_begin();
+	}
+	else if (g_rec == 2 && g_rp_film && g_film_state)
+	{	/* (the film's map only - its start, or a seek back's: the game goes on to the next level once a film is over, and
+		   the film's state loaded over that level's would be another map's memory) */
+		const char *path = (const char *)options + 0x1c, *map = strrchr(path, '\\');
+		map = map ? map + 1 : path;
+		if (_stricmp(map, g_rp_film_map)) { h2n_log("film: %s started, not the film's map (%s): its game state not loaded\n", map, g_rp_film_map); return; }
+		film_load(g_film_state, base);
+		h2n_autotest_film_begin();
+	}
+}
+/* (a film) the main loop's reverts and level restarts: what the pause menu (or a death, a script) asked for, carried
+ * out between frames (main_loop_run_frame: main_perform_revert, main_perform_level_restart). Recorded as they happen
+ * ('R' tick kind flags: 1 a revert with main_perform_revert's flags 74/75, 2 a restart); a replay carries out the
+ * recorded ones after the same level tick and leaves its own out - the pause menu's choices are not replayed through
+ * its presses (a replay reads them a frame apart, faster than they were pressed, and the menu missed them). */
+extern char game_main_loop_frame[] __asm__("?main_loop_run_frame@@YIXXZ");
+extern char game_pending_map_change[] __asm__("?main_perform_pending_map_change@@YIXXZ");
+extern char game_perform_revert[] __asm__("?main_perform_revert@@YIXXZ");
+extern char game_level_restart[] __asm__("?main_perform_level_restart@@YIXXZ");
+extern unsigned char g_main_globals[] __asm__("?main_globals@@3Us_main_globals@@A");
+#define MG_RESET_MAP 0x46
+#define MG_REVERT 0x47
+#define MG_REVERT_74 0x4c
+#define MG_REVERT_75 0x4d
+static int g_film_allow;                                /* (a replay) the recorded request being carried out: 1 revert, 2 restart */
+static void film_req_write(int kind, int flags)
+{
+	unsigned char b[7];
+	int tick = h2n_autotest_tick();
+	if (!g_rec_file || tick < 0) return;
+	b[0] = 'R'; put32(b + 1, (unsigned)tick); b[5] = (unsigned char)kind; b[6] = (unsigned char)flags;
+	rec_write(b, 7);
+	h2n_log("film: %s after level tick %d\n", kind == 1 ? "a revert to the last checkpoint" : "the level restarted", tick);
+}
+static void __attribute__((fastcall)) film_requests(void)
+{
+	int tick;
+	((void (__attribute__((fastcall)) *)(void))(void *)game_pending_map_change)();
+	if (g_rec != 2 || !g_rp_film || g_rp_req_at >= g_rp_req_n || g_film_allow || (tick = h2n_autotest_tick()) < 0) return;
+	if (g_rp_reqs[g_rp_req_at].tick > tick) return;
+	{
+		const rec_req_entry *r = &g_rp_reqs[g_rp_req_at++];
+		g_film_allow = r->kind;
+		if (r->kind == 1) { g_main_globals[MG_REVERT] = 1; g_main_globals[MG_REVERT_74] = r->flags & 1; g_main_globals[MG_REVERT_75] = (r->flags >> 1) & 1; }
+		else g_main_globals[MG_RESET_MAP] = 1;
+		h2n_log("replay: %s after level tick %d, as recorded (at %d)\n", r->kind == 1 ? "a revert to the last checkpoint" : "the level restarted", tick, r->tick);
+	}
+}
+static void __attribute__((fastcall)) film_revert(void)
+{
+	if (g_rec == 2 && g_rp_film && g_film_allow != 1)
+	{	/* (the replay's own: left out) */
+		static unsigned said;
+		if (said++ < 20) h2n_log("replay: a revert of its own left out at level tick %d (the film's are carried out at their ticks)\n", h2n_autotest_tick());
+		g_main_globals[MG_REVERT] = g_main_globals[MG_REVERT_74] = g_main_globals[MG_REVERT_75] = 0;
+		return;
+	}
+	if (g_rec == 1 && g_film_on) film_req_write(1, (g_main_globals[MG_REVERT_74] ? 1 : 0) | (g_main_globals[MG_REVERT_75] ? 2 : 0));
+	((void (__attribute__((fastcall)) *)(void))(void *)game_perform_revert)();
+	if (g_film_allow == 1) g_film_allow = 0;
+}
+static void __attribute__((fastcall)) film_level_restart(void)
+{
+	if (g_rec == 2 && g_rp_film && g_film_allow != 2)
+	{
+		static unsigned said;
+		if (said++ < 20) h2n_log("replay: a level restart of its own left out at level tick %d\n", h2n_autotest_tick());
+		g_main_globals[MG_RESET_MAP] = 0;
+		return;
+	}
+	{
+		int tick = h2n_autotest_tick();
+		((void (__attribute__((fastcall)) *)(void))(void *)game_level_restart)();
+		if (!g_main_globals[MG_RESET_MAP])
+		{	/* (done: it waits while the game is paused) */
+			if (g_rec == 1 && g_film_on && g_rec_file)
+			{
+				unsigned char b[7];
+				b[0] = 'R'; put32(b + 1, (unsigned)tick); b[5] = 2; b[6] = 0; rec_write(b, 7);
+				h2n_log("film: the level restarted after level tick %d\n", tick);
+			}
+			if (g_film_allow == 2) g_film_allow = 0;
+		}
+	}
+}
+static void film_hook(void)
+{
+	static int done;
+	if (done) return;
+	done = 1;
+	if (!call_redirect((BYTE *)game_main_change_map, 0x200, game_campaign_started, (void *)film_map_started))
+		h2n_log("film: WARNING: campaign_on_map_started's call not found in main_change_map: no films\n");
+	if (!call_redirect((BYTE *)game_main_loop_frame, 0x100, game_pending_map_change, (void *)film_requests)
+		|| !call_redirect((BYTE *)game_main_loop_frame, 0x100, game_perform_revert, (void *)film_revert)
+		|| !call_redirect((BYTE *)game_main_loop_frame, 0x100, game_level_restart, (void *)film_level_restart))
+		h2n_log("film: WARNING: the main loop's revert and restart calls not all found: a film's reverts may not replay\n");
+}
+/* (rec_init) films recorded in this run? */
+static int film_wanted(void)
+{
+	const char *force = getenv("H2N_FILMS"), *dir = getenv("H2N_FILMS_DIR");
+	int on = h2n_films_setting(&g_film_keep);
+	if (h2n_v15) return 0;
+	if (force && *force) on = atoi(force) != 0;
+	else if ((getenv("H2N_AUTOSTART") && *getenv("H2N_AUTOSTART"))) on = 0;
+	if (!on) return 0;
+	if (dir && *dir) snprintf(g_film_dir, sizeof(g_film_dir), "%s", dir);
+	else
+	{
+		char exe[MAX_PATH], *slash;
+		GetModuleFileNameA(NULL, exe, sizeof(exe));
+		if ((slash = strrchr(exe, '\\'))) *slash = 0;
+		snprintf(g_film_dir, sizeof(g_film_dir), "%s\\recordings\\recent", exe);
+	}
+	return 1;
+}
+/* (replay_load) a film's start: its game state */
+static int film_unpack(const unsigned char *z, unsigned zlen, unsigned raw)
+{
+	rtl_decompress_fn dec = (rtl_decompress_fn)film_ntdll("RtlDecompressBufferEx");
+	ULONG got = 0;
+	void *ws = film_workspace();
+	if (raw != FILM_STATE_SIZE || !dec || !ws) return 0;
+	if (!g_film_state) g_film_state = (unsigned char *)malloc(FILM_STATE_SIZE);
+	if (!g_film_state || dec(FILM_FORMAT, g_film_state, FILM_STATE_SIZE, (PUCHAR)z, zlen, &got, ws) || got != FILM_STATE_SIZE) return 0;
+	return 1;
 }
 /* ---- (replay, version 2) seeking: another point of the replay ----
  * Forward: the ticks run as the replay runs them, one a frame, with the draw of the game's views left out (but one frame
@@ -1419,7 +1698,7 @@ static void seek_back(int tick, int to)
 	/* the replay from its start */
 	g_ts_at = 0; g_ts_cur_tick = -1;
 	if (g_ts_n && g_ts[0].len && !(g_ts[0].payload[0] & 1)) h2n_log("replay: seek: WARNING: the first tick's state is not a key tick\n");
-	g_rp_pad_at = g_rp_mouse_at = g_rp_check_at = g_rp_seed_at = 0;
+	g_rp_pad_at = g_rp_mouse_at = g_rp_check_at = g_rp_seed_at = g_rp_req_at = 0; g_film_allow = 0;
 	memset(&g_rp_cur, 0, sizeof(g_rp_cur));
 	g_rec_last_check = ~0u;
 	g_seek_restart = 1; g_seek_back = 1; g_seek_from = tick; g_seek_target = to; g_seek_n++;
@@ -1581,7 +1860,7 @@ static void rec_pad(h2n_pad *pad)
 	{	/* (per-tick test) H2N_REPLAY_INPUT=0: an idle controller - only the per-tick file (H2N_BLOCKPLAY) drives the game,
 		   while the recording's position checks still say whether it stays in step */
 		static int input_on = -1;
-		if (input_on < 0) { input_on = h2n_env_int("H2N_REPLAY_INPUT", 1) ? 1 : 0; if (!input_on) h2n_log("replay: the recording's controller readings not used (H2N_REPLAY_INPUT=0)\n"); }
+		if (input_on < 0) { input_on = h2n_env_int("H2N_REPLAY_INPUT", g_rp_film ? 0 : 1) ? 1 : 0; if (!input_on) h2n_log("replay: the recording's controller readings not given to the game (H2N_REPLAY_INPUT=0%s): its ticks' states play it; no menu is opened\n", g_rp_film && !getenv("H2N_REPLAY_INPUT") ? ", a film's default" : ""); }
 		if (!input_on) memset(pad, 0, sizeof(*pad));
 	}
 	rec_check(tick);
@@ -1601,7 +1880,7 @@ static void rec_mouse(long *dx, long *dy)
 		return;
 	}
 	*dx = *dy = 0;
-	if (!h2n_env_int("H2N_REPLAY_INPUT", 1)) return;
+	if (!h2n_env_int("H2N_REPLAY_INPUT", g_rp_film ? 0 : 1)) return;
 	while (g_rp_mouse_at < g_rp_mouse_n && g_rp_mice[g_rp_mouse_at].tick < tick) g_rp_mouse_at++;
 	if (g_rp_mouse_at < g_rp_mouse_n && g_rp_mice[g_rp_mouse_at].tick == tick) { *dx = g_rp_mice[g_rp_mouse_at].dx; *dy = g_rp_mice[g_rp_mouse_at].dy; g_rp_mouse_at++; }
 }
@@ -1612,6 +1891,11 @@ int __cdecl h2n_record_frame(void)
 {
 	int tick;
 	if (g_rec <= 0 || g_rp_over) return g_rp_over;
+	if (g_rec == 1 && g_film_on && g_rec_file)
+	{	/* (a film) its campaign map gone - the menus, or a map of another kind: over, and no level ticks until the next */
+		const unsigned char *view = *(unsigned char *const *)0x4e6948u;
+		if (!view || *(const long *)(view + 8) != 1) { void __cdecl h2n_autotest_film_end(void); rec_end((int)g_rec_last_tick, "its campaign map is over"); g_rec_seen = 0; h2n_autotest_film_end(); return 0; }
+	}
 	tick = h2n_autotest_tick();
 	if (g_rec == 2 && g_ts_n) seek_poll(tick);
 	if (g_seek_restart) { g_rec_idle_from = 0; return 0; }   /* (a seek back: the level starting again) */
@@ -1623,7 +1907,7 @@ int __cdecl h2n_record_frame(void)
 		if (g_rec_idle_from == h2n_frames() || !idle_ms) idle_ms = GetTickCount();
 		if (h2n_frames() - g_rec_idle_from < 300 || (g_rec == 1 && GetTickCount() - idle_ms < 5000)) return 0;
 	}
-	if (g_rec == 1) { rec_end((int)g_rec_last_tick, "no level tick for 5 seconds: the level is over"); g_rec = 0; return 0; }
+	if (g_rec == 1) { rec_end((int)g_rec_last_tick, "no level tick for 5 seconds: the level is over"); if (!g_film_on) g_rec = 0; g_rec_seen = 0; return 0; }
 over:
 	g_rp_over = 1;
 	h2n_log("replay: over at level tick %u of %u: %u position checks, %s (largest difference %.4f%s); readings: %u passed over, %u held over\n",

@@ -728,6 +728,10 @@ static int async_step(void)
 	return g_async_step;
 }
 int h2n_async_step(void) { return async_step(); }
+/* (input.c, interp.c) the fixes that keep the frame rate and the smoothing out of the game's ticks - the view shake's own
+ * seed, the stack cleared before each tick, every object's render-only parts: on in a replay (the fixed step) and in any
+ * recording, a film made in normal play too - a recording made without them is not what its replay does */
+int h2n_rec_leakfix(void) { int __cdecl h2n_rec_live(void); return async_step() || h2n_rec_live(); }
 static void async_flush(void)
 {
 	LONG n = InterlockedExchange(&g_async_pending, 0);

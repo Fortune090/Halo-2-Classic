@@ -3,6 +3,8 @@
     python scripts/theatre.py 03a_o5                      (60 frames a second, as recorded)
     python scripts/theatre.py 03a_o5 --hz 120 --smooth    (120 frames a second, motion smoothing on)
     python scripts/theatre.py 03a_live8 --exe H2C_theatre01_test.exe --window
+    python scripts/theatre.py recent                      (the newest recent film; recent 2 the one before, ...)
+    python scripts/theatre.py --list                      (the recent films, newest first)
 
 The replay runs under the fixed step at real speed (the Frame Limit is the rate). The game signs in by itself
 (Start, A, A) - leave the controller alone; the mission starts about 30 seconds in. Keys, with the game window in front:
@@ -25,13 +27,26 @@ import recenv  # noqa: E402
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("recording", help="a name in launcher/recordings (03a_o5) or a path")
-    ap.add_argument("--exe", default="H2C_theatre01_test.exe")
+    ap.add_argument("recording", nargs="?", help="a name in launcher/recordings (03a_o5), a path, or recent [N]")
+    ap.add_argument("which", nargs="?", type=int, default=1, help="(with recent) 1 the newest, 2 the one before ...")
+    ap.add_argument("--list", action="store_true", help="list the recent films")
+    ap.add_argument("--exe", default="H2C_films03_test.exe")
     ap.add_argument("--hz", type=int, default=60, help="frames a second (60 default; 120, 144 ...)")
     ap.add_argument("--smooth", action="store_true", help="motion smoothing on (the camera smoothed too)")
     ap.add_argument("--window", action="store_true", help="a 1280x720 window instead of the game's display setting")
     ap.add_argument("--set", action="append", default=[], metavar="K=V", help="another setting, e.g. H2N_SEEK_START=4000")
     args = ap.parse_args()
+    recent = os.path.join(autotest.LAUNCHER, "recordings", "recent")
+    films = sorted(glob.glob(os.path.join(recent, "*.rec")), reverse=True)     # (named by when they began)
+    if args.list or not args.recording:
+        print("recent films in %s:" % recent if films else "no recent films yet in %s" % recent)
+        for k, f in enumerate(films):
+            print("  %2d  %s  (%.1f MB)" % (k + 1, os.path.basename(f), os.path.getsize(f) / 1e6))
+        return
+    if args.recording == "recent":
+        if not 1 <= args.which <= len(films):
+            sys.exit("no recent film %d (there are %d: theatre.py --list)" % (args.which, len(films)))
+        args.recording = films[args.which - 1]
 
     running = autotest.game_running()
     if running:
