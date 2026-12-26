@@ -811,6 +811,12 @@ static void fc_script_read(void)
 }
 static int fc_enabled(void)
 {
+	{	/* (theatre in the menu) a film started or left in this session: looked at again; the view given back on leaving */
+		static int last = -2;
+		int now = h2n_replaying();
+		if (now != last && last != -2 && g_fc.enabled >= 0) { if (g_fc.enabled > 0 && !now) g_fc.on = 0; g_fc.enabled = -1; }
+		last = now;
+	}
 	if (g_fc.enabled < 0)
 	{
 		const char *v;

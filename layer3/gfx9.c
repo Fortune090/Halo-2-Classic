@@ -5971,13 +5971,15 @@ static int g_limit = -1;
 static LONGLONG g_limit_due, g_limit_freq;
 static HANDLE g_limit_timer;
 void __cdecl gx_fpslimit_live(void) { g_limit = -1; }
+static int g_limit_forced;                     /* (theatre in the menu, timing.c) a film's frames held to the display's rate */
+void __cdecl gx_fpslimit_force(int fps) { g_limit_forced = fps; g_limit = -1; }
 static void frame_limit_wait(void)
 {
 	LARGE_INTEGER now;
 	LONGLONG period;
 	if (g_limit < 0)
 	{
-		g_limit = h2n_env_int("H2N_FPSLIMIT", 0);
+		g_limit = g_limit_forced > 0 ? g_limit_forced : h2n_env_int("H2N_FPSLIMIT", 0);
 		if (g_limit < 0 || (g_limit > 0 && g_limit < 10) || g_limit > 1000) g_limit = 0;
 		g_limit_due = 0;
 		if (!g_limit_freq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_limit_freq = f.QuadPart; }

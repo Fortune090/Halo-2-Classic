@@ -14,6 +14,7 @@
  * The texts are the game's: 16-bit characters (word), at most 0x100 with the terminating zero. ---- */
 #include "h2n.h"
 #include <math.h>
+#include <ctype.h>
 
 typedef unsigned short wchar16;
 
@@ -439,6 +440,7 @@ static void h2n_pc_choose(int option, int value)
 #define AT(p, offset, type) (*(type *)((char *)(p) + (offset)))
 
 #define PC_CATEGORY 0x50434f50                  /* c_list_45d078::value688 of the PC Options screen: no category has it */
+#define TH_CATEGORY 0x54484541                  /* the Theatre screen's (recent films) */
 #define PC_SETTING 0x50430000                   /* c_variant_parameter_setting_list::setting_index: this plus the option */
 #define IS_PC_SETTING(index) ((unsigned long)((index) - PC_SETTING) < 0x100u)
 
@@ -781,25 +783,108 @@ static void PC_THISCALL pc_pause_v20(void *list, void *item, long index)
 	}
 }
 
-/* ---- the category screen: one row per option ---- */
+/* ---- the category screen: one row per option (the first Theatre: the recent films, on a category screen of its own) ---- */
+#define TH_ROW 0xff                              /* (the Theatre row's "option") */
+static void open_category_screen(void **controller, long id)
+{	/* as the Settings list opens PC Options */
+	unsigned char parameters[PARAMETERS_SIZE];
+	void *screen;
+	memset(parameters, 0, sizeof(parameters));
+	g_screen_request(parameters, 0, NULL, (short)(1 << AT(*controller, 4, long)), 5, 4, (long)(ULONG_PTR)g_load_category_screen);
+	screen = AT(parameters, PARAMETERS_LOAD, screen_load)(parameters);
+	if (screen) AT(screen, CATEGORY_SCREEN_ID, long) = id;
+}
 static void PC_THISCALL pc_category_handle_item(void *list, void **controller, long *item)
 {
 	void *record = g_pool_lookup(AT(list, LIST_POOL, void *), *item);
-	(void)controller;
+	if (record && AT(record, 4, long) == TH_ROW + 1) { open_category_screen(controller, TH_CATEGORY); return; }
 	if (record && AT(record, 4, long) > 0)
 		g_open_parameter_screen(PC_SETTING + AT(record, 4, long) - 1, 3, 4, AT(list, LIST_USER_FLAGS, unsigned short), 0);
 }
+/* ---- Theatre: the recent films (input.c), the newest first; one chosen is played in this session ---- */
+int __cdecl h2n_theatre_films(void);
+const char *__cdecl h2n_theatre_film_name(int i);
+void __cdecl h2n_theatre_request(int i);
+static int g_th_rows, g_th_films_shown;
+static void PC_THISCALL th_category_handle_item(void *list, void **controller, long *item)
+{
+	void *record = g_pool_lookup(AT(list, LIST_POOL, void *), *item);
+	(void)controller;
+	if (record && AT(record, 4, long) > 0 && AT(record, 4, long) <= g_th_rows) h2n_theatre_request(AT(record, 4, long) - 1);
+}
+static const char *const k_missions[][2] = {
+	{ "00a_introduction", "The Heretic" }, { "01a_tutorial", "The Armory" }, { "01b_spacestation", "Cairo Station" },
+	{ "03a_oldmombasa", "Outskirts" }, { "03b_newmombasa", "Metropolis" }, { "04a_gasgiant", "The Arbiter" },
+	{ "04b_floodlab", "The Oracle" }, { "05a_deltaapproach", "Delta Halo" }, { "05b_deltatowers", "Regret" },
+	{ "06a_sentinelwalls", "Sacred Icon" }, { "06b_floodzone", "Quarantine Zone" }, { "07a_highcharity", "Gravemind" },
+	{ "07b_forerunnership", "High Charity" }, { "08a_deltacliffs", "Uprising" }, { "08b_deltacontrol", "The Great Journey" },
+};
+/* a film's row from its file name (yyyy-mm-dd_hh-mm-ss_map_difficulty.rec): the mission; its difficulty and when */
+static void th_film_texts(int i, wchar16 *name, wchar16 *value)
+{
+	const char *file = h2n_theatre_film_name(i), *map, *diff;
+	char buf[MAX_PATH], left[96], right[96];
+	static const char *const months[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+	int y = 0, mo = 0, d = 0, h = 0, mi = 0;
+	name[0] = value[0] = 0;
+	if (!file) return;
+	snprintf(buf, sizeof(buf), "%s", file);
+	if (strlen(buf) > 4 && !_stricmp(buf + strlen(buf) - 4, ".rec")) buf[strlen(buf) - 4] = 0;
+	sscanf(buf, "%d-%d-%d_%d-%d", &y, &mo, &d, &h, &mi);
+	map = strlen(buf) > 20 ? buf + 20 : buf;                  /* (after "yyyy-mm-dd_hh-mm-ss_") */
+	diff = strrchr(map, '_');
+	if (diff && diff > map) { *(char *)diff = 0; diff++; } else diff = "";
+	snprintf(left, sizeof(left), "%s", map);
+	for (unsigned k = 0; k < sizeof(k_missions) / sizeof(k_missions[0]); k++)
+		if (!_stricmp(map, k_missions[k][0])) { snprintf(left, sizeof(left), "%s", k_missions[k][1]); break; }
+	if (mo >= 1 && mo <= 12)
+		snprintf(right, sizeof(right), "%c%s %s %d %02d:%02d", diff[0] ? toupper((unsigned char)diff[0]) : ' ', diff[0] ? diff + 1 : "", months[mo - 1], d, h, mi);
+	else snprintf(right, sizeof(right), "%s", diff);
+	to_wide(left, name); to_wide(right, value);
+}
 static void PC_THISCALL pc_category_v17(void *list)
 {
+	if (AT(list, CATEGORY_ID, long) == TH_CATEGORY)
+	{
+		g_th_rows = h2n_theatre_films();
+		build_records(list, "theatre films list", g_th_rows, CATEGORY_HANDLER, (void *)th_category_handle_item);
+		return;
+	}
 	if (AT(list, CATEGORY_ID, long) != PC_CATEGORY) { g_old_category_v17(list); return; }
-	{ int n = h2n_pc_count(); g_record_map = g_rows; build_records(list, "pc options list", n, CATEGORY_HANDLER, (void *)pc_category_handle_item); g_record_map = NULL; }
+	{
+		static int rows[OPT_COUNT + 1];
+		int n = h2n_pc_count();
+		g_th_films_shown = h2n_theatre_films();          /* (the Theatre row's count, as the list is built) */
+		rows[0] = TH_ROW; memcpy(rows + 1, g_rows, (size_t)n * sizeof(int));
+		g_record_map = rows; build_records(list, "pc options list", n + 1, CATEGORY_HANDLER, (void *)pc_category_handle_item); g_record_map = NULL;
+	}
 }
 static void PC_THISCALL pc_category_v20(void *list, void *item, long index)
 {
 	wchar16 text[0x100];
 	long option;
+	if (AT(list, CATEGORY_ID, long) == TH_CATEGORY)
+	{
+		wchar16 value[0x100];
+		long film = item_value(list, item) - 1;
+		if (film < 0) return;
+		if (film >= g_th_rows) { static const char none[] = "No films yet"; to_wide(none, text); value[0] = 0; }
+		else th_film_texts((int)film, text, value);
+		set_widget_text(g_find_child(item, 6, 0, 0), text);
+		set_widget_text(g_find_child(item, 6, 1, 0), value);
+		return;
+	}
 	if (AT(list, CATEGORY_ID, long) != PC_CATEGORY) { g_old_category_v20(list, item, index); return; }
 	if ((option = item_value(list, item) - 1) < 0) return;
+	if (option == TH_ROW)
+	{
+		char films[32];
+		int n = g_th_films_shown;
+		snprintf(films, sizeof(films), n == 1 ? "1 film" : "%d films", n);
+		to_wide("Theatre", text); set_widget_text(g_find_child(item, 6, 0, 0), text);
+		to_wide(films, text); set_widget_text(g_find_child(item, 6, 1, 0), text);
+		return;
+	}
 	text[0] = 0; h2n_pc_name(option, text); set_widget_text(g_find_child(item, 6, 0, 0), text);
 	text[0] = 0; h2n_pc_value_name(option, -1, text); set_widget_text(g_find_child(item, 6, 1, 0), text);
 }
@@ -1244,7 +1329,7 @@ void h2n_pc_install(void)
 		return;
 	}
 	if (!VirtualProtect(at, 1, PAGE_EXECUTE_READWRITE, &was)) { h2n_log("PC Options: not added - the constructor cannot be written\n"); return; }
-	*at = 3;                                /* the settings list's record pool: three records, the third PC Options */
+	*at = 3;                                /* the settings list's record pool: three records, the third PC Options (its items[3] holds no more) */
 	VirtualProtect(at, 1, was, &was);
 	FlushInstructionCache(GetCurrentProcess(), at, 1);
 	swap(&g_vt_settings[19], g_settings_count, (void *)pc_settings_count, &unused);
@@ -1380,6 +1465,39 @@ int __cdecl h2n_films_setting(int *keep)
 }
 static const char *g_at_path; static unsigned char *g_at_options;
 static int autostart_options(unsigned char *options, const char *path, unsigned *waited_p);
+static int g_at_film_seed_set, g_at_film_diff; static unsigned g_at_film_seed;   /* (theatre in the menu: the film's, not H2N_AUTOSEED / H2N_AUTODIFF) */
+/* (theatre in the menu, input.c) a film's level started from the main menu with its options - as H2N_AUTOSTART starts one,
+   so its ticks count from 0 and a seek back can start it again (h2n_autostart_again); 0 if no player is signed in */
+int __cdecl h2n_theatre_start_level(const char *map, int diff, unsigned seed)
+{
+	static char path[0x104];
+	static unsigned char options[0x1118 + 16];
+	unsigned waited = 1;
+	unsigned char *view = *(unsigned char **)H2N_VA(0x4e6948u, 0u);
+	if (h2n_v15 || !view || *(long *)(view + 8) != 3) return 0;
+	snprintf(path, sizeof(path), "scenarios\\solo\\%s\\%s", map, map);
+	g_at_film_seed_set = 1; g_at_film_seed = seed; g_at_film_diff = diff;
+	if (!autostart_options(options, path, &waited)) { g_at_film_seed_set = 0; return 0; }
+	g_at_last_tick = *(DWORD *)0x510C54u ? *(DWORD *)(*(DWORD *)0x510C54u + 8) : 0;
+	g_at_saw_inactive = 0;
+	g_at_phase = 1;
+	g_game_change(options);
+	g_at_path = path; g_at_options = options;
+	return 1;
+}
+/* (theatre in the menu, input.c) the main menu up with a player signed in: a film's level can be started */
+int __cdecl h2n_theatre_ready(void)
+{
+	long count = 0;
+	static unsigned char players[0x1000];                  /* (16 entries of 0xe4: player_slots_list_local_players clears them all) */
+	unsigned char address[8];
+	unsigned char *view = *(unsigned char **)H2N_VA(0x4e6948u, 0u);
+	if (h2n_v15 || !view || *(long *)(view + 8) != 3) return 0;
+	g_local_players(players, address, &count);
+	return count > 0;
+}
+/* (theatre in the menu) the film over and the main menu back: no level ticks counted until the next */
+void __cdecl h2n_theatre_level_over(void) { g_at_phase = 0; g_at_path = NULL; g_at_options = NULL; g_at_film_seed_set = 0; }
 void __cdecl h2n_autostart_poll(void)
 {
 	static int state = -1;            /* -1 not looked, 0 off/done, 1 waiting */
@@ -1435,9 +1553,9 @@ static int autostart_options(unsigned char *options, const char *path, unsigned 
 	}
 	g_options_new(options);
 	options[0] = 1; options[1] = options[2] = options[3] = 0;              /* the state: campaign */
-	*(unsigned *)(options + 0x10) = (unsigned)h2n_env_int("H2N_AUTOSEED", 1); /* the random seed (the menu's: rand ^ ticks ^ time) */
+	*(unsigned *)(options + 0x10) = g_at_film_seed_set ? g_at_film_seed : (unsigned)h2n_env_int("H2N_AUTOSEED", 1); /* the random seed (the menu's: rand ^ ticks ^ time) */
 	strncpy((char *)options + 0x1c, path, 0x103);
-	*(short *)(options + 0x12a) = (short)h2n_env_int("H2N_AUTODIFF", 0);
+	*(short *)(options + 0x12a) = (short)(g_at_film_seed_set ? g_at_film_diff : h2n_env_int("H2N_AUTODIFF", 0));
 	entry = (long *)g_level_find(path);
 	*(long *)(options + 0x14) = entry ? entry[0] : 1;
 	*(long *)(options + 0x18) = entry ? entry[1] : -1;

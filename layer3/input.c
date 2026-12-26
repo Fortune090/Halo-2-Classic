@@ -665,7 +665,7 @@ static void conv_end(void)
 }
 static void __cdecl rec_at_exit(void) { if (g_rec == 1) rec_end((int)g_rec_last_tick, "the program closed"); conv_end(); }
 static void film_hook(void); static int film_wanted(void); static int film_unpack(const unsigned char *z, unsigned zlen, unsigned raw);
-static int g_rp_film; static int film_on_now(void); static char g_rp_film_map[64]; static int call_redirect(BYTE *from, unsigned span, void *callee, void *to);
+static int g_rp_film; static int film_on_now(void); static int g_th_session; static void theatre_end(const char *why); static void theatre_pad(const h2n_pad *real); static char g_rp_film_map[64]; static int call_redirect(BYTE *from, unsigned span, void *callee, void *to);
 static int g_film_keep = 20; static char g_film_dir[MAX_PATH];                                      /* (recent films) */
 typedef struct { int tick; unsigned char kind, flags; } rec_req_entry;   /* ('R') a revert (1) or a level restart (2), the main loop's */
 static rec_req_entry *g_rp_reqs; static unsigned g_rp_req_n, g_rp_req_at;
@@ -1240,7 +1240,7 @@ int h2n_rec_leakfix(void);
 static void effects_tick(void)
 {
 	DWORD at = *(volatile DWORD *)0x4E7408u, keep = 0;
-	if (!h2n_rec_leakfix()) { ((void (*)(void))(void *)game_effects_advance_tick)(); return; }   /* (recent films off now: the game's own) */
+	if (!h2n_rec_leakfix() || (g_rec == 2 && !g_rp_fxseed)) { ((void (*)(void))(void *)game_effects_advance_tick)(); return; }   /* (recent films off now, or a replay made without it: the game's own) */
 	if (at >= 0x10000u) keep = *(volatile DWORD *)(at + 4);
 	((void (*)(void))(void *)game_effects_advance_tick)();
 	if (at >= 0x10000u && at == *(volatile DWORD *)0x4E7408u) *(volatile DWORD *)(at + 4) = keep;
@@ -1282,7 +1282,7 @@ static long __attribute__((fastcall)) sound_start(long tag, void *request, long 
 	static DWORD last_tick = 0xffffffffu, calls;
 	DWORD g = *(volatile DWORD *)0x4E7408u, time = *(volatile DWORD *)0x510C54u, tick, kept, h;
 	long r;
-	if (!h2n_rec_leakfix() || g < 0x10000u || time < 0x10000u) return ((sound_start_fn)(void *)game_sound_playback_start)(tag, request, reason);
+	if (!h2n_rec_leakfix() || (g_rec == 2 && !g_rp_sndseed) || g < 0x10000u || time < 0x10000u) return ((sound_start_fn)(void *)game_sound_playback_start)(tag, request, reason);
 	tick = *(volatile DWORD *)(time + 8);
 	if (tick != last_tick) { last_tick = tick; calls = 0; }
 	h = (*(volatile DWORD *)g ^ 0x7F4A7C15u) * 0x85EBCA6Bu;
@@ -1746,12 +1746,15 @@ static int call_redirect(BYTE *from, unsigned span, void *callee, void *to)
 }
 static void seek_hook(void)
 {
-	if (g_rec != 2 || !g_ts_n) return;
+	static int done;
+	if (g_rec != 2 || !g_ts_n || done) return;
+	done = 1;
 	seek_init();
 	if (!call_redirect((BYTE *)game_draw_and_present, 0x60, game_draw_views, (void *)seek_draw_views)) h2n_log("replay: seek: WARNING: render_draw_game_views's call not found in render_draw_and_present_frame: the views are drawn while seeking\n");
 }
 static void seek_forward(int tick, int to)
 {
+	if (g_th_session == 2) return;                        /* (the film leaving for the menu: no seeks) */
 	if (to < 0) to = (g_seek_target > tick ? g_seek_target : tick) + SEEK_STEP;
 	if (g_rp_end_tick && to > (int)g_rp_end_tick) to = (int)g_rp_end_tick;
 	if (to <= tick) return;
@@ -1761,6 +1764,7 @@ static void seek_forward(int tick, int to)
 }
 static void seek_back(int tick, int to)
 {
+	if (g_th_session == 2) return;                        /* (the film leaving for the menu: its level not started again over the menu's request) */
 	if (to > tick) { seek_forward(tick, to); return; }
 	if (to < 0) to = 0;
 	if (!h2n_autostart_again()) { h2n_log("replay: seek: back to level tick %d: the level cannot be started again (not autostarted)\n", to); return; }
@@ -1926,6 +1930,7 @@ static void rec_pad(h2n_pad *pad)
 	}
 	if (g_rp_pad_at < g_rp_pad_n && g_rp_pads[g_rp_pad_at].tick == tick) g_rp_cur = g_rp_pads[g_rp_pad_at++];
 	else g_rp_reused++;                                     /* (more readings in this tick than when it was recorded: the last one again) */
+	theatre_pad(pad);                                       /* (theatre in the menu: Back leaves the film) */
 	*pad = g_rp_cur.pad;
 	{	/* (per-tick test) H2N_REPLAY_INPUT=0: an idle controller - only the per-tick file (H2N_BLOCKPLAY) drives the game,
 		   while the recording's position checks still say whether it stays in step */
@@ -1957,9 +1962,11 @@ static void rec_mouse(long *dx, long *dy)
 /* (interp.c, the free camera) 1 a replay, 0 not, -1 not known yet */
 int __cdecl h2n_replaying(void) { return g_rec < 0 ? -1 : g_rec == 2; }
 /* (timing.c, every frame) the level over: the recording closed; a replay played to its end: 1 = stop the run */
+static int theatre_frame(void);
 int __cdecl h2n_record_frame(void)
 {
 	int tick;
+	{ int t = theatre_frame(); if (t == 2) return 1; if (t) return 0; }   /* (theatre in the menu: a film ending or the menu coming back; 2 the tests' films all played) */
 	if (g_rec <= 0 || g_rp_over) return g_rp_over;
 	if (g_rec == 1 && g_film_on && g_rec_file)
 	{	/* (a film) its campaign map gone - the menus, or a map of another kind: over, and no level ticks until the next */
@@ -1985,5 +1992,168 @@ over:
 	if (g_rp_off) h2n_log("replay: first out of step at level tick %u\n", g_rp_off_tick);
 	if (g_ts_n) h2n_log("replay: ticks' states laid over %u ticks, %u ticks without one\n", g_ts_used, g_ts_missed);
 	conv_end();
+	if (g_th_session == 1) { theatre_end("the film played to its end"); return 0; }   /* (theatre in the menu: back to it, not the run stopped) */
 	return 1;
+}
+/* ================================================================ theatre in the menu ====
+ * A film played in this session (Settings > Theatre): the recorder becomes a replay of it - its readings, ticks' states,
+ * reverts and start's game state (replay_load) - the timing becomes a replay's (timing.c h2n_playback_timing: the fixed
+ * step, the loader at fixed points, the game's clocks and the sound on the vertical blanks), and its level is started
+ * from the main menu with its options (pcopts.c h2n_theatre_start_level). At its end, or Esc / the controller's Back, the
+ * main menu is asked for (main_menu_request); once it is up the timing is the game's own again and the recorder makes
+ * films again. (H2N_THEATRE_PLAY=film;film... plays them one after the other from the main menu, then stops the run: tests) */
+extern void __attribute__((stdcall)) game_main_menu_request(long reason) __asm__("?main_menu_request@@YGXJ@Z");
+void __cdecl h2n_playback_timing(int on);
+int __cdecl h2n_theatre_start_level(const char *map, int diff, unsigned seed);
+void __cdecl h2n_theatre_level_over(void);
+int __cdecl h2n_theatre_ready(void);
+void *__cdecl gx_window_handle(void);
+static char g_th_path[MAX_PATH];
+static int g_th_menu_frames;                             /* (frames the main menu has been up since the film ended) */
+static int g_th_test_done;
+static char g_th_pending[MAX_PATH];                     /* (a film chosen in the menu's Theatre, played at the next frame) */
+static void replay_reset(void)
+{
+	free(g_rp_pads); free(g_rp_mice); free(g_rp_checks); free(g_rp_seeds); free(g_rp_reqs); free(g_ts); free(g_rp_data); free(g_seek_state);
+	g_rp_pads = NULL; g_rp_mice = NULL; g_rp_checks = NULL; g_rp_seeds = NULL; g_rp_reqs = NULL; g_ts = NULL; g_rp_data = NULL; g_seek_state = NULL; g_seek_state_base = 0;
+	g_rp_pad_n = g_rp_mouse_n = g_rp_check_n = g_rp_pad_at = g_rp_mouse_at = g_rp_check_at = g_rp_end_tick = 0;
+	memset(&g_rp_cur, 0, sizeof(g_rp_cur));
+	g_rp_skipped = g_rp_reused = g_rp_checked = g_rp_off = g_rp_over = g_rp_off_tick = 0; g_rp_worst = 0.0f;
+	g_ts_n = g_ts_at = g_ts_used = g_ts_missed = 0; g_ts_cur_tick = -1;
+	g_rp_fxseed = g_rp_sndseed = g_rp_nocam = g_rp_film = 0; g_rp_film_map[0] = 0;
+	g_rp_seed_n = g_rp_seed_at = 0; g_rp_req_n = g_rp_req_at = 0; g_film_allow = 0;
+	g_rec_seen = 0; g_rec_idle_from = 0; g_rec_last_check = ~0u; g_rec_last_tick = 0;
+	g_seek_target = -1; g_seek_restart = 0; g_seek_back = 0;
+}
+static int header_int(const char *head, const char *key, int otherwise) { const char *p = strstr(head, key); return p ? (int)strtoul(p + strlen(key), NULL, 10) : otherwise; }
+/* a film started from the main menu: 1 if it is on its way */
+int __cdecl h2n_theatre_play(const char *path)
+{
+	char head[512], map[64] = "";
+	const char *m;
+	FILE *f;
+	int diff;
+	unsigned seed;
+	const unsigned char *view = *(unsigned char *const *)0x4e6948u;
+	if (g_th_session || g_rec != 1 || !g_film_armed || !view || *(const long *)(view + 8) != 3 || !h2n_theatre_ready()) { h2n_log("theatre: %s cannot be played now (the main menu is not up with a player signed in, or a film is playing)\n", path); return 0; }
+	if (!(f = h2n_real_fopen(path, "rb"))) { h2n_log("theatre: %s cannot be opened\n", path); return 0; }
+	if (!fgets(head, sizeof(head), f)) head[0] = 0;
+	fclose(f);
+	if (strncmp(head, "H2REC 2", 7) || !strstr(head, " film=1") || !(m = strstr(head, " map="))) { h2n_log("theatre: %s is not a film\n", path); return 0; }
+	{ size_t k = strcspn(m + 5, " \r\n"); if (k >= sizeof(map)) k = sizeof(map) - 1; memcpy(map, m + 5, k); map[k] = 0; }
+	diff = header_int(head, " diff=", 0); seed = (unsigned)header_int(head, " seed=", 1);
+	if (g_rec_file) rec_end((int)g_rec_last_tick, "a film is played");
+	replay_reset();
+	replay_load(path);
+	if (g_rec != 2 || !g_rp_film || !g_film_state) { h2n_log("theatre: %s could not be loaded as a film\n", path); replay_reset(); g_rec = 1; return 0; }
+	seek_hook();
+	h2n_playback_timing(1);
+	if (!h2n_theatre_start_level(map, diff, seed)) { h2n_log("theatre: %s's level could not be started\n", path); h2n_playback_timing(0); replay_reset(); g_rec = 1; return 0; }
+	snprintf(g_th_path, sizeof(g_th_path), "%s", path);
+	g_th_session = 1; g_th_menu_frames = 0;
+	h2n_log("theatre: playing %s (%s, difficulty %d): Esc or the controller's Back returns to the menu\n", path, map, diff);
+	return 1;
+}
+/* the film over (its end, Esc or Back): the main menu asked for */
+static void theatre_end(const char *why)
+{
+	if (g_th_session != 1) return;
+	h2n_log("theatre: %s: back to the main menu\n", why);
+	g_th_session = 2; g_th_menu_frames = 0;
+	g_seek_target = -1; g_seek_back = 0; g_seek_restart = 0;   /* (a seek under way left: the level goes, and not its memory put back at the menu map's start) */
+	g_rec = 0;                                           /* (the film's ticks, seeds and requests no longer laid over the game: the menu's own map starts next) */
+	h2n_theatre_level_over();                            /* (and its level's ticks no longer counted) */
+	game_main_menu_request(0);
+}
+/* (each frame, h2n_record_frame) 1 while the theatre handles the frame instead of the recorder */
+static int theatre_frame(void)
+{
+	const unsigned char *view = *(unsigned char *const *)0x4e6948u;
+	int menu = view && *(const long *)(view + 8) == 3;
+	if (!g_th_session && g_th_pending[0])
+	{	/* a film chosen in the menu's Theatre */
+		char path[MAX_PATH];
+		snprintf(path, sizeof(path), "%s", g_th_pending); g_th_pending[0] = 0;
+		h2n_theatre_play(path);
+		return 0;
+	}
+	if (!g_th_session)
+	{	/* (tests) H2N_THEATRE_PLAY: the next film once the main menu is up (and has been for 2 s), then the run stopped */
+		static const char *list = (const char *)1;
+		static int up;
+		if (list == (const char *)1) list = getenv("H2N_THEATRE_PLAY");
+		if (!list || !*list || g_rec != 1) return g_th_test_done && menu && ++up > 120 ? 2 : 0;   /* (the last film over and the menu up 2 s: the run stopped) */
+		if (!menu || !h2n_theatre_ready()) { up = 0; return 0; }
+		if (++up < 120) return 0;
+		{
+			char path[MAX_PATH]; size_t k = strcspn(list, ";");
+			if (k >= sizeof(path)) k = sizeof(path) - 1;
+			memcpy(path, list, k); path[k] = 0;
+			list += k; if (*list == ';') list++;
+			up = 0;
+			if (!*list) g_th_test_done = 1;
+			h2n_theatre_play(path);
+		}
+		return 0;
+	}
+	if (g_th_session == 1)
+	{	/* Esc (the window in front) or the controller's Back: the film left */
+		void *window = gx_window_handle();
+		int focused = !window || GetForegroundWindow() == (HWND)window;
+		if (focused && (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) { theatre_end("Esc"); return 1; }
+		return 0;
+	}
+	if (!menu)
+	{	/* on the way to the menu: asked for again every 10 s that it is not up (a level change asked for before it wins) */
+		static int waited;
+		g_th_menu_frames = 0;
+		if (++waited % 600 == 0) { h2n_log("theatre: the main menu is not up yet: asked for again\n"); game_main_menu_request(0); }
+		return 1;
+	}
+	if (++g_th_menu_frames < 2) return 1;
+	/* the main menu is up again: the game's own timing, the recorder making films */
+	h2n_playback_timing(0);
+	h2n_theatre_level_over();
+	replay_reset();
+	g_rec = 1; g_film_on = film_on_now();
+	g_th_session = 0;
+	h2n_log("theatre: %s over; the main menu is back\n", g_th_path);
+	return 1;
+}
+/* ---- the films the menu's Theatre lists (pcopts.c): recordings\recent, the newest first ---- */
+#define TH_LIST_MAX 32
+static char g_th_list[TH_LIST_MAX][MAX_PATH];
+static int g_th_list_n;
+static int film_name_rcmp(const void *a, const void *b) { return -strcmp((const char *)a, (const char *)b); }
+int __cdecl h2n_theatre_films(void)
+{
+	static char names[512][MAX_PATH];
+	char pattern[MAX_PATH];
+	WIN32_FIND_DATAA fd;
+	HANDLE h;
+	int n = 0;
+	g_th_list_n = 0;
+	if (!g_film_armed || !g_film_dir[0]) return 0;
+	snprintf(pattern, sizeof(pattern), "%s\\*.rec", g_film_dir);
+	if ((h = FILM_CALL(k_ff_fn, "FindFirstFileA")(pattern, &fd)) == INVALID_HANDLE_VALUE) return 0;
+	do { if (n < 512 && !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) snprintf(names[n++], MAX_PATH, "%s", fd.cFileName); } while (FILM_CALL(k_fn_fn, "FindNextFileA")(h, &fd));
+	FILM_CALL(k_fc_fn, "FindClose")(h);
+	qsort(names, (size_t)n, MAX_PATH, film_name_rcmp);       /* (named by the time they began: the newest first) */
+	for (int k = 0; k < n && g_th_list_n < TH_LIST_MAX; k++)
+		snprintf(g_th_list[g_th_list_n++], MAX_PATH, "%s", names[k]);
+	return g_th_list_n;
+}
+/* film i's file name (yyyy-mm-dd_hh-mm-ss_map_difficulty.rec), or NULL */
+const char *__cdecl h2n_theatre_film_name(int i) { return i >= 0 && i < g_th_list_n ? g_th_list[i] : NULL; }
+/* film i chosen in the menu: played at the next frame (theatre_frame), out of the menu's own handling */
+void __cdecl h2n_theatre_request(int i)
+{
+	if (i < 0 || i >= g_th_list_n || g_th_session) return;
+	snprintf(g_th_pending, sizeof(g_th_pending), "%s\\%s", g_film_dir, g_th_list[i]);
+	h2n_log("theatre: %s chosen in the menu\n", g_th_list[i]);
+}
+/* (rec_pad, a replay's reading) the controller's Back while a film plays in the menu's theatre: the film left */
+static void theatre_pad(const h2n_pad *real)
+{
+	if (g_th_session == 1 && real && (real->buttons & PAD_BACK) && !(GetAsyncKeyState(VK_BACK) & 0x8000)) theatre_end("the controller's Back");   /* (Backspace, also Back on the keyboard, is the normal speed key) */
 }

@@ -852,6 +852,15 @@ static short g_ring[RING * 6];
 static volatile LONG g_ring_w, g_ring_r;             /* sample frames written / read, ever */
 static double g_gameclock_acc;
 static void game_vblank_locked(double seconds);
+/* (theatre in the menu, timing.c h2n_playback_timing) the mix on the game's clock while a film plays, and back */
+void __cdecl apu_gameclock_set(int on)
+{
+	if (!g_started || (on != 0) == (g_gameclock != 0)) return;
+	InterlockedExchange(&g_ring_r, g_ring_w);
+	g_gameclock_acc = 0.0;
+	g_gameclock = on != 0;
+	h2n_log("sound: %s\n", on ? "on the game's clock while the film plays" : "on the audio device's clock again");
+}
 void __cdecl apu_game_vblank(double seconds)
 {
 	/* (one at a time: vblank_fire calls this from the main thread's present and from the timer thread's watchdog blanks;

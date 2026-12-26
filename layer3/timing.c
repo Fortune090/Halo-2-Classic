@@ -432,10 +432,12 @@ void h2n_clock_log_report(void)
 }
 static DWORD clock_read_(void *from, int waits);
 static DWORD clock_read(void *from, int waits) { DWORD v = clock_read_(from, waits); clock_log(from, v); return v; }
+static DWORD g_live_off;                                /* (theatre in the menu) the clock while the game plays live: the computer's + this */
 static DWORD clock_read_(void *from, int waits)
 {
 	int hz = h2n_refresh > 0 ? h2n_refresh : 60;
 	__int64 v;
+	if (g_async_step <= 0) return GetTickCount() + g_live_off;   /* (installed, but the game is not playing a film: the computer's clock, where the film's left it) */
 	if (g_clock_tid && GetCurrentThreadId() != g_clock_tid)
 	{	/* (another thread: the main thread's clock as it stands, never moved from here - what it reads depends on its timing) */
 		clock_note_other_thread(from);
@@ -536,18 +538,21 @@ static ULONGLONG game_wall_filetime(void)
 }
 static long __cdecl game_time32(long *out)
 {
+	if (g_async_step <= 0) return ((long (__cdecl *)(long *))*(void **)g_time32_imp)(out);
 	long t = (long)(WALL_EPOCH_UNIX + (clock_read(NULL, 0) - g_tc_start) / 1000u);
 	if (out) *out = t;
 	return t;
 }
 static void __stdcall game_filetime(FILETIME *f)
 {
+	if (g_async_step <= 0) { ((void (__stdcall *)(FILETIME *))*(void **)g_filetime_imp)(f); return; }
 	ULONGLONG t = game_wall_filetime();
 	f->dwLowDateTime = (DWORD)t; f->dwHighDateTime = (DWORD)(t >> 32);
 }
 static void __stdcall game_localtime(SYSTEMTIME *st)
 {
 	FILETIME f;
+	if (g_async_step <= 0) { ((void (__stdcall *)(SYSTEMTIME *))*(void **)g_localtime_imp)(st); return; }
 	game_filetime(&f);
 	if (!FileTimeToSystemTime(&f, st)) memset(st, 0, sizeof(*st));
 }
@@ -610,9 +615,41 @@ static int io_stall_rule(void)          /* (H2N_IOSTALL=0: the watchdog's old ru
 	if (on < 0) { const char *v = getenv("H2N_IOSTALL"); on = !(v && *v && !atoi(v)); }
 	return on;
 }
+/* (fixed step) geometry_cache_block_on_freed spins on async_count_pending_tasks until the loader's read of the block is
+ * done: in the fixed step the loader works only at fixed points, and that loop is none (a map unloaded with a read under
+ * way - a seek back - waited for the watchdog's 60 s). Its call made one: the loader's work done there first */
+extern long __attribute__((fastcall)) game_async_count_pending(void) __asm__("?async_count_pending_tasks@@YIJXZ");
+extern unsigned char game_geometry_block_on_freed[] __asm__("?geometry_cache_block_on_freed@@YGXJ@Z");
+static void async_flush(void);
+static long __attribute__((fastcall)) geometry_wait_pending(void)
+{
+	if (g_async_step > 0 && GetCurrentThreadId() == g_main_tid) async_flush();
+	return game_async_count_pending();
+}
+static void geometry_wait_install(void)
+{
+	static int done;
+	unsigned i;
+	if (done) return;
+	done = 1;
+	for (i = 0; i + 5 <= 0xc0; i++)
+	{
+		unsigned char *call = game_geometry_block_on_freed + i;
+		DWORD was;
+		if (call[0] != 0xe8 || call + 5 + *(long *)(call + 1) != (unsigned char *)(void *)game_async_count_pending) continue;
+		if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &was)) break;
+		*(long *)(call + 1) = (long)((unsigned char *)(void *)geometry_wait_pending - (call + 5));
+		VirtualProtect(call + 1, 4, was, &was);
+		FlushInstructionCache(GetCurrentProcess(), call, 5);
+		h2n_log("       fixed step: the geometry cache's wait for a freed block's read runs the loader's work (its call at %08lx)\n", (unsigned long)(ULONG_PTR)call);
+		return;
+	}
+	h2n_log("       fixed step: WARNING: geometry_cache_block_on_freed's call of async_count_pending_tasks not found: a map unloaded during a read may wait 60 s\n");
+}
 static void controller_clock_install(void)
 {
 	int n;
+	geometry_wait_install();
 	g_tc_vblanks = GAME_VBLANKS; g_tc_adjust = g_th_adjust;
 	if (tick_calls_install(g_controller_update, 0x30))
 	{
@@ -1280,12 +1317,14 @@ static void th_set(int paused, int speed, int tick, const char *why)
 static int th_key(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 /* (h2n_present, each frame of the fixed step, before its blanks are fired) the controls read, the frame's speed set */
 int __cdecl h2n_seek_ticks(void);
+static int g_th_looked, g_th_installed;
 static void th_frame(unsigned waits)
 {
-	static int looked;
+#define looked g_th_looked
 	int tick, hz = h2n_refresh > 0 ? h2n_refresh : 60;
 	LONG q, q_max;
-	if (!looked) { looked = 1; g_th_on = getenv("H2N_REPLAY") && *getenv("H2N_REPLAY") && h2n_env_int("H2N_THEATRE", 1) && !h2n_v15; if (g_th_on) th_install(); }
+	if (!looked) { looked = 1; g_th_on = getenv("H2N_REPLAY") && *getenv("H2N_REPLAY") && h2n_env_int("H2N_THEATRE", 1) && !h2n_v15; if (g_th_on && !g_th_installed) { g_th_installed = 1; th_install(); } }
+#undef looked
 	if (!g_th_on) return;
 	tick = h2n_autotest_tick();
 	{	/* the keys, on their press, while the window has the focus */
@@ -1329,6 +1368,81 @@ double __cdecl h2n_theatre_pace(double limit)
 {
 	LONG r = g_th_rate_x4;
 	return r == 4 ? limit : limit * r * 0.25;
+}
+/* (theatre in the menu, input.c) a film played in this session: the fixed step, the loader at fixed points, the game's
+ * clocks and the sound's mix on the vertical blanks, the playback controls, and the frames held to the display's rate (a
+ * frame is one blank of game time) - on before the film's level is loaded, off once the main menu is back. The clocks
+ * keep on from where they were each way, so nothing the game times jumps. */
+void __cdecl apu_gameclock_set(int on);
+void __cdecl gx_fpslimit_force(int fps);
+static int g_playback_clocks;                           /* (the clock calls pointed at the blanks, once) */
+/* (theatre) the fixed step's rate while a film plays: with VSync off the vertical blank is 1000 a second, more frames than
+   most computers draw - each frame 1/1000 s of the film, so it played slowed. The display's refresh then (at most 240; a
+   film plays the same at any rate), the game's own put back after */
+static struct { int saved; short refresh, base; unsigned short pace_min; LONGLONG period; LONG lock; double hz; } g_pb_rate;
+static void playback_rate(int on)
+{
+	if (on && !g_pb_rate.saved && h2n_refresh > 240)
+	{
+		int hz = 60;
+		HWND window = (HWND)gx_window_handle();
+		HMONITOR monitor = window ? MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY) : NULL;
+		MONITORINFOEXA info;
+		DEVMODEA mode;
+		memset(&info, 0, sizeof(info)); info.cbSize = sizeof(info);
+		memset(&mode, 0, sizeof(mode)); mode.dmSize = sizeof(mode);
+		if (monitor && GetMonitorInfoA(monitor, (MONITORINFO *)&info) && EnumDisplaySettingsA(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+			hz = (int)mode.dmDisplayFrequency;
+		if (hz < 30) hz = 60;
+		if (hz > 240) hz = 240;
+		hz = h2n_env_int("H2N_THEATRE_HZ", hz);
+		if (hz < 30 || hz > 1000) hz = 60;
+		g_pb_rate.saved = 1; g_pb_rate.refresh = h2n_refresh; g_pb_rate.base = g_refresh_base; g_pb_rate.pace_min = h2n_pace_min;
+		g_pb_rate.period = g_vb_period; g_pb_rate.lock = g_vb_lock; g_pb_rate.hz = g_vb_hz;
+		g_vb_lock = 0; g_vb_hz = hz;
+		h2n_refresh = g_refresh_base = (short)hz;
+		h2n_pace_min = (unsigned short)((hz + 15) / 30 < 2 ? 2 : (hz + 15) / 30);
+		g_vb_period = g_frequency.QuadPart / hz;
+		h2n_log("theatre: the fixed step at the display's %d Hz while the film plays (the vertical blank was %d a second: VSync off)\n", hz, (int)g_pb_rate.refresh);
+	}
+	else if (!on && g_pb_rate.saved)
+	{
+		g_pb_rate.saved = 0;
+		h2n_refresh = g_pb_rate.refresh; g_refresh_base = g_pb_rate.base; h2n_pace_min = g_pb_rate.pace_min;
+		g_vb_period = g_pb_rate.period; g_vb_hz = g_pb_rate.hz; g_vb_lock = g_pb_rate.lock;
+	}
+}
+void __cdecl h2n_playback_timing(int on)
+{
+	(void)async_step();
+	if (on)
+	{
+		g_main_tid = g_clock_tid = GetCurrentThreadId();
+		playback_rate(1);
+		g_tc_now = GetTickCount() + g_live_off; g_tc_extra = 0; g_tc_vblanks = GAME_VBLANKS; g_tc_adjust = g_th_adjust; g_tc_start = g_tc_now;
+		g_fixed_step = 1;
+		g_async_step = 1;
+		if (!g_playback_clocks) { g_playback_clocks = 1; controller_clock_install(); }
+		async_flush();
+		g_th_looked = 1; g_th_on = h2n_env_int("H2N_THEATRE", 1) && !h2n_v15;
+		if (g_th_on && !g_th_installed) { g_th_installed = 1; th_install(); }
+		g_th_speed = TH_NORMAL; g_th_paused = 0; g_th_q = 4; g_th_rate_x4 = 4;
+		apu_gameclock_set(1);
+		gx_fpslimit_force(h2n_refresh > 0 ? h2n_refresh : 60);
+		h2n_log("theatre: playback timing on (the fixed step at %d frames a second; the loader, clocks and sound on the game's time)\n", h2n_refresh > 0 ? h2n_refresh : 60);
+	}
+	else
+	{
+		if (g_async_step > 0) async_flush();
+		g_live_off = g_tc_now + g_tc_extra - GetTickCount();
+		g_async_step = 0;
+		g_fixed_step = 0;
+		g_th_on = 0; g_th_speed = TH_NORMAL; g_th_paused = 0; g_th_q = 4; g_th_rate_x4 = 4;
+		apu_gameclock_set(0);
+		gx_fpslimit_force(0);
+		playback_rate(0);
+		h2n_log("theatre: playback timing off (the game's own again)\n");
+	}
 }
 /* (gfx9.c) what the window's corner shows: NULL at normal speed */
 const char *__cdecl h2n_theatre_label(void)
