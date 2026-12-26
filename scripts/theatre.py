@@ -30,7 +30,7 @@ def main():
     ap.add_argument("recording", nargs="?", help="a name in launcher/recordings (03a_o5), a path, or recent [N]")
     ap.add_argument("which", nargs="?", type=int, default=1, help="(with recent) 1 the newest, 2 the one before ...")
     ap.add_argument("--list", action="store_true", help="list the recent films")
-    ap.add_argument("--exe", default="H2C_films03_test.exe")
+    ap.add_argument("--exe", default="H2C_films04_test.exe")
     ap.add_argument("--hz", type=int, default=60, help="frames a second (60 default; 120, 144 ...)")
     ap.add_argument("--smooth", action="store_true", help="motion smoothing on (the camera smoothed too)")
     ap.add_argument("--window", action="store_true", help="a 1280x720 window instead of the game's display setting")

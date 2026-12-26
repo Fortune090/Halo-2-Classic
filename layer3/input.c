@@ -543,7 +543,7 @@ static unsigned char *g_rp_data;                        /* (the file, kept: the 
 static unsigned char g_ts_state[TS_SIZE], g_ts_prev[TS_SIZE], g_ts_play[TS_SIZE], g_ts_out[TS_SIZE + TS_SIZE / 8 + 64];
 static int g_ts_last_key = -TS_KEY_EVERY; static unsigned g_ts_written, g_ts_bytes;
 static FILE *g_conv_file; static unsigned char g_conv_end[5]; static int g_conv_has_end;
-static int g_rp_fxseed, g_rp_nocam;                     /* (fxseed=1: effects_hook; cam=0: no camera record in the ticks' states) */
+static int g_rp_fxseed, g_rp_sndseed, g_rp_nocam;                     /* (fxseed=1: effects_hook; cam=0: no camera record in the ticks' states) */
 typedef struct { int tick; unsigned seed; } rec_seed_entry;
 static rec_seed_entry *g_rp_seeds; static unsigned g_rp_seed_n, g_rp_seed_at;                                 /* (the recording's header says fxseed=1: effects_hook) */
 static unsigned char *ts_varint(unsigned char *o, unsigned v) { while (v >= 0x80) { *o++ = (unsigned char)(v | 0x80); v >>= 7; } *o++ = (unsigned char)v; return o; }
@@ -689,6 +689,7 @@ static void replay_load(const char *name)
 		g_rp_zoom = (s = strstr((char *)data, " zoom=")) ? (float)atof(s + 6) : 1.0f;
 		g_rp_invert = (s = strstr((char *)data, " invert=")) ? atoi(s + 8) : 0;
 		g_rp_fxseed = (s = strstr((char *)data, " fxseed=")) ? atoi(s + 8) : 0;
+		g_rp_sndseed = (s = strstr((char *)data, " sndseed=")) ? atoi(s + 9) : 0;
 		g_rp_nocam = strstr((char *)data, " cam=0") != NULL;
 		g_rp_film = strstr((char *)data, " film=1") != NULL;
 		if ((s = strstr((char *)data, " map=")) != NULL) { size_t k = strcspn(s + 5, " \r\n"); if (k >= sizeof(g_rp_film_map)) k = sizeof(g_rp_film_map) - 1; memcpy(g_rp_film_map, s + 5, k); g_rp_film_map[k] = 0; }
@@ -813,7 +814,7 @@ static void rec_init(void)
 		const char *map = getenv("H2N_AUTOSTART"), *diff = getenv("H2N_AUTODIFF"), *seed = getenv("H2N_AUTOSEED"), *fixed = getenv("H2N_FIXEDSTEP");
 		g_rec_file = h2n_real_fopen(record, "wb");
 		if (!g_rec_file) { h2n_log("recording: %s cannot be written\n", record); return; }
-		fprintf(g_rec_file, "H2REC 2 map=%s diff=%s seed=%s sens=%g zoom=%g invert=%d hz=%s fixedstep=%s interp=%d ticks=1 fxseed=1 cam=0\n", map ? map : "-", diff ? diff : "0", seed ? seed : "1",
+		fprintf(g_rec_file, "H2REC 2 map=%s diff=%s seed=%s sens=%g zoom=%g invert=%d hz=%s fixedstep=%s interp=%d ticks=1 fxseed=1 sndseed=1 cam=0\n", map ? map : "-", diff ? diff : "0", seed ? seed : "1",
 			h2n_mouse_sensitivity(), h2n_mouse_zoom(), h2n_mouse_invert(), getenv("H2N_HZ") ? getenv("H2N_HZ") : "-", fixed ? fixed : "0", getenv("H2N_INTERP") ? atoi(getenv("H2N_INTERP")) : 1);
 		g_rec = 1;
 		atexit(rec_at_exit);
@@ -1258,6 +1259,59 @@ static void effects_hook(BYTE *from)
 	FlushInstructionCache(GetCurrentProcess(), from, 0x300);
 	if (at >= from + 0x300) h2n_log("replay: WARNING: effects_advance_tick's call not found in game_loop_tick\n");
 }
+/* (record / replay) the sounds' own seed: sound_playback_start draws on the local seed (*(0x4E7408) + 4) - whether the sound
+ * can be heard, its random gain, and sound_choose_unused_permutation, which draws until it finds a permutation the sound
+ * system's used mask (g_51ebd4's sets) has not had lately. That mask is written by every sound started, the ones a drawn
+ * frame starts too (the looping sounds' details, game_looping_sounds_update on the frame's seconds), so a sound started in
+ * a tick drew another number of times at another frame rate, and a dialogue line chosen later in the tick
+ * (sound_choose_permutation, vocalization records) was another one: a 60 Hz replay of a film parted from it. Each sound
+ * start, in a recording or replay, draws on a seed of its own (the game's seed, the tick, the call), and the local seed is
+ * put back after it. On for new recordings (sndseed=1 in the header) and their replays; H2N_SOUND_SEED=0/1 overrides. */
+extern char game_sound_playback_start[] __asm__("?sound_playback_start@@YIJJPAUs_looping_detail_request@@PAJ@Z");
+extern char game_sound_play_with_effect[] __asm__("?sound_play_with_effect@@YIJPAUs_sound_play_state@@J@Z");
+extern char game_looping_sounds_update[] __asm__("?looping_sounds_update@@YIX_N@Z");
+typedef long (__attribute__((fastcall)) *sound_start_fn)(long tag, void *request, long *reason);
+int h2n_rec_leakfix(void);
+static unsigned g_snd_seeded;
+static long __attribute__((fastcall)) sound_start(long tag, void *request, long *reason)
+{
+	static DWORD last_tick = 0xffffffffu, calls;
+	DWORD g = *(volatile DWORD *)0x4E7408u, time = *(volatile DWORD *)0x510C54u, tick, kept, h;
+	long r;
+	if (!h2n_rec_leakfix() || g < 0x10000u || time < 0x10000u) return ((sound_start_fn)(void *)game_sound_playback_start)(tag, request, reason);
+	tick = *(volatile DWORD *)(time + 8);
+	if (tick != last_tick) { last_tick = tick; calls = 0; }
+	h = (*(volatile DWORD *)g ^ 0x7F4A7C15u) * 0x85EBCA6Bu;
+	h = (h ^ tick) * 0xC2B2AE35u;
+	h = (h ^ (calls++ << 8) ^ (DWORD)tag) * 0x27D4EB2Fu;
+	kept = *(volatile DWORD *)(g + 4);
+	*(volatile DWORD *)(g + 4) = h ^ (h >> 15);
+	r = ((sound_start_fn)(void *)game_sound_playback_start)(tag, request, reason);
+	*(volatile DWORD *)(g + 4) = kept;
+	g_snd_seeded++;
+	return r;
+}
+static int call_redirect_all(BYTE *from, unsigned span, void *callee, void *to)
+{
+	BYTE *at;
+	DWORD was;
+	int found = 0;
+	VirtualProtect(from, span, PAGE_EXECUTE_READWRITE, &was);
+	for (at = from; at + 5 <= from + span; at++)
+		if (at[0] == 0xE8 && at + 5 + *(long *)(at + 1) == (BYTE *)callee) { *(long *)(at + 1) = (long)((BYTE *)to - (at + 5)); found++; at += 4; }
+	VirtualProtect(from, span, was, &was);
+	FlushInstructionCache(GetCurrentProcess(), from, span);
+	return found;
+}
+static void sound_seed_hook(void)
+{
+	int on = h2n_env_int("H2N_SOUND_SEED", g_rec == 1 || (g_rec == 2 && g_rp_sndseed) ? 1 : 0), a, b;
+	if (!on || g_rec <= 0) return;
+	a = call_redirect_all((BYTE *)game_sound_play_with_effect, 0x120, game_sound_playback_start, (void *)sound_start);
+	b = call_redirect_all((BYTE *)game_looping_sounds_update, 0x760, game_sound_playback_start, (void *)sound_start);
+	h2n_log("replay: the sounds started keep the local seed as they found it (sndseed: %d calls in sound_play_with_effect, %d in looping_sounds_update)%s\n", a, b,
+		a == 2 && b == 1 ? "" : " - WARNING: 2 and 1 expected");
+}
 /* (record / replay) the seeds of the maps started after the level's first: game_map_begin's call of game_options_apply
  * goes through options_apply, which writes the seed down ('S') or puts the recording's back into the options */
 extern char game_options_apply_fn[] __asm__("?game_options_apply@@YIXPBUs_game_options@@@Z");
@@ -1413,7 +1467,7 @@ static void film_open(const BYTE *options, const unsigned char *state)
 	snprintf(file, sizeof(file), "%s\\%s", g_film_dir, name);
 	g_rec_file = h2n_real_fopen(file, "wb");
 	if (!g_rec_file) { h2n_log("film: %s cannot be written\n", file); return; }
-	fprintf(g_rec_file, "H2REC 2 map=%s diff=%d seed=%u sens=%g zoom=%g invert=%d hz=- fixedstep=0 interp=%d ticks=1 fxseed=1 cam=0 film=1\n", map, diff, *(const unsigned *)(options + 0x10),
+	fprintf(g_rec_file, "H2REC 2 map=%s diff=%d seed=%u sens=%g zoom=%g invert=%d hz=- fixedstep=0 interp=%d ticks=1 fxseed=1 sndseed=1 cam=0 film=1\n", map, diff, *(const unsigned *)(options + 0x10),
 		h2n_mouse_sensitivity(), h2n_mouse_zoom(), h2n_mouse_invert(), getenv("H2N_INTERP") ? atoi(getenv("H2N_INTERP")) : 1);
 	g_rec_entries = 0; g_rec_seen = 0; g_rec_idle_from = 0; g_rec_last_check = ~0u; g_rec_last_tick = 0;
 	memset(g_q_prev, 0, sizeof(g_q_prev)); g_q_tick = 0;
@@ -1758,6 +1812,7 @@ static void block_hook(void)
 	done = 1;
 	if (g_rec < 0) rec_init();
 	effects_hook((BYTE *)game_loop_tick_fn);
+	sound_seed_hook();
 	options_hook();
 	seek_hook();
 	if (rec && *rec) g_blk_rec = h2n_real_fopen(rec, "wb");

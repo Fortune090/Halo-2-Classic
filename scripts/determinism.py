@@ -32,6 +32,7 @@ import argparse
 import os
 import re
 import shutil
+import threading
 import subprocess
 import sys
 import time
@@ -183,7 +184,7 @@ def burners(n):
     return [subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(n)]
 
 
-def run(exe, out_dir, rec_env, cond_name, cond_env, args, minutes, extra=None):
+def run(exe, out_dir, rec_env, cond_name, cond_env, args, minutes, extra=None, home=None, restore=True):
     os.makedirs(out_dir, exist_ok=True)
     trace = os.path.join(out_dir, "trace.txt")
     if os.path.exists(trace):
@@ -198,7 +199,7 @@ def run(exe, out_dir, rec_env, cond_name, cond_env, args, minutes, extra=None):
                                   keep_cache=False, timeout=max(args.timeout, int(minutes * 60 * 3) + 600))
     busy = burners(max(2, (os.cpu_count() or 4) // 2)) if cond_name == "busy" else []
     try:
-        took = autotest.run_once(exe, out_dir, env, targs)
+        took = autotest.run_once(exe, out_dir, env, targs, home=home, prepare=mirror_sync if home else None, restore=restore)
     finally:
         for p in busy:
             p.kill()
@@ -206,6 +207,41 @@ def run(exe, out_dir, rec_env, cond_name, cond_env, args, minutes, extra=None):
         if f.endswith(".bmp"):
             os.remove(os.path.join(out_dir, f))
     return took
+
+
+def mirror(i):
+    """(--parallel) the folder run i (from 2) runs in: its own log and h2classic drives, the discs and the HUD art linked"""
+    home = os.path.join(LAUNCHER, "autotest", "par%d" % i)
+    game = os.path.join(home, "h2classic")
+    os.makedirs(os.path.join(game, "N"), exist_ok=True)
+    links = [(os.path.join(home, "Roms"), os.path.join(LAUNCHER, "Roms"))]
+    links += [(os.path.join(game, d), os.path.join(recenv.GAME, d)) for d in ("hud_dump", "hud_hires") if os.path.isdir(os.path.join(recenv.GAME, d))]
+    for link, target in links:
+        if not os.path.exists(link):
+            subprocess.run(["cmd", "/c", "mklink", "/J", link, target], capture_output=True, check=True)
+    for d in ("Z", "G"):
+        if not os.path.isdir(os.path.join(game, d)) and os.path.isdir(os.path.join(recenv.GAME, d)):
+            shutil.copytree(os.path.join(recenv.GAME, d), os.path.join(game, d))
+    for f in ("launcher.json", "shaders.bin"):
+        if os.path.exists(os.path.join(recenv.GAME, f)):
+            shutil.copy(os.path.join(recenv.GAME, f), os.path.join(game, f))
+    return home
+
+
+def mirror_sync(home):
+    """(--parallel, before each run in a mirror) the recording's settings, profile and saved games, as just put in place"""
+    game = os.path.join(home, "h2classic")
+    for part in recenv.PARTS:
+        src, dst = os.path.join(recenv.GAME, part), os.path.join(game, part)
+        if os.path.isdir(dst):
+            shutil.rmtree(dst)
+        elif os.path.exists(dst):
+            os.remove(dst)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst)
+        elif os.path.exists(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy(src, dst)
 
 
 def check_recording(name, conditions, args, say):
@@ -220,10 +256,29 @@ def check_recording(name, conditions, args, say):
     if not args.compare_only:
         if os.path.exists(out):
             shutil.rmtree(out)
-        for d, (c, env) in zip(dirs, conditions):
-            say("  run %s: %s %s" % (os.path.basename(d), args.exe, " ".join("%s=%s" % kv for kv in env.items())))
-            took = run(args.exe, d, rec_env, c, env, args, minutes)
-            say("    %.0f s" % took)
+        if args.parallel:
+            threads, took = [], {}
+            say("  " + recenv.restore_for(path))             # (once, before any run holds the files open)
+            for i, (d, (c, env)) in enumerate(zip(dirs, conditions)):
+                home = mirror(i + 1) if i else None
+                say("  run %s: %s %s%s" % (os.path.basename(d), args.exe, " ".join("%s=%s" % kv for kv in env.items()), " (in %s)" % home if home else ""))
+                def one(d=d, c=c, env=env, home=home):
+                    try:
+                        took[d] = run(args.exe, d, rec_env, c, env, args, minutes, home=home, restore=False)
+                    except Exception as e:      # (said, not lost with the thread)
+                        say("  run %s FAILED: %r" % (os.path.basename(d), e))
+                t = threading.Thread(target=one)
+                t.start()
+                threads.append(t)
+                time.sleep(5)
+            for t in threads:
+                t.join()
+            say("    %s (alongside each other)" % ", ".join("%s %.0f s" % (os.path.basename(d), took.get(d, 0)) for d in dirs))
+        else:
+            for d, (c, env) in zip(dirs, conditions):
+                say("  run %s: %s %s" % (os.path.basename(d), args.exe, " ".join("%s=%s" % kv for kv in env.items())))
+                took = run(args.exe, d, rec_env, c, env, args, minutes)
+                say("    %.0f s" % took)
 
     upto = args.stop if args.stop else None
     traces = [load_trace(os.path.join(d, "trace.txt"), upto) for d in dirs]
@@ -326,6 +381,7 @@ def main():
     ap.add_argument("--reference", action="store_true", help="compare each run with the recording's kept trace (recordings\\<name>.trace) too")
     ap.add_argument("--save-reference", action="store_true", help="keep run 1's trace as recordings\\<name>.trace when every run matched")
     ap.add_argument("--dig", action="store_true", help="when runs part: run the pair again with the differing arrays dumped around the tick")
+    ap.add_argument("--parallel", action="store_true", help="the runs alongside each other: run 2 on in folders of their own (autotest\\parN)")
     ap.add_argument("--compare-only", action="store_true", help="compare the runs already in launcher\\autotest\\determinism")
     args = ap.parse_args()
     conditions = parse_conditions(args.conditions)
