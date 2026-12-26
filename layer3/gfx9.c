@@ -5919,16 +5919,16 @@ static void theatre_overlay(void)
 {
 	const char *label;
 	if (!g_device) return;
-	if (theatre_bar()) return;                   /* (the timeline shows the speed itself) */
+	if (theatre_bar() == 1) return;              /* (the timeline shows the speed itself) */
 	label = h2n_theatre_label();
 	if (label) dots_text(label, 1);
 }
 /* ---- (theatre) the timeline: a panel along the picture's bottom while a film plays - the play state and speed, the
  * mission, the time and the film's length, a track with where it is (and where a seek goes), and the controls' hints (the
- * controller's, or the keyboard's when that was used last). Shown while paused, pinned (Start / H), seeking, or for 4 s
+ * controller's, or the keyboard's when that was used last). Shown, while it is on (Start / H; PC Options' Theatre Timeline), when paused, seeking, or for 4 s
  * after a control is used (timing.c h2n_theatre_bar). Text from an atlas of ASCII baked once from the game's own font
  * (Conduit, hud_hires\fonts; Segoe UI if it is not there), drawn on the window's picture as dots_text does. ---- */
-int __cdecl h2n_theatre_bar(int *tick, int *paused, const char **speed, int *keyboard);   /* timing.c */
+int __cdecl h2n_theatre_bar(int *tick, int *paused, const char **speed, int *keyboard, const char **notice);   /* timing.c */
 int __cdecl h2n_film_info(const char **map, int *diff);                                  /* input.c */
 int __cdecl h2n_seek_goal(void);                                                         /* input.c */
 const char *__cdecl h2n_mission_name(const char *map);                                   /* pcopts.c */
@@ -6119,18 +6119,18 @@ static void tb_clock(char *out, size_t n, int ticks)
 static int theatre_bar(void)
 {
 	static const char *const diffs[4] = { "Easy", "Normal", "Heroic", "Legendary" };
-	static const char *const pad_hints[][2] = { { "A", "Play / Pause" }, { "D-pad", "Speed" }, { "X", "Normal" }, { "LB RB", "-30 s / +30 s" }, { "Y", "Free camera" }, { "Start", "Pin" }, { "Back", "Exit" } };
+	static const char *const pad_hints[][2] = { { "A", "Play / Pause" }, { "D-pad", "Speed" }, { "X", "Normal" }, { "LB RB", "-30 s / +30 s" }, { "Y", "Free camera" }, { "Start", "Hide" }, { "Back", "Exit" } };
 	static const char *const pad_paused[2] = { "D-pad >", "Step" };
 	static const char *const pad_free[][2] = { { "L stick", "Fly" }, { "R stick", "Look" }, { "LT RT", "Down / Up" }, { "L stick", "Click: Faster" } };
-	static const char *const key_hints[][2] = { { "Space", "Play / Pause" }, { "[ ]", "Speed" }, { "Backspace", "Normal" }, { "Left Right", "-30 s / +30 s" }, { "Home", "Start" }, { "F", "Free camera" }, { "H", "Pin" }, { "Esc", "Exit" } };
+	static const char *const key_hints[][2] = { { "Space", "Play / Pause" }, { "[ ]", "Speed" }, { "Backspace", "Normal" }, { "Left Right", "-30 s / +30 s" }, { "Home", "Start" }, { "F", "Free camera" }, { "H", "Hide" }, { "Esc", "Exit" } };
 	static const char *const key_paused[2] = { ".", "Step" };
 	static const char *const key_free[][2] = { { "W A S D", "Fly" }, { "Mouse", "Look" }, { "Q E", "Down / Up" }, { "Shift", "Faster" } };
-	int tick, paused, keyboard, end, diff = -1, goal, k, free_cam = h2n_fc_holds_mouse();
-	const char *speed, *map = NULL, *mission;
+	int tick, paused, keyboard, end, diff = -1, goal, k, free_cam = h2n_fc_holds_mouse(), what;
+	const char *speed, *map = NULL, *mission, *notice = NULL;
 	char left[64], title[96], right[48], a[24], b[24];
 	float W, H, L, T, u, x0, x1, top, big, small, y, x, track_l, track_r, f, hw;
 	IDirect3DSurface9 *back = NULL, *target = NULL, *depth = NULL;
-	if (!h2n_theatre_bar(&tick, &paused, &speed, &keyboard) || !tb_atlas()) return 0;
+	if (!(what = h2n_theatre_bar(&tick, &paused, &speed, &keyboard, &notice)) || !tb_atlas()) return 0;
 	end = h2n_film_info(&map, &diff);
 	goal = h2n_seek_goal();
 	W = (float)(g_new_window ? g_picture_rect.right - g_picture_rect.left : (LONG)g_window_width);
@@ -6140,6 +6140,14 @@ static int theatre_bar(void)
 	u = H / 100.0f;
 	x0 = L + 4 * u; x1 = L + W - 4 * u;
 	big = 3.0f * u; small = 2.2f * u;
+	g_tb_n = 0;
+	if (notice)
+	{	/* the timeline's mode, just changed: in the top right corner */
+		float nw = tb_width(notice, big) + 3 * u;
+		tb_rect(x1 - nw, T + 4 * u, x1, T + 9.5f * u, 0xa0000000u);
+		tb_text(x1 - nw + 1.5f * u, T + 7.8f * u, notice, big, 0xffffffffu);
+	}
+	if (what != 1) goto draw;
 	/* the hints: the controls for what is being used (the free camera's on a row of their own), in as many rows as the
 	   panel's width needs */
 	const char *list[16][2];
@@ -6160,7 +6168,6 @@ static int theatre_bar(void)
 		}
 	}
 	top = T + H - 4 * u - 10.4f * u - rows * 3.6f * u;
-	g_tb_n = 0;
 	tb_rect(x0, top, x1, T + H - 4 * u, 0xa0000000u);
 	/* the first row: the state and speed; the mission; the time */
 	y = top + 4.2f * u;
@@ -6199,6 +6206,7 @@ static int theatre_bar(void)
 			for (k = 0; k < n; k++) if (row_of[k] == r) x += tb_hint(x, y, size, list[k][0], list[k][1], 1);
 		}
 	}
+draw:
 	/* drawn on the window's picture, every state put back */
 	if (!g_fps_block && FAILED(IDirect3DDevice9_CreateStateBlock(g_device, D3DSBT_ALL, &g_fps_block))) return 0;
 	IDirect3DStateBlock9_Capture(g_fps_block);
@@ -6252,7 +6260,7 @@ static int theatre_bar(void)
 	if (target) IDirect3DSurface9_Release(target);
 	if (depth) IDirect3DSurface9_Release(depth);
 	IDirect3DStateBlock9_Apply(g_fps_block);
-	return 1;
+	return what;
 }
 /* a few letters in dots of a 3x5 font, on black, in the picture's top left (right = 0) or top right corner */
 static void dots_text(const char *text, int right)

@@ -1253,10 +1253,12 @@ static const struct { LONG q; const char *name, *label; } g_th_speeds[] = {
 	{ 1, "1/4 speed", "1/4" }, { 2, "1/2 speed", "1/2" }, { 4, "normal speed", NULL }, { 8, "2x speed", "2x" }, { 16, "4x speed", "4x" }, { 0, "as fast as it goes", ">>" } };
 #define TH_SPEEDS ((int)(sizeof(g_th_speeds) / sizeof(g_th_speeds[0])))
 static int g_th_speed = TH_NORMAL, g_th_paused;
-/* (the controller and the timeline) a step of one tick while paused (the tick it steps from; -1 none); the timeline pinned
+/* (the controller and the timeline) a step of one tick while paused (the tick it steps from; -1 none); the timeline on or off
    (Start / H), when it was last asked for (a control used), and whether the last control was the keyboard's (its hints) */
-static int g_th_step = -1, g_th_pinned, g_th_kbd = -1;
-static DWORD g_th_shown_at;
+static int g_th_step = -1, g_th_bar_on = 1, g_th_kbd = -1;   /* (g_th_bar_on: the timeline on (1) or off) */
+static DWORD g_th_shown_at, g_th_mode_at;
+int __cdecl h2n_timeline_setting(void);                   /* pcopts.c: theatre_timeline, at each film's start */
+static void th_mode_next(void) { g_th_bar_on = !g_th_bar_on; g_th_mode_at = GetTickCount(); h2n_log("theatre: the timeline %s\n", g_th_bar_on ? "on" : "off"); }
 int __cdecl h2n_thpad(unsigned *held, unsigned *pressed, float *sticks, float *triggers);   /* input.c */
 static volatile LONG g_th_rate_x4 = 4;                  /* (the Frame Limit's multiple, in quarters; 0: no limit) */
 static unsigned g_th_pause_left, g_th_since_frame;
@@ -1347,7 +1349,7 @@ static void th_frame(unsigned waits)
 				else if (k == 1) th_set(0, g_th_paused ? g_th_speed : g_th_speed > 0 ? g_th_speed - 1 : 0, tick, "[");
 				else if (k == 2) th_set(0, g_th_paused ? g_th_speed : g_th_speed < TH_SPEEDS - 1 ? g_th_speed + 1 : TH_SPEEDS - 1, tick, "]");
 				else if (k == 3) th_set(0, TH_NORMAL, tick, "Backspace");
-				else if (k == 4) g_th_pinned = !g_th_pinned;
+				else if (k == 4) th_mode_next();
 				else if (k == 5 && g_th_paused && tick >= 0) g_th_step = tick;
 				if (k < 4 && g_th_paused) g_th_pause_left = 0;
 				g_th_kbd = 1; g_th_shown_at = GetTickCount();
@@ -1355,14 +1357,14 @@ static void th_frame(unsigned waits)
 			was[k] = down;
 		}
 		/* the controller: A pause / play, D-pad up / down faster / slower, X normal speed, D-pad right one tick on (paused),
-		   Start the timeline pinned or not (LB / RB seek: input.c; Y the free camera: interp.c; Back leaves: input.c) */
+		   Start the timeline on or off (LB / RB seek: input.c; Y the free camera: interp.c; Back leaves: input.c) */
 		h2n_thpad(NULL, &pressed, NULL, NULL);
 		if (pressed & 1) th_set(!g_th_paused, g_th_speed, tick, "A");
 		if (pressed & 0x200) th_set(0, g_th_paused ? g_th_speed : g_th_speed > 0 ? g_th_speed - 1 : 0, tick, "D-pad down");
 		if (pressed & 0x100) th_set(0, g_th_paused ? g_th_speed : g_th_speed < TH_SPEEDS - 1 ? g_th_speed + 1 : TH_SPEEDS - 1, tick, "D-pad up");
 		if (pressed & 4) th_set(0, TH_NORMAL, tick, "X");
 		if ((pressed & 0x800) && g_th_paused && tick >= 0) g_th_step = tick;
-		if (pressed & 0x1000) g_th_pinned = !g_th_pinned;
+		if (pressed & 0x1000) th_mode_next();
 		if (pressed & 0x1305) g_th_pause_left = g_th_paused ? 0 : g_th_pause_left;
 		if (pressed) { g_th_kbd = 0; g_th_shown_at = GetTickCount(); }
 	}
@@ -1448,6 +1450,7 @@ void __cdecl h2n_playback_timing(int on)
 		g_th_looked = 1; g_th_on = h2n_env_int("H2N_THEATRE", 1) && !h2n_v15;
 		if (g_th_on && !g_th_installed) { g_th_installed = 1; th_install(); }
 		g_th_speed = TH_NORMAL; g_th_paused = 0; g_th_q = 4; g_th_rate_x4 = 4;
+		g_th_bar_on = h2n_timeline_setting(); g_th_mode_at = 0;
 		apu_gameclock_set(1);
 		gx_fpslimit_force(h2n_refresh > 0 ? h2n_refresh : 60);
 		h2n_log("theatre: playback timing on (the fixed step at %d frames a second; the loader, clocks and sound on the game's time)\n", h2n_refresh > 0 ? h2n_refresh : 60);
@@ -1465,25 +1468,27 @@ void __cdecl h2n_playback_timing(int on)
 		h2n_log("theatre: playback timing off (the game's own again)\n");
 	}
 }
-/* (gfx9.c) the theatre's timeline: 0 when none is shown (no film, H2N_THEATRE_BAR=0, outside a level); else the level tick,
-   paused, the speed's name, whether pinned, and whether the hints are the keyboard's. Shown while paused, pinned, seeking,
+/* (gfx9.c) the theatre's timeline: 0 when none is shown, 2 only its on / off notice (1.5 s after Start / H changed it) (no film, H2N_THEATRE_BAR=0, outside a level); else the level tick,
+   paused, the speed's name, and whether the hints are the keyboard's. While it is on: shown while paused, seeking,
    or for 4 s after a control was used */
 int __cdecl h2n_seek_ticks(void);
-int __cdecl h2n_theatre_bar(int *tick, int *paused, const char **speed, int *keyboard)
+int __cdecl h2n_theatre_bar(int *tick, int *paused, const char **speed, int *keyboard, const char **notice)
 {
 	static int on = -1;
-	int t;
+	int t, shown;
 	if (on < 0) on = h2n_env_int("H2N_THEATRE_BAR", 1);
 	if (!on || !g_th_on || (t = h2n_autotest_tick()) < 0) return 0;
-	if (!(g_th_pinned || g_th_paused || h2n_seek_ticks() > 0 || (g_th_shown_at && GetTickCount() - g_th_shown_at < 4000))) return 0;
+	*notice = g_th_mode_at && GetTickCount() - g_th_mode_at < 1500 ? (g_th_bar_on ? "Timeline: On" : "Timeline: Off") : NULL;
+	shown = g_th_bar_on && (g_th_paused || h2n_seek_ticks() > 0 || (g_th_shown_at && GetTickCount() - g_th_shown_at < 4000));
+	if (!shown && !*notice) return 0;
 	if (g_th_kbd < 0) { unsigned held; g_th_kbd = !h2n_thpad(&held, NULL, NULL, NULL); }
 	*tick = t; *paused = g_th_paused; *speed = g_th_speeds[g_th_speed].name; *keyboard = g_th_kbd;
-	return 1;
+	return shown ? 1 : 2;
 }
 /* (gfx9.c) what the window's corner shows: NULL at normal speed */
 const char *__cdecl h2n_theatre_label(void)
 {
-	if (!g_th_on || h2n_autotest_tick() < 0) return NULL;
+	if (!g_th_on || !g_th_bar_on || h2n_autotest_tick() < 0) return NULL;   /* (the timeline off: the corner too) */
 	return g_th_paused ? "||" : g_th_speeds[g_th_speed].label;
 }
 unsigned __cdecl h2n_present(unsigned interval, const unsigned *counters, unsigned count)
